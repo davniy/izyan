@@ -1,0 +1,517 @@
+package triage
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+)
+
+// Decide applies the category policy to already-verified claims. It is the
+// public boundary; Run uses decide with the advisory so the policy can bind
+// every decisive subject to the advisory.
+func Decide(category Category, claims []Claim) PolicyResult {
+	return decide(category, claims, nil)
+}
+
+// decide is the implementation behind Decide plus the advisory-dependent
+// clauses. A nil advisory means there is nothing to bind decisive subjects to,
+// so binding is vacuously satisfied; negative categories still need an
+// advisory that names the component they clear.
+func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
+	var res PolicyResult
+	decisive := 0
+	for _, c := range claims {
+		if !isDecisive(c) {
+			continue
+		}
+		decisive++
+		switch c.Status {
+		case StatusVerified:
+			res.DecisiveVerified++
+		case StatusRefuted:
+			res.DecisiveRefuted++
+		default:
+			res.DecisiveUnverified++
+		}
+	}
+
+	if !category.Valid() {
+		if strings.TrimSpace(string(category)) == "" {
+			res.Reasons = append(res.Reasons, "category is empty")
+		} else {
+			res.Reasons = append(res.Reasons, fmt.Sprintf("unknown category %q", category))
+		}
+		return res
+	}
+	if decisive == 0 {
+		res.Reasons = append(res.Reasons, "no decisive claims")
+		return res
+	}
+	if refuted := refutedDecisiveIDs(claims); len(refuted) > 0 {
+		res.Reasons = append(res.Reasons, "decisive claims refuted: "+strings.Join(refuted, ", "))
+		return res
+	}
+	if unverified := unverifiedDecisiveIDs(claims); len(unverified) > 0 {
+		res.Reasons = append(res.Reasons, "decisive claims unverified: "+strings.Join(unverified, ", "))
+		return res
+	}
+	if category == CategoryUncertain {
+		res.Reasons = append(res.Reasons, "category uncertain always yields UNKNOWN")
+		return res
+	}
+
+	names := advisoryNames(adv)
+	// A dependency whose source imports an advisory import path, and which
+	// the product uses from first-party code, is a measured reachability
+	// path. Its subject names the dependency, not the advisory, so it binds
+	// by that measurement rather than by advisory text.
+	transitiveSubjects := map[string]bool{}
+	for _, c := range claims {
+		if isDecisive(c) && c.Status == StatusVerified && c.Check == CheckTransitiveImport {
+			if subject := strings.TrimSpace(c.Subject); subject != "" {
+				transitiveSubjects[subject] = true
+			}
+		}
+	}
+	transitiveUse := func(c Claim) bool {
+		return c.Check == CheckOccurrence && c.Scope == ScopeFirstParty &&
+			transitiveSubjects[strings.TrimSpace(c.Subject)]
+	}
+	// A verified decisive measurement that names nothing in the advisory
+	// cannot carry a category: the runtime ignores it and records why.
+	unbound := map[int]bool{}
+	for i, c := range claims {
+		if !isDecisive(c) || c.Status != StatusVerified {
+			continue
+		}
+		switch c.Check {
+		case CheckAbsence, CheckSymbolAbsent, CheckOccurrence, CheckSymbolPresent, CheckSymbolLive, CheckSymbolNotLive:
+			if !c.Bound && !boundToNames(c.Subject, names) && !isImportSubject(c, adv) && !transitiveUse(c) {
+				unbound[i] = true
+				res.Reasons = append(res.Reasons, fmt.Sprintf("%s: subject %s is not named by the advisory",
+					claimLabel(c, i), strings.TrimSpace(c.Subject)))
+			}
+		}
+	}
+
+	verified := func(pred func(Claim) bool) bool {
+		for _, c := range claims {
+			if isDecisive(c) && c.Status == StatusVerified && pred(c) {
+				return true
+			}
+		}
+		return false
+	}
+	verifiedBound := func(pred func(Claim) bool) bool {
+		for i, c := range claims {
+			if unbound[i] {
+				continue
+			}
+			if isDecisive(c) && c.Status == StatusVerified && pred(c) {
+				return true
+			}
+		}
+		return false
+	}
+	presence := func(c Claim) bool {
+		return c.Check == CheckOccurrence || c.Check == CheckSymbolPresent
+	}
+	absence := func(c Claim) bool {
+		return c.Check == CheckAbsence || c.Check == CheckSymbolAbsent
+	}
+	module := func(c Claim) bool { return c.Check == CheckModuleVersion }
+	// A module_version claim that proves the module absent cannot support a
+	// vulnerability finding; it is the opposite fact.
+	modulePresent := func(c Claim) bool {
+		return module(c) && !strings.EqualFold(strings.TrimSpace(c.Want), "absent")
+	}
+	moduleAbsent := func(c Claim) bool {
+		return module(c) && strings.EqualFold(strings.TrimSpace(c.Want), "absent")
+	}
+	// Only a module that provides an advisory Go package counts as a
+	// version measurement the policy can use.
+	verifiedModule := func(pred func(Claim) bool) bool {
+		return verifiedBound(func(c Claim) bool {
+			return module(c) && (c.Bound || moduleVersionBound(c.Subject, adv)) && pred(c)
+		})
+	}
+	// transitiveForm is the measured third evidence form: a dependency whose
+	// source imports an advisory import path, used from first-party code.
+	transitiveForm := verified(transitiveUse)
+	quoteOK := func(c Claim) bool {
+		return c.Check == CheckQuote && quoteSubjectOK(c.Subject)
+	}
+	packageScope := func(s Scope) bool {
+		return s == ScopeVendor || s == ScopeAllGo || s == ScopeRepo
+	}
+	reachScope := func(s Scope) bool {
+		return s == ScopeFirstParty || s == ScopeAllGo
+	}
+
+	// A negative category may not rest on a version fact alone: that is the
+	// known false-safe trap.
+	if category.Negative() && res.DecisiveVerified > 0 && !verified(func(c Claim) bool { return !module(c) }) {
+		res.Reasons = append(res.Reasons, "negative rests on a version fact alone")
+		return res
+	}
+
+	pkgPaths := advisoryPackagePaths(adv)
+
+	switch category {
+	case CategoryVulnerable:
+		directSymbol := verifiedBound(func(c Claim) bool {
+			return presence(c) && c.Scope == ScopeFirstParty && isSymbolSubject(c, adv)
+		})
+		liveSymbol := verifiedBound(func(c Claim) bool {
+			return c.Check == CheckSymbolLive && isSymbolSubject(c, adv)
+		})
+		imported := verifiedBound(func(c Claim) bool {
+			return c.Check == CheckOccurrence && c.Scope == ScopeFirstParty && isImportSubject(c, adv)
+		})
+		if !directSymbol && !(liveSymbol && imported) && !transitiveForm {
+			res.Reasons = append(res.Reasons,
+				"vulnerable needs an advisory symbol referenced in first_party, or symbol_live plus a first-party import, or a transitive_import dependency plus its first-party usage")
+		}
+		if adv != nil && len(adv.GoPackages()) > 0 && !verifiedModule(modulePresent) {
+			res.Reasons = append(res.Reasons,
+				"advisory names Go affected packages; vulnerable requires a verified decisive module_version claim for a present module")
+		}
+
+	case CategoryCodeNotPresent:
+		if !verifiedBound(func(c Claim) bool {
+			return c.Check == CheckAbsence && packageScope(c.Scope) && pkgPaths[strings.TrimSpace(c.Subject)]
+		}) {
+			res.Reasons = append(res.Reasons,
+				"code_not_present requires a verified decisive absence of an advisory import path or package path over all_go, vendor or repo")
+		}
+		if !verifiedModule(moduleAbsent) && !verifiedBound(func(c Claim) bool {
+			return c.Check == CheckSymbolAbsent && packageScope(c.Scope)
+		}) {
+			res.Reasons = append(res.Reasons,
+				"code_not_present requires a verified decisive module_version with want absent or a symbol_absent over all_go, vendor or repo")
+		}
+
+	case CategoryCodeNotReachable:
+		importAbsent := verifiedBound(func(c Claim) bool {
+			return c.Check == CheckAbsence && reachScope(c.Scope) && isImportSubject(c, adv)
+		})
+		symbolAbsent := verifiedBound(func(c Claim) bool {
+			return absence(c) && c.Scope == ScopeFirstParty && isSymbolSubject(c, adv)
+		})
+		notLive := verifiedBound(func(c Claim) bool {
+			return c.Check == CheckSymbolNotLive && isSymbolSubject(c, adv)
+		})
+		if !((importAbsent && symbolAbsent) || (notLive && symbolAbsent)) {
+			res.Reasons = append(res.Reasons,
+				"code_not_reachable needs (import path absent from first_party and symbol absent from first_party) or (symbol_not_live in the dependency and symbol absent from first_party)")
+		}
+
+	case CategoryRequiresConfiguration, CategoryRequiresDependency, CategoryRequiresEnvironment:
+		if !verifiedBound(quoteOK) {
+			res.Reasons = append(res.Reasons, fmt.Sprintf(
+				"%s requires a verified decisive quote of the gate from a first-party or non-vendor, non-test file", category))
+		}
+		if !verifiedBound(presence) && !transitiveForm {
+			res.Reasons = append(res.Reasons, fmt.Sprintf(
+				"%s requires a verified decisive occurrence or symbol_present of the vulnerable code", category))
+		}
+
+	case CategoryCompilerProtected, CategoryRuntimeProtected, CategoryPerimeterProtected, CategoryMitigatingControlProtected:
+		if !verifiedBound(quoteOK) {
+			res.Reasons = append(res.Reasons, fmt.Sprintf(
+				"%s requires a verified decisive quote of the control from a first-party or non-vendor, non-test file", category))
+		}
+		if !verifiedBound(presence) && !transitiveForm {
+			res.Reasons = append(res.Reasons, fmt.Sprintf(
+				"%s requires a verified decisive occurrence or symbol_present of the vulnerable code", category))
+		}
+
+	case CategoryFalsePositive:
+		if !verifiedBound(quoteOK) {
+			res.Reasons = append(res.Reasons,
+				"false_positive requires a verified decisive quote of the mapping mismatch from a first-party or non-vendor, non-test file")
+		}
+	}
+	res.Accepted = len(res.Reasons) == 0
+	return res
+}
+
+// isDecisive treats an unset role as decisive: the conservative reading keeps
+// a model from silencing a claim by omitting the field.
+func isDecisive(c Claim) bool {
+	return c.Role == RoleDecisive || c.Role == ""
+}
+
+// advisoryNames collects every name a decisive subject may bind to: advisory
+// package paths, import paths and symbols, each with its last path or dot
+// segment (a package path's module segment, a qualified symbol's identifier).
+func advisoryNames(adv *Advisory) map[string]bool {
+	names := map[string]bool{}
+	if adv == nil {
+		return names
+	}
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			names[s] = true
+		}
+	}
+	for _, p := range adv.GoPackages() {
+		add(p.Package)
+		add(lastSegment(p.Package, "/"))
+		for _, sym := range p.Symbols {
+			add(sym)
+			add(lastSegment(sym, "."))
+		}
+		for _, ip := range p.ImportPaths {
+			add(ip)
+			add(lastSegment(ip, "/"))
+		}
+	}
+	return names
+}
+
+// boundToAdvisory reports whether the claim subject is named by the advisory.
+// With nothing to bind to (nil advisory or no names) every subject passes;
+// only negative categories demand an advisory that actually names something.
+func boundToAdvisory(c Claim, adv *Advisory) bool {
+	return boundToNames(c.Subject, advisoryNames(adv))
+}
+
+func boundToNames(subject string, names map[string]bool) bool {
+	if len(names) == 0 {
+		return true
+	}
+	return names[strings.TrimSpace(subject)]
+}
+
+// moduleVersionBound reports whether a module_version subject is an advisory
+// Go package or a module that provides one (prefix match).
+func moduleVersionBound(subject string, adv *Advisory) bool {
+	if adv == nil {
+		return true
+	}
+	pkgs := adv.GoPackages()
+	if len(pkgs) == 0 {
+		return false
+	}
+	subject = strings.TrimSpace(subject)
+	if subject == "" {
+		return false
+	}
+	for _, p := range pkgs {
+		pkg := strings.TrimSpace(p.Package)
+		if pkg == "" {
+			continue
+		}
+		if pkg == subject || strings.HasPrefix(pkg, subject+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// advisoryPackagePaths is the exact set of advisory package and import paths.
+func advisoryPackagePaths(adv *Advisory) map[string]bool {
+	paths := map[string]bool{}
+	if adv == nil {
+		return paths
+	}
+	for _, p := range adv.GoPackages() {
+		if pkg := strings.TrimSpace(p.Package); pkg != "" {
+			paths[pkg] = true
+		}
+		for _, ip := range p.ImportPaths {
+			if ip = strings.TrimSpace(ip); ip != "" {
+				paths[ip] = true
+			}
+		}
+	}
+	return paths
+}
+
+// advisoryImportPaths is the exact set of advisory import paths. When the
+// advisory lists none, the package paths stand in for them.
+func advisoryImportPaths(adv *Advisory) map[string]bool {
+	paths := map[string]bool{}
+	if adv == nil {
+		return paths
+	}
+	for _, p := range adv.GoPackages() {
+		for _, ip := range p.ImportPaths {
+			if ip = strings.TrimSpace(ip); ip != "" {
+				paths[ip] = true
+			}
+		}
+	}
+	if len(paths) > 0 {
+		return paths
+	}
+	return advisoryPackagePaths(adv)
+}
+
+// advisorySymbols is the set of advisory symbols plus their last dot segment.
+func advisorySymbols(adv *Advisory) map[string]bool {
+	symbols := map[string]bool{}
+	if adv == nil {
+		return symbols
+	}
+	for _, p := range adv.GoPackages() {
+		for _, sym := range p.Symbols {
+			sym = strings.TrimSpace(sym)
+			if sym == "" {
+				continue
+			}
+			symbols[sym] = true
+			symbols[lastSegment(sym, ".")] = true
+		}
+	}
+	return symbols
+}
+
+// importable reports whether path is an importable Go package path. A path
+// with an internal/ or plugin/ segment is restricted to the module that
+// declares it, so a product cannot import it and its absence proves nothing.
+func importable(path string) bool {
+	for _, segment := range strings.Split(strings.TrimSpace(path), "/") {
+		if segment == "internal" || segment == "plugin" {
+			return false
+		}
+	}
+	return true
+}
+
+// isSymbolSubject reports whether the claim subject names an advisory symbol
+// or its last dot segment. A claim the verifier bound by measurement passes
+// regardless of advisory text. With no advisory symbols there is nothing to
+// bind to, so the claim passes (the convention of boundToNames).
+func isSymbolSubject(c Claim, adv *Advisory) bool {
+	if c.Bound {
+		return true
+	}
+	return boundToNames(c.Subject, advisorySymbols(adv))
+}
+
+// isImportSubject reports whether the claim subject names an importable
+// advisory import path or package path: exactly, by its last slash segment,
+// as a child package of an advisory package, or as a parent package of an
+// advisory import path. A claim the verifier bound by measurement passes
+// regardless of advisory text.
+func isImportSubject(c Claim, adv *Advisory) bool {
+	if c.Bound {
+		return true
+	}
+	subject := strings.TrimSpace(c.Subject)
+	if !importable(subject) {
+		return false
+	}
+	paths := advisoryPackagePaths(adv)
+	if len(paths) == 0 {
+		return true
+	}
+	for p := range paths {
+		if !importable(p) {
+			continue
+		}
+		if p == subject || lastSegment(p, "/") == subject {
+			return true
+		}
+		// A child package of an advisory package reaches the same affected
+		// component through a subpackage import.
+		if strings.HasPrefix(subject, p+"/") {
+			return true
+		}
+	}
+	// A parent package of an advisory import path contains the vulnerable
+	// occurrence the product imports (a wrapper or re-export), so naming the
+	// parent binds the evidence.
+	for p := range advisoryImportPaths(adv) {
+		if strings.HasPrefix(p, subject+"/") {
+			return true
+		}
+	}
+	// A relative sub-package name is sound for an absence: when the shorter
+	// string never occurs, the full advisory path cannot occur either.
+	if c.Check == CheckAbsence {
+		for p := range advisoryPackagePaths(adv) {
+			if strings.HasSuffix(p, "/"+subject) {
+				return true
+			}
+		}
+		for p := range advisoryImportPaths(adv) {
+			if strings.HasSuffix(p, "/"+subject) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// quoteSubjectOK accepts a first-party .go file or another non-test file at
+// the snapshot root, and rejects vendor, testdata and test files: a quote
+// from those never proves what the product itself does.
+func quoteSubjectOK(subject string) bool {
+	s := strings.TrimSpace(subject)
+	if s == "" {
+		return false
+	}
+	s = filepath.ToSlash(s)
+	s = strings.TrimPrefix(s, "./")
+	if strings.HasPrefix(s, "/") {
+		return false
+	}
+	parts := strings.Split(s, "/")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+		if part == "vendor" || part == "testdata" {
+			return false
+		}
+	}
+	if strings.HasSuffix(s, "_test.go") {
+		return false
+	}
+	return true
+}
+
+func lastSegment(s, sep string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.LastIndex(s, sep); i >= 0 && i+len(sep) < len(s) {
+		return s[i+len(sep):]
+	}
+	return s
+}
+
+func claimLabel(c Claim, index int) string {
+	if id := strings.TrimSpace(c.ID); id != "" {
+		return id
+	}
+	return fmt.Sprintf("claim[%d]", index)
+}
+
+func refutedDecisiveIDs(claims []Claim) []string {
+	return decisiveIDsWithStatus(claims, StatusRefuted)
+}
+
+func unverifiedDecisiveIDs(claims []Claim) []string {
+	var ids []string
+	for i, c := range claims {
+		if !isDecisive(c) || c.Status == StatusVerified || c.Status == StatusRefuted {
+			continue
+		}
+		ids = append(ids, claimLabel(c, i))
+	}
+	return ids
+}
+
+func decisiveIDsWithStatus(claims []Claim, status VerifyStatus) []string {
+	var ids []string
+	for i, c := range claims {
+		if !isDecisive(c) || c.Status != status {
+			continue
+		}
+		ids = append(ids, claimLabel(c, i))
+	}
+	return ids
+}

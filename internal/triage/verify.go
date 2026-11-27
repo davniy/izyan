@@ -1,0 +1,378 @@
+package triage
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// VerifyClaims replays every observation a claim cites and then evaluates the
+// claim's predicate itself. A claim can only become VERIFIED through
+// CheckClaim; a failed replay makes it UNVERIFIED, never REFUTED. A claim also
+// needs at least one cited observation that actually measured its subject:
+// evidence for some other fact never supports this claim.
+func VerifyClaims(ctx context.Context, env Env, claims []Claim, obs map[string]Observation) []Claim {
+	binder := &declarationBinder{env: env, memo: map[string]bool{}}
+	out := make([]Claim, 0, len(claims))
+	for _, claim := range claims {
+		c := claim
+		c.Status = StatusUnverified
+		c.Reason = ""
+		if !citedObservationsReplay(ctx, env, c.Observations, obs) {
+			c.Status = StatusUnverified
+			c.Reason = "observation does not replay"
+			out = append(out, c)
+			continue
+		}
+		if !citedObservationSupports(env, c, obs) {
+			c.Status = StatusUnverified
+			c.Reason = "no cited observation supports this check"
+			out = append(out, c)
+			continue
+		}
+		binder.bind(ctx, &c)
+		status, reason := CheckClaim(ctx, env, &c)
+		if status == StatusVerified {
+			if refuted, why := thirdPartyReachabilityRefutation(ctx, env, &c); refuted {
+				status = StatusRefuted
+				reason = why
+			}
+		}
+		switch status {
+		case StatusVerified, StatusRefuted, StatusUnverified:
+			c.Status = status
+		default:
+			c.Status = StatusUnverified
+		}
+		c.Reason = reason
+		out = append(out, c)
+	}
+	return out
+}
+
+func citedObservationsReplay(ctx context.Context, env Env, ids []string, obs map[string]Observation) bool {
+	for _, id := range ids {
+		o, ok := obs[id]
+		if !ok {
+			return false
+		}
+		canonical, err := ReplayObservation(ctx, env, o)
+		if err != nil {
+			return false
+		}
+		if obsHashText(canonical) != o.Hash {
+			return false
+		}
+	}
+	return true
+}
+
+// citedObservationSupports reports whether one cited, replayed observation
+// measured the fact the claim re-states.
+func citedObservationSupports(env Env, c Claim, obs map[string]Observation) bool {
+	for _, id := range c.Observations {
+		o, ok := obs[id]
+		if !ok {
+			continue
+		}
+		if observationSupportsAdvisory(env, c, o) {
+			return true
+		}
+	}
+	return false
+}
+
+// observationSupports is the advisory-free support check used by the evidence
+// repair pass, which has no Env at hand. Transitive-import support through an
+// advisory import path is only visible to the verifier, which passes Env.
+func observationSupports(c Claim, o Observation) bool {
+	return observationSupportsAdvisory(Env{}, c, o)
+}
+
+func observationSupportsAdvisory(env Env, c Claim, o Observation) bool {
+	switch c.Check {
+	case CheckAbsence, CheckOccurrence:
+		return o.Kind == KindSearch &&
+			obsStringArg(o.Args, "subject") == c.Subject &&
+			obsStringArg(o.Args, "scope") == string(c.Scope)
+	case CheckSymbolAbsent, CheckSymbolPresent:
+		return o.Kind == KindSymbols &&
+			obsStringArg(o.Args, "subject") == c.Subject &&
+			obsStringArg(o.Args, "scope") == string(c.Scope)
+	case CheckSymbolLive, CheckSymbolNotLive:
+		return o.Kind == KindSearch &&
+			obsStringArg(o.Args, "subject") == lastSegment(c.Subject, ".")+"(" &&
+			obsStringArg(o.Args, "scope") == string(c.Scope)
+	case CheckTransitiveImport:
+		if o.Kind != KindSearch {
+			return false
+		}
+		subject := obsStringArg(o.Args, "subject")
+		if subject == strings.TrimSpace(c.Subject) {
+			return true
+		}
+		return obsStringArg(o.Args, "scope") == string(ScopeVendor) &&
+			advisoryImportPaths(env.Advisory)[subject]
+	case CheckModuleVersion:
+		return o.Kind == KindModules && obsStringArg(o.Args, "path") == c.Subject
+	case CheckQuote:
+		if o.Kind != KindRead {
+			return false
+		}
+		path := obsStringArg(o.Args, "path")
+		module := obsStringArg(o.Args, "module")
+		subject := path
+		if module != "" {
+			subject = module + "/" + path
+		}
+		return subject == c.Subject && strings.Contains(o.Result, c.Quote)
+	default:
+		return false
+	}
+}
+
+// declarationBinder ties claim subjects the advisory text does not name to
+// the advisory by measurement: a symbol declared inside an affected module's
+// own source is a fact about the affected code, even when the record only
+// names the package. A package-level advisory therefore still supports a
+// code_not_reachable answer built on that symbol. Module scopes and per-subject
+// results are cached, so several claims about one symbol measure once.
+type declarationBinder struct {
+	env    Env
+	scopes []Scope
+	loaded bool
+	memo   map[string]bool
+}
+
+func (b *declarationBinder) bind(ctx context.Context, c *Claim) {
+	if c == nil || c.Bound {
+		return
+	}
+	switch c.Check {
+	case CheckAbsence, CheckSymbolAbsent, CheckOccurrence, CheckSymbolPresent,
+		CheckSymbolLive, CheckSymbolNotLive, CheckTransitiveImport:
+	default:
+		return
+	}
+	adv := b.env.Advisory
+	if adv == nil || len(adv.GoPackages()) == 0 {
+		return
+	}
+	if boundToAdvisory(*c, adv) {
+		return
+	}
+	subject := strings.TrimSpace(c.Subject)
+	if subject == "" {
+		return
+	}
+	if bound, ok := b.memo[subject]; ok {
+		c.Bound = bound
+		return
+	}
+	if !b.loaded {
+		b.scopes = advisoryDeclarationScopes(b.env, adv)
+		b.loaded = true
+	}
+	forms := []string{subject}
+	if last := lastSegment(subject, "."); last != subject && last != "" {
+		forms = append(forms, last)
+	}
+	bound := false
+	for _, scope := range b.scopes {
+		for _, form := range forms {
+			hits, _, err := DeclarationHits(ctx, b.env, scope, form)
+			if err == nil && len(hits) > 0 {
+				bound = true
+				break
+			}
+		}
+		if bound {
+			break
+		}
+	}
+	b.memo[subject] = bound
+	c.Bound = bound
+}
+
+// advisoryDeclarationScopes lists the dependency source scopes binding may
+// measure: one module scope per affected module whose source is readable, and
+// the vendor tree when it is not.
+func advisoryDeclarationScopes(env Env, adv *Advisory) []Scope {
+	graph, _ := LoadModuleGraph(env.Repo)
+	seen := map[string]bool{}
+	var scopes []Scope
+	add := func(scope Scope) {
+		if seen[string(scope)] {
+			return
+		}
+		seen[string(scope)] = true
+		scopes = append(scopes, scope)
+	}
+	for _, p := range adv.GoPackages() {
+		keys := []string{strings.TrimSpace(p.Package)}
+		if keys[0] == "" {
+			for _, ip := range p.ImportPaths {
+				keys = append(keys, strings.TrimSpace(ip))
+			}
+		}
+		anchored := false
+		for _, key := range keys {
+			if key == "" {
+				continue
+			}
+			modPath := ""
+			if mod, ok := advisoryModuleFor(graph, key); ok {
+				modPath = mod.Path
+			}
+			if modPath == "" {
+				modPath = sourceModulePath(env.Sources, key)
+			}
+			if modPath == "" {
+				continue
+			}
+			if _, _, found := env.Sources.Resolve(modPath); found {
+				add(Scope(moduleScopePrefix + modPath))
+				anchored = true
+				break
+			}
+		}
+		if !anchored {
+			add(ScopeVendor)
+		}
+	}
+	return scopes
+}
+
+// thirdPartyReachabilityRefutation applies the vendor guard to a verified
+// first-party absence of an advisory import path. When a vendored third-party
+// package imports the vulnerable package and first-party code imports that
+// third party, the absence is not a reachability fact; the claim is refuted so
+// the answer cannot become a false-safe NOT_AFFECTED.
+func thirdPartyReachabilityRefutation(ctx context.Context, env Env, c *Claim) (bool, string) {
+	if c == nil || c.Check != CheckAbsence || !isDecisive(*c) {
+		return false, ""
+	}
+	if c.Scope != ScopeFirstParty && c.Scope != ScopeAllGo {
+		return false, ""
+	}
+	adv := env.Advisory
+	if adv == nil {
+		return false, ""
+	}
+	subject := strings.TrimSpace(c.Subject)
+	if !advisoryPackagePaths(adv)[subject] {
+		return false, ""
+	}
+	info, err := os.Stat(filepath.Join(env.Repo, "vendor"))
+	if err != nil || !info.IsDir() {
+		return false, ""
+	}
+	graph, err := LoadModuleGraph(env.Repo)
+	if err != nil || graph == nil {
+		return false, ""
+	}
+	hits, _, err := SearchHits(ctx, env, ScopeVendor, `"`+subject+`"`)
+	if err != nil {
+		return false, ""
+	}
+	excluded := advisoryVendorPrefixes(env, graph, adv)
+	for _, hit := range hits {
+		if underVendorPrefixes(hit.Path, excluded) {
+			continue
+		}
+		mod := longestGraphModule(graph, strings.TrimPrefix(hit.Path, "vendor/"))
+		if mod == "" {
+			continue
+		}
+		firstParty, _, err := SearchHits(ctx, env, ScopeFirstParty, `"`+mod)
+		if err != nil || len(firstParty) == 0 {
+			continue
+		}
+		return true, fmt.Sprintf(
+			"third-party %s imports %s (%s:%d) and first-party code imports %s (%s:%d): reachability through %s must be shown or excluded",
+			mod, subject, hit.Path, hit.Line, mod, firstParty[0].Path, firstParty[0].Line, mod)
+	}
+	return false, ""
+}
+
+// advisoryVendorPrefixes is the set of vendored module directories that hold
+// the advisory's own code: a reference from there is not third-party evidence.
+func advisoryVendorPrefixes(env Env, graph *ModuleGraph, adv *Advisory) []string {
+	seen := map[string]bool{}
+	var prefixes []string
+	add := func(path string) {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			return
+		}
+		prefix := "vendor/" + path
+		if seen[prefix] {
+			return
+		}
+		seen[prefix] = true
+		prefixes = append(prefixes, prefix)
+	}
+	for _, p := range adv.GoPackages() {
+		keys := make([]string, 0, 1+len(p.ImportPaths))
+		if pkg := strings.TrimSpace(p.Package); pkg != "" {
+			keys = append(keys, pkg)
+		}
+		for _, ip := range p.ImportPaths {
+			if ip = strings.TrimSpace(ip); ip != "" {
+				keys = append(keys, ip)
+			}
+		}
+		for _, key := range keys {
+			if mod, ok := advisoryModuleFor(graph, key); ok {
+				add(mod.Path)
+			}
+		}
+	}
+	if env.Sources != nil {
+		for path, vendored := range env.Sources.Vendored {
+			if vendored {
+				add(path)
+			}
+		}
+	}
+	return prefixes
+}
+
+// underVendorPrefixes reports whether a vendor-relative display path sits in
+// one of the excluded module directories.
+func underVendorPrefixes(path string, prefixes []string) bool {
+	for _, prefix := range prefixes {
+		if path == prefix || strings.HasPrefix(path, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// longestGraphModule returns the module path that owns a vendor-relative file
+// path: the longest module in the graph with a segment-boundary prefix.
+func longestGraphModule(graph *ModuleGraph, rel string) string {
+	if graph == nil {
+		return ""
+	}
+	best := ""
+	for _, m := range graph.Modules {
+		if m.Path == "" {
+			continue
+		}
+		if rel != m.Path && !strings.HasPrefix(rel, m.Path+"/") {
+			continue
+		}
+		if len(m.Path) > len(best) {
+			best = m.Path
+		}
+	}
+	return best
+}
+
+func obsStringArg(args map[string]any, key string) string {
+	s, _ := obsArgString(args, key)
+	return s
+}

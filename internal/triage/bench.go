@@ -1,0 +1,559 @@
+package triage
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// benchTaskJSON is the wire form of one VEX-Bench JSONL record. The hidden
+// labels live on the control plane; only the fields below are read.
+type benchTaskJSON struct {
+	TaskID              string `json:"task_id"`
+	RepoURL             string `json:"repo_url"`
+	CommitSHA           string `json:"commit_sha"`
+	CVEID               string `json:"cve_id"`
+	GroundTruth         string `json:"ground_truth"`
+	GroundTruthCategory string `json:"ground_truth_category"`
+	Metadata            struct {
+		Language string `json:"language"`
+		PRURL    string `json:"pr_url"`
+	} `json:"metadata"`
+}
+
+// benchCaseRow is one line of cases.jsonl.
+type benchCaseRow struct {
+	TaskID      string   `json:"task_id"`
+	GroundTruth string   `json:"gt"`
+	Verdict     Verdict  `json:"verdict"`
+	Category    Category `json:"category"`
+	Accepted    bool     `json:"accepted"`
+	ElapsedMS   int64    `json:"elapsed_ms"`
+	ToolCalls   int      `json:"tool_calls"`
+	Error       string   `json:"error"`
+}
+
+// LoadBenchCases reads a VEX-Bench JSONL file and keeps the Go tasks. Tasks
+// whose metadata.language is not "go" are skipped without validation. The
+// snapshot path follows the VEX-Bench layout
+// <reposDir>/<owner>/<repo>/<commit_sha>.
+func LoadBenchCases(tasksPath, reposDir string) ([]BenchCase, error) {
+	f, err := os.Open(tasksPath)
+	if err != nil {
+		return nil, fmt.Errorf("open bench tasks: %w", err)
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), 16<<20)
+
+	var cases []BenchCase
+	seen := map[string]int{}
+	line := 0
+	for sc.Scan() {
+		line++
+		raw := bytes.TrimSpace(sc.Bytes())
+		if len(raw) == 0 {
+			continue
+		}
+		var rec benchTaskJSON
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			return nil, fmt.Errorf("bench tasks %s:%d: malformed line: %w", tasksPath, line, err)
+		}
+		if !strings.EqualFold(rec.Metadata.Language, "go") {
+			continue
+		}
+		taskID := strings.TrimSpace(rec.TaskID)
+		if taskID == "" {
+			return nil, fmt.Errorf("bench tasks %s:%d: task_id is empty", tasksPath, line)
+		}
+		if filepath.Base(taskID) != taskID || strings.ContainsAny(taskID, `/\`) || strings.Contains(taskID, "..") {
+			return nil, fmt.Errorf("bench tasks %s:%d: task_id %q is not a safe directory name", tasksPath, line, rec.TaskID)
+		}
+		if first, ok := seen[taskID]; ok {
+			return nil, fmt.Errorf("bench tasks %s:%d: duplicate task_id %q (first seen at line %d)", tasksPath, line, taskID, first)
+		}
+		seen[taskID] = line
+		groundTruth := strings.ToLower(strings.TrimSpace(rec.GroundTruth))
+		if groundTruth != "exploitable" && groundTruth != "not_exploitable" {
+			return nil, fmt.Errorf("bench tasks %s:%d: ground_truth %q is neither exploitable nor not_exploitable", tasksPath, line, rec.GroundTruth)
+		}
+		owner, repo, err := splitRepoURL(rec.RepoURL)
+		if err != nil {
+			return nil, fmt.Errorf("bench tasks %s:%d: %w", tasksPath, line, err)
+		}
+		if !isHex40(rec.CommitSHA) {
+			return nil, fmt.Errorf("bench tasks %s:%d: commit_sha %q is not 40 hex characters", tasksPath, line, rec.CommitSHA)
+		}
+		cases = append(cases, BenchCase{
+			TaskID:              taskID,
+			RepoURL:             rec.RepoURL,
+			CommitSHA:           rec.CommitSHA,
+			CVE:                 rec.CVEID,
+			GroundTruth:         groundTruth,
+			GroundTruthCategory: rec.GroundTruthCategory,
+			Language:            rec.Metadata.Language,
+			PRURL:               rec.Metadata.PRURL,
+			RepoPath:            filepath.Join(reposDir, owner, repo, rec.CommitSHA),
+		})
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("read bench tasks %s: %w", tasksPath, err)
+	}
+	sort.Slice(cases, func(i, j int) bool { return cases[i].TaskID < cases[j].TaskID })
+	return cases, nil
+}
+
+// splitRepoURL extracts owner/repo from the URL forms VEX-Bench uses:
+// https://host/owner/repo[.git], ssh://host/owner/repo, git@host:owner/repo
+// and bare owner/repo.
+func splitRepoURL(raw string) (owner, repo string, err error) {
+	s := strings.TrimSpace(strings.TrimRight(raw, "/"))
+	if s == "" {
+		return "", "", fmt.Errorf("repo_url is empty")
+	}
+	var tail string
+	switch {
+	case strings.Contains(s, "://"):
+		u, perr := url.Parse(s)
+		if perr != nil {
+			return "", "", fmt.Errorf("parse repo_url %q: %w", raw, perr)
+		}
+		tail = strings.Trim(u.Path, "/")
+	case strings.HasPrefix(s, "git@"):
+		_, after, ok := strings.Cut(s, ":")
+		if !ok {
+			return "", "", fmt.Errorf("parse repo_url %q: want git@host:owner/repo", raw)
+		}
+		tail = strings.Trim(after, "/")
+	default:
+		tail = strings.Trim(s, "/")
+	}
+	parts := strings.Split(tail, "/")
+	if len(parts) != 2 {
+		return "", "", fmt.Errorf("parse repo_url %q: want owner/repo", raw)
+	}
+	owner, repo = parts[0], strings.TrimSuffix(parts[1], ".git")
+	for _, seg := range []string{owner, repo} {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "/\\") || strings.EqualFold(seg, ".git") {
+			return "", "", fmt.Errorf("parse repo_url %q: invalid path segment %q", raw, seg)
+		}
+	}
+	return owner, repo, nil
+}
+
+func isHex40(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// ScoreBench scores decisions against the hidden labels. It is pure: the
+// summary only depends on the arguments and its ElapsedMS stays zero.
+func ScoreBench(cases []BenchCase, decisions map[string]*Decision) BenchSummary {
+	sum := BenchSummary{SchemaVersion: SchemaVersion, Tasks: len(cases)}
+	var safeCorrect, exploitableCorrect int
+
+	for _, c := range cases {
+		exploitable := strings.EqualFold(strings.TrimSpace(c.GroundTruth), "exploitable")
+		if exploitable {
+			sum.Exploitable++
+		} else {
+			sum.NotExploitable++
+		}
+
+		d := decisions[c.TaskID]
+		failed := d == nil || d.Error != "" || d.Verdict == ""
+		switch {
+		case failed:
+			sum.Failed++
+		case d.Verdict == VerdictUnknown:
+			sum.Abstain++
+		default:
+			sum.Decided++
+			switch {
+			case exploitable && d.Verdict == VerdictExploitable:
+				sum.Correct++
+				exploitableCorrect++
+			case !exploitable && d.Verdict == VerdictNotAffected:
+				sum.Correct++
+				safeCorrect++
+			case exploitable && d.Verdict == VerdictNotAffected:
+				sum.FalseSafe++
+			case !exploitable && d.Verdict == VerdictExploitable:
+				sum.FalsePositive++
+			}
+		}
+
+		if d != nil && c.GroundTruthCategory != "" && d.Category == Category(c.GroundTruthCategory) {
+			sum.CategoryCorrect++
+		}
+	}
+
+	if sum.Tasks > 0 {
+		sum.Accuracy = float64(sum.Correct) / float64(sum.Tasks)
+		sum.DecidedRate = float64(sum.Decided) / float64(sum.Tasks)
+		sum.CategoryAccuracy = float64(sum.CategoryCorrect) / float64(sum.Tasks)
+	}
+	if sum.NotExploitable > 0 {
+		sum.SafeClearRate = float64(safeCorrect) / float64(sum.NotExploitable)
+	}
+	if sum.Exploitable > 0 {
+		sum.ExploitabilityRecall = float64(exploitableCorrect) / float64(sum.Exploitable)
+	}
+	return sum
+}
+
+// RunBench runs the selected VEX-Bench tasks through the runner and writes
+// metrics.json, metrics.md and cases.jsonl under cfg.OutDir. A case whose
+// complete report (decision.json, decision.md, vex.json) still matches the
+// task's schema, CVE and commit with no error is reused, so an interrupted run
+// resumes without calling the model again; stale reports are rerun.
+func RunBench(ctx context.Context, cfg BenchConfig) (BenchSummary, error) {
+	start := time.Now()
+
+	cases, err := LoadBenchCases(cfg.TasksPath, cfg.ReposDir)
+	if err != nil {
+		return BenchSummary{}, err
+	}
+	selected, err := filterBenchCases(cases, cfg.CaseGlob)
+	if err != nil {
+		return BenchSummary{}, err
+	}
+
+	workers := cfg.Workers
+	if workers <= 0 {
+		workers = 4
+	}
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Minute
+	}
+	runner := cfg.Runner
+	if runner == nil {
+		runner = Run
+	}
+	if workers > len(selected) {
+		workers = len(selected)
+	}
+
+	var mu sync.Mutex
+	results := make(map[string]*Decision, len(selected))
+
+	jobs := make(chan BenchCase)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for c := range jobs {
+				d := runBenchCase(ctx, runner, cfg, c, timeout)
+				mu.Lock()
+				results[c.TaskID] = d
+				mu.Unlock()
+			}
+		}()
+	}
+	for _, c := range selected {
+		jobs <- c
+	}
+	close(jobs)
+	wg.Wait()
+
+	summary := ScoreBench(selected, results)
+	summary.ElapsedMS = time.Since(start).Milliseconds()
+	if err := writeBenchOutputs(cfg.OutDir, selected, results, summary); err != nil {
+		return summary, err
+	}
+	return summary, nil
+}
+
+func filterBenchCases(cases []BenchCase, pattern string) ([]BenchCase, error) {
+	if pattern == "" {
+		return cases, nil
+	}
+	glob := strings.ContainsAny(pattern, `*?[\`)
+	var out []BenchCase
+	for _, c := range cases {
+		var (
+			ok  bool
+			err error
+		)
+		if glob {
+			ok, err = filepath.Match(pattern, c.TaskID)
+			if err != nil {
+				return nil, fmt.Errorf("case glob %q: %w", pattern, err)
+			}
+		} else {
+			ok = strings.Contains(c.TaskID, pattern)
+		}
+		if ok {
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+// runBenchCase produces one case decision, resuming from disk when possible.
+// Artifact write failures are folded into the decision's Error so the run
+// continues and the case is honestly counted as failed.
+func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*Decision, error), cfg BenchConfig, c BenchCase, timeout time.Duration) *Decision {
+	dir := filepath.Join(cfg.OutDir, "cases", c.TaskID)
+	if d := resumableBenchDecision(dir, c); d != nil {
+		return d
+	}
+	clearBenchArtifacts(dir)
+
+	if info, err := os.Stat(c.RepoPath); err != nil || !info.IsDir() {
+		d := &Decision{Error: "snapshot missing", Verdict: VerdictUnknown, Category: CategoryUncertain}
+		if werr := writeBenchDecision(dir, d); werr != nil {
+			d.Error += "; write decision.json: " + werr.Error()
+		}
+		return d
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return &Decision{Error: "create case dir: " + err.Error(), Verdict: VerdictUnknown, Category: CategoryUncertain}
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	runCfg := Config{
+		Case:            Case{CVE: c.CVE, RepoPath: c.RepoPath, Commit: c.CommitSHA, OutDir: dir},
+		Completer:       cfg.Completer,
+		HTTP:            cfg.HTTP,
+		Model:           cfg.Model,
+		CacheDir:        cfg.CacheDir,
+		DownloadModules: cfg.DownloadModules,
+		Timeout:         timeout,
+		Log:             cfg.Log,
+	}
+
+	d, err := runner(runCtx, runCfg)
+	if err != nil {
+		if d == nil {
+			d = &Decision{SchemaVersion: SchemaVersion, Case: CaseInfo{CVE: c.CVE, RepoPath: c.RepoPath, Commit: c.CommitSHA}}
+		}
+		if d.Error == "" {
+			d.Error = err.Error()
+		}
+		finishErrorDecision(d)
+		if werr := writeBenchDecision(dir, d); werr != nil {
+			d.Error += "; write decision.json: " + werr.Error()
+		}
+		return d
+	}
+	if d == nil {
+		d = &Decision{
+			SchemaVersion: SchemaVersion,
+			Case:          CaseInfo{CVE: c.CVE, RepoPath: c.RepoPath, Commit: c.CommitSHA},
+			Error:         "runner returned no decision",
+		}
+		finishErrorDecision(d)
+		if werr := writeBenchDecision(dir, d); werr != nil {
+			d.Error += "; write decision.json: " + werr.Error()
+		}
+		return d
+	}
+	if d.Error != "" {
+		finishErrorDecision(d)
+		if werr := writeBenchDecision(dir, d); werr != nil {
+			d.Error += "; write decision.json: " + werr.Error()
+		}
+		return d
+	}
+	if werr := WriteReport(dir, d); werr != nil {
+		d.Error = "write report: " + werr.Error()
+		if berr := writeBenchDecision(dir, d); berr != nil {
+			d.Error += "; write decision.json: " + berr.Error()
+		}
+	}
+	return d
+}
+
+func finishErrorDecision(d *Decision) {
+	if d.Verdict == "" {
+		d.Verdict = VerdictUnknown
+	}
+	if d.Category == "" {
+		d.Category = CategoryUncertain
+	}
+}
+
+// benchArtifacts are the files a completed case writes. A case is resumable
+// only when all three exist: a half-written report is rerun.
+var benchArtifacts = []string{decisionJSONName, decisionMDName, vexJSONName}
+
+// resumableBenchDecision returns the stored decision for one case only when
+// its report is complete and still describes this task: same schema, same CVE,
+// same commit (or an unpinned stored commit) and no error. Anything else is
+// stale and the case runs again.
+func resumableBenchDecision(dir string, c BenchCase) *Decision {
+	for _, name := range benchArtifacts {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			return nil
+		}
+	}
+	b, err := os.ReadFile(filepath.Join(dir, decisionJSONName))
+	if err != nil {
+		return nil
+	}
+	var d Decision
+	if err := json.Unmarshal(b, &d); err != nil {
+		return nil
+	}
+	if d.SchemaVersion != SchemaVersion {
+		return nil
+	}
+	if d.Case.CVE != c.CVE {
+		return nil
+	}
+	if d.Case.Commit != "" && d.Case.Commit != c.CommitSHA {
+		return nil
+	}
+	if d.Error != "" {
+		return nil
+	}
+	return &d
+}
+
+// clearBenchArtifacts removes a stale report before its case is rerun, so a
+// failed rerun cannot leave a previous verdict next to a new decision.json.
+func clearBenchArtifacts(dir string) {
+	for _, name := range benchArtifacts {
+		_ = os.Remove(filepath.Join(dir, name))
+	}
+}
+
+func writeBenchDecision(dir string, d *Decision) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(d, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	return os.WriteFile(filepath.Join(dir, "decision.json"), b, 0o644)
+}
+
+func writeBenchOutputs(outDir string, cases []BenchCase, results map[string]*Decision, summary BenchSummary) error {
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return fmt.Errorf("create bench out dir: %w", err)
+	}
+
+	b, err := json.MarshalIndent(summary, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode bench summary: %w", err)
+	}
+	b = append(b, '\n')
+	if err := os.WriteFile(filepath.Join(outDir, "metrics.json"), b, 0o644); err != nil {
+		return fmt.Errorf("write metrics.json: %w", err)
+	}
+
+	md := renderBenchMetrics(cases, results, summary)
+	if err := os.WriteFile(filepath.Join(outDir, "metrics.md"), []byte(md), 0o644); err != nil {
+		return fmt.Errorf("write metrics.md: %w", err)
+	}
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	for _, c := range cases {
+		row := benchCaseRow{TaskID: c.TaskID, GroundTruth: c.GroundTruth}
+		if d := results[c.TaskID]; d != nil {
+			row.Verdict = d.Verdict
+			row.Category = d.Category
+			row.Accepted = d.Policy.Accepted
+			row.ElapsedMS = d.ElapsedMS
+			row.ToolCalls = d.Usage.ToolCalls
+			row.Error = d.Error
+		} else {
+			row.Error = "no decision"
+		}
+		if err := enc.Encode(row); err != nil {
+			return fmt.Errorf("encode cases.jsonl: %w", err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "cases.jsonl"), buf.Bytes(), 0o644); err != nil {
+		return fmt.Errorf("write cases.jsonl: %w", err)
+	}
+	return nil
+}
+
+func renderBenchMetrics(cases []BenchCase, results map[string]*Decision, s BenchSummary) string {
+	var b strings.Builder
+	b.WriteString("# VEX-Bench results\n\n")
+	b.WriteString("| Metric | Value |\n|---|---|\n")
+	row := func(k, v string) {
+		fmt.Fprintf(&b, "| %s | %s |\n", k, v)
+	}
+	row("Tasks", strconv.Itoa(s.Tasks))
+	row("Exploitable", strconv.Itoa(s.Exploitable))
+	row("Not exploitable", strconv.Itoa(s.NotExploitable))
+	row("Decided", strconv.Itoa(s.Decided))
+	row("Correct", strconv.Itoa(s.Correct))
+	row("False safe", strconv.Itoa(s.FalseSafe))
+	row("False positive", strconv.Itoa(s.FalsePositive))
+	row("Abstain", strconv.Itoa(s.Abstain))
+	row("Failed", strconv.Itoa(s.Failed))
+	row("Category correct", strconv.Itoa(s.CategoryCorrect))
+	row("Category accuracy", benchRate(s.CategoryAccuracy))
+	row("Accuracy", benchRate(s.Accuracy))
+	row("Decided rate", benchRate(s.DecidedRate))
+	row("Safe clear rate", benchRate(s.SafeClearRate))
+	row("Exploitability recall", benchRate(s.ExploitabilityRecall))
+	row("Elapsed", fmt.Sprintf("%d ms", s.ElapsedMS))
+
+	b.WriteString("\n## Cases\n\n")
+	b.WriteString("| Task | GT | Verdict | Category | Accepted | Elapsed ms | Tool calls | Error |\n")
+	b.WriteString("|---|---|---|---|---|---|---|---|\n")
+	for _, c := range cases {
+		var (
+			verdict   Verdict
+			category  Category
+			accepted  bool
+			elapsedMS int64
+			toolCalls int
+			errText   string
+		)
+		if d := results[c.TaskID]; d != nil {
+			verdict = d.Verdict
+			category = d.Category
+			accepted = d.Policy.Accepted
+			elapsedMS = d.ElapsedMS
+			toolCalls = d.Usage.ToolCalls
+			errText = d.Error
+		}
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %t | %d | %d | %s |\n",
+			benchCell(c.TaskID), benchCell(c.GroundTruth), benchCell(string(verdict)),
+			benchCell(string(category)), accepted, elapsedMS, toolCalls, benchCell(errText))
+	}
+	return b.String()
+}
+
+func benchRate(v float64) string {
+	return fmt.Sprintf("%.1f%%", v*100)
+}
+
+func benchCell(s string) string {
+	s = strings.ReplaceAll(s, "|", `\|`)
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return s
+}

@@ -1,0 +1,282 @@
+package triage
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	decisionJSONName = "decision.json"
+	decisionMDName   = "decision.md"
+	vexJSONName      = "vex.json"
+	transcriptName   = "transcript.jsonl"
+)
+
+// WriteReport writes decision.json, decision.md and vex.json into dir.
+func WriteReport(dir string, d *Decision) error {
+	if strings.TrimSpace(dir) == "" {
+		return fmt.Errorf("triage: report directory is empty")
+	}
+	if d == nil {
+		return fmt.Errorf("triage: decision is nil")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("triage: create report directory: %w", err)
+	}
+	raw, err := json.MarshalIndent(d, "", "  ")
+	if err != nil {
+		return fmt.Errorf("triage: encode %s: %w", decisionJSONName, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, decisionJSONName), append(raw, '\n'), 0o644); err != nil {
+		return fmt.Errorf("triage: write %s: %w", decisionJSONName, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, decisionMDName), []byte(decisionMarkdown(d)), 0o644); err != nil {
+		return fmt.Errorf("triage: write %s: %w", decisionMDName, err)
+	}
+	vex, err := json.MarshalIndent(vexDocumentFor(d), "", "  ")
+	if err != nil {
+		return fmt.Errorf("triage: encode %s: %w", vexJSONName, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, vexJSONName), append(vex, '\n'), 0o644); err != nil {
+		return fmt.Errorf("triage: write %s: %w", vexJSONName, err)
+	}
+	return nil
+}
+
+// WriteTranscript writes the chat turns of one session as JSON lines next to
+// the decision, so a reader can see what the model was shown and what it
+// replied. The first line is the user prompt; system text is not stored.
+func WriteTranscript(dir string, messages []Message) error {
+	if strings.TrimSpace(dir) == "" {
+		return fmt.Errorf("triage: report directory is empty")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("triage: create report directory: %w", err)
+	}
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	for _, m := range messages {
+		if err := enc.Encode(m); err != nil {
+			return fmt.Errorf("triage: encode %s: %w", transcriptName, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, transcriptName), []byte(b.String()), 0o644); err != nil {
+		return fmt.Errorf("triage: write %s: %w", transcriptName, err)
+	}
+	return nil
+}
+
+// actionFor renders the one-line human action for a decision.
+func actionFor(d *Decision) string {
+	switch d.Verdict {
+	case VerdictExploitable:
+		return "Patch: update the affected module to a fixed version and re-check the call site."
+	case VerdictNotAffected:
+		return fmt.Sprintf("Close the ticket: %s is verified by the cited measurements.", d.Category)
+	default:
+		var reasons []string
+		for _, r := range d.Policy.Reasons {
+			if r = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(r), ".")); r != "" {
+				reasons = append(reasons, r)
+			}
+		}
+		if len(reasons) == 0 && strings.TrimSpace(d.Error) != "" {
+			reasons = append(reasons, strings.TrimSpace(strings.TrimSuffix(d.Error, ".")))
+		}
+		if len(reasons) == 0 {
+			return "Needs human review: no policy reasons recorded."
+		}
+		return "Needs human review: " + strings.Join(reasons, "; ") + "."
+	}
+}
+
+func decisionMarkdown(d *Decision) string {
+	var b strings.Builder
+	cve := nonEmpty(d.Case.CVE, "unknown")
+	verdict := d.Verdict
+	if verdict == "" {
+		verdict = VerdictUnknown
+	}
+	category := d.Category
+	if category == "" {
+		category = CategoryUncertain
+	}
+	fmt.Fprintf(&b, "# %s — %s (%s)\n\n", cve, verdict, category)
+	if summary := strings.TrimSpace(d.Summary); summary != "" {
+		b.WriteString(summary)
+		b.WriteString("\n\n")
+	}
+	if d.Case.RepoPath != "" {
+		fmt.Fprintf(&b, "Case: `%s`", d.Case.RepoPath)
+		if d.Case.Commit != "" {
+			fmt.Fprintf(&b, " at `%s`", d.Case.Commit)
+		}
+		b.WriteString("\n\n")
+	}
+	if d.Error != "" {
+		fmt.Fprintf(&b, "**Error:** %s\n\n", markdownInline(d.Error))
+	}
+	fmt.Fprintf(&b, "**Action:** %s\n\n", actionFor(d))
+
+	b.WriteString("## Evidence\n\n")
+	b.WriteString("| # | claim | check | scope | status | reason |\n")
+	b.WriteString("|---|-------|-------|-------|--------|--------|\n")
+	if len(d.Claims) == 0 {
+		b.WriteString("| _none_ | | | | | |\n")
+	}
+	for i, c := range d.Claims {
+		id := strings.TrimSpace(c.ID)
+		if id == "" {
+			id = fmt.Sprintf("c%d", i+1)
+		}
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s |\n",
+			markdownCell(id), markdownCell(c.Statement), markdownCell(string(c.Check)),
+			markdownCell(string(c.Scope)), markdownCell(string(c.Status)), markdownCell(c.Reason))
+	}
+
+	b.WriteString("\n## Open questions\n\n")
+	if len(d.OpenQuestions) == 0 {
+		b.WriteString("_None._\n")
+	} else {
+		for _, q := range d.OpenQuestions {
+			if q = strings.TrimSpace(q); q != "" {
+				fmt.Fprintf(&b, "- %s\n", markdownInline(q))
+			}
+		}
+	}
+
+	b.WriteString("\n## Measurement\n\n")
+	fmt.Fprintf(&b, "- model: requested=%s returned=%s\n",
+		nonEmpty(d.Model.Requested, "(unknown)"), nonEmpty(d.Model.Returned, "(unknown)"))
+	fmt.Fprintf(&b, "- llm calls: %d\n", d.Usage.LLMCalls)
+	fmt.Fprintf(&b, "- tool calls: %d\n", d.Usage.ToolCalls)
+	fmt.Fprintf(&b, "- tokens: prompt=%d completion=%d total=%d\n",
+		d.Usage.PromptTokens, d.Usage.CompletionTokens, d.Usage.TotalTokens)
+	fmt.Fprintf(&b, "- elapsed: %d ms\n", d.ElapsedMS)
+	return b.String()
+}
+
+func markdownCell(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	s = strings.ReplaceAll(s, "|", `\|`)
+	if len(s) > 400 {
+		s = strings.ToValidUTF8(s[:400], "") + "…"
+	}
+	return s
+}
+
+func markdownInline(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// --- OpenVEX 0.2.0 -------------------------------------------------------
+
+type vexDocument struct {
+	Context    string         `json:"@context"`
+	ID         string         `json:"@id"`
+	Author     string         `json:"author"`
+	Timestamp  string         `json:"timestamp"`
+	Version    int            `json:"version"`
+	Tooling    string         `json:"tooling,omitempty"`
+	Statements []vexStatement `json:"statements"`
+}
+
+type vexStatement struct {
+	Vulnerability   vexVulnerability `json:"vulnerability"`
+	Products        []vexProduct     `json:"products"`
+	Status          string           `json:"status"`
+	Justification   string           `json:"justification,omitempty"`
+	ImpactStatement string           `json:"impact_statement,omitempty"`
+	ActionStatement string           `json:"action_statement,omitempty"`
+}
+
+type vexVulnerability struct {
+	Name string `json:"name"`
+}
+
+type vexProduct struct {
+	ID string `json:"@id"`
+}
+
+func vexDocumentFor(d *Decision) vexDocument {
+	now := time.Now().UTC().Format(time.RFC3339)
+	product := vexProductID(d)
+	cve := nonEmpty(d.Case.CVE, "unknown")
+	sum := sha256.Sum256([]byte(cve + "|" + product + "|" + now))
+	st := vexStatement{
+		Vulnerability: vexVulnerability{Name: cve},
+		Products:      []vexProduct{{ID: product}},
+	}
+	switch d.Verdict {
+	case VerdictExploitable:
+		st.Status = "affected"
+		st.ActionStatement = actionFor(d)
+	case VerdictNotAffected:
+		st.Status = "not_affected"
+		st.Justification = vexJustification(d.Category)
+		st.ImpactStatement = vexImpact(d)
+	default:
+		st.Status = "under_investigation"
+		st.ImpactStatement = vexImpact(d)
+	}
+	return vexDocument{
+		Context:   "https://openvex.dev/ns/v0.2.0",
+		ID:        "https://izyan.dev/vex/" + hex.EncodeToString(sum[:16]),
+		Author:    "izyan triage",
+		Timestamp: now,
+		Version:   1,
+		Tooling:   "izyan " + SchemaVersion,
+		Statements: []vexStatement{
+			st,
+		},
+	}
+}
+
+func vexProductID(d *Decision) string {
+	name := strings.TrimSpace(d.Case.MainModule)
+	if name == "" {
+		name = "unknown-product"
+	}
+	if commit := strings.TrimSpace(d.Case.Commit); commit != "" {
+		return "pkg:golang/" + name + "@" + commit
+	}
+	return "pkg:golang/" + name
+}
+
+func vexImpact(d *Decision) string {
+	if d.Verdict == VerdictNotAffected {
+		if s := strings.TrimSpace(d.Summary); s != "" {
+			return s
+		}
+	}
+	if s := strings.TrimSpace(d.Error); s != "" {
+		return s
+	}
+	if len(d.Policy.Reasons) > 0 {
+		return strings.Join(d.Policy.Reasons, "; ")
+	}
+	return strings.TrimSpace(d.Summary)
+}
+
+// vexJustification maps the accepted category onto the OpenVEX justification
+// vocabulary. Empty for categories that cannot carry a not_affected status.
+func vexJustification(c Category) string {
+	switch c {
+	case CategoryCodeNotPresent, CategoryFalsePositive:
+		return "component_not_present"
+	case CategoryCodeNotReachable,
+		CategoryRequiresConfiguration, CategoryRequiresDependency, CategoryRequiresEnvironment:
+		return "vulnerable_code_not_in_execute_path"
+	case CategoryCompilerProtected, CategoryRuntimeProtected,
+		CategoryPerimeterProtected, CategoryMitigatingControlProtected:
+		return "vulnerable_code_cannot_be_controlled_by_adversary"
+	}
+	return ""
+}

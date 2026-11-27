@@ -14,24 +14,24 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fedorovmv/izyan/internal/affected"
-	"github.com/fedorovmv/izyan/internal/domain"
-	"github.com/fedorovmv/izyan/internal/evaluator"
-	"github.com/fedorovmv/izyan/internal/exploit"
-	"github.com/fedorovmv/izyan/internal/fix"
-	"github.com/fedorovmv/izyan/internal/goanalysis"
-	"github.com/fedorovmv/izyan/internal/llm"
-	"github.com/fedorovmv/izyan/internal/persistence/filesystem"
-	"github.com/fedorovmv/izyan/internal/report"
-	"github.com/fedorovmv/izyan/internal/repository"
-	"github.com/fedorovmv/izyan/internal/review"
-	"github.com/fedorovmv/izyan/internal/rootcause"
-	"github.com/fedorovmv/izyan/internal/states"
-	"github.com/fedorovmv/izyan/internal/toolaudit"
-	"github.com/fedorovmv/izyan/internal/toolchain"
-	"github.com/fedorovmv/izyan/internal/tracker"
-	"github.com/fedorovmv/izyan/internal/vulnerability"
-	"github.com/fedorovmv/izyan/internal/workflow"
+	"github.com/davniy/izyan/internal/affected"
+	"github.com/davniy/izyan/internal/domain"
+	"github.com/davniy/izyan/internal/evaluator"
+	"github.com/davniy/izyan/internal/exploit"
+	"github.com/davniy/izyan/internal/fix"
+	"github.com/davniy/izyan/internal/goanalysis"
+	"github.com/davniy/izyan/internal/llm"
+	"github.com/davniy/izyan/internal/persistence/filesystem"
+	"github.com/davniy/izyan/internal/report"
+	"github.com/davniy/izyan/internal/repository"
+	"github.com/davniy/izyan/internal/review"
+	"github.com/davniy/izyan/internal/rootcause"
+	"github.com/davniy/izyan/internal/states"
+	"github.com/davniy/izyan/internal/toolaudit"
+	"github.com/davniy/izyan/internal/toolchain"
+	"github.com/davniy/izyan/internal/tracker"
+	"github.com/davniy/izyan/internal/vulnerability"
+	"github.com/davniy/izyan/internal/workflow"
 )
 
 func main() {
@@ -48,6 +48,8 @@ func main() {
 		err = runEval(os.Args[2:])
 	case "remediate":
 		err = runRemediate(os.Args[2:])
+	case "triage":
+		err = runTriage(os.Args[2:])
 	case "knowledge":
 		err = runKnowledge(os.Args[2:])
 	case "version", "-version", "--version", "-v":
@@ -69,6 +71,8 @@ func usage() {
   izyan eval    --corpus <path> [--repo <path>] [--case <id|glob>] [-j <n>] [--clean] [options]  # corpus regression run
   izyan remediate --repo <path> --vuln <id> [--apply] [--run-tests]  # plan/apply fix + re-analyze
   izyan knowledge [--knowledge <path>]  # dump the effective ecosystem knowledge base
+  izyan triage  --cve <id> --repo <path> --out <dir> [--commit <sha>] [--model <id>] [--llm-env <file>]  # one ticket: exploitability decision
+  izyan triage bench --tasks <vex_bench.jsonl> --repos-dir <dir> --out <dir> [--case <glob>] [--workers <n>]  # VEX-Bench run
   izyan version                           # show version information
 
 options:

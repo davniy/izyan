@@ -1,0 +1,215 @@
+package triage
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+)
+
+const (
+	// preMeasureMaxPackages bounds the advisory packages measured up front.
+	preMeasureMaxPackages = 4
+	// preMeasureMaxImports bounds the import paths measured per package.
+	preMeasureMaxImports = 6
+	// preMeasureMaxSymbols bounds the symbols measured per package.
+	preMeasureMaxSymbols = 10
+	// preMeasureMaxObservations bounds the whole seed list so the prompt and
+	// the verification map stay small.
+	preMeasureMaxObservations = 40
+	// preMeasureWorkers is the largest number of scans in flight at once.
+	preMeasureWorkers = 4
+)
+
+// preMeasurePackage is one advisory package with the caps already applied and
+// the module that provides it resolved as far as the snapshot allows.
+type preMeasurePackage struct {
+	modulePath string
+	inGraph    bool
+	resolved   bool
+	imports    []string
+	symbols    []string
+}
+
+// preMeasureSpec is one planned scan. Identifiers are assigned only after the
+// scans finish, so the seed ids follow build order, not completion order.
+type preMeasureSpec struct {
+	kind ObservationKind
+	args map[string]any
+}
+
+// preMeasureResult is one finished scan; done is false when the context
+// stopped the scan before it produced a measurement.
+type preMeasureResult struct {
+	obs  Observation
+	done bool
+}
+
+// PreMeasure runs the deterministic first pass an analyst would run: for every
+// Go affected package the advisory names, it measures the installed module, the
+// first-party and whole-snapshot occurrences of each import path, and the
+// declarations and callers of each listed symbol. Results are ordinary
+// observations with canonical text and hash, so the model can cite them and the
+// verifier can replay them.
+func PreMeasure(ctx context.Context, env Env, adv *Advisory, log func(format string, args ...any)) []Observation {
+	if adv == nil {
+		return nil
+	}
+	packages := preMeasurePackages(env, adv)
+	specs := preMeasureSpecs(packages)
+	if len(specs) == 0 {
+		return nil
+	}
+
+	results := make([]preMeasureResult, len(specs))
+	jobs := make(chan int, len(specs))
+	for i := range specs {
+		jobs <- i
+	}
+	close(jobs)
+
+	workers := preMeasureWorkers
+	if len(specs) < workers {
+		workers = len(specs)
+	}
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				spec := specs[i]
+				obs := Observation{Kind: spec.kind, Args: spec.args}
+				result, hash, err := ExecuteObservation(ctx, env, spec.kind, spec.args)
+				if err != nil {
+					// A context that ended mid-scan did not measure anything;
+					// only a completed scan (with a real error) is observable.
+					if ctx.Err() != nil {
+						continue
+					}
+					obs.Error = err.Error()
+				} else {
+					obs.Result = result
+					obs.Hash = hash
+				}
+				results[i] = preMeasureResult{obs: obs, done: true}
+			}
+		}()
+	}
+	wg.Wait()
+
+	out := make([]Observation, 0, len(specs))
+	for i := range results {
+		if !results[i].done {
+			continue
+		}
+		obs := results[i].obs
+		obs.ID = fmt.Sprintf("pre-%d", len(out)+1)
+		out = append(out, obs)
+		if obs.Error != "" && log != nil {
+			log("triage: pre-measure %s %v: %s", obs.Kind, obs.Args, obs.Error)
+		}
+	}
+	return out
+}
+
+// preMeasurePackages applies the per-advisory caps and resolves each package's
+// module through the graph and the readable dependency sources.
+func preMeasurePackages(env Env, adv *Advisory) []preMeasurePackage {
+	graph, graphErr := LoadModuleGraph(env.Repo)
+	var out []preMeasurePackage
+	for _, p := range adv.GoPackages() {
+		if len(out) >= preMeasureMaxPackages {
+			break
+		}
+		pkg := strings.TrimSpace(p.Package)
+		if pkg == "" {
+			continue
+		}
+		var plan preMeasurePackage
+		if graphErr == nil && graph != nil {
+			if m, ok := moduleForPackage(graph, pkg); ok && m.Path != "" {
+				plan.modulePath = m.Path
+				plan.inGraph = true
+			}
+		}
+		if plan.modulePath == "" {
+			if mod, ok := sourceModuleForPackage(env.Sources, pkg); ok {
+				plan.modulePath = mod
+			}
+		}
+		if plan.modulePath != "" {
+			if _, _, ok := env.Sources.Resolve(plan.modulePath); ok {
+				plan.resolved = true
+			}
+		}
+		for _, ip := range p.ImportPaths {
+			if ip = strings.TrimSpace(ip); ip == "" {
+				continue
+			}
+			plan.imports = append(plan.imports, ip)
+			if len(plan.imports) >= preMeasureMaxImports {
+				break
+			}
+		}
+		for _, sym := range p.Symbols {
+			if sym = strings.TrimSpace(sym); sym == "" {
+				continue
+			}
+			plan.symbols = append(plan.symbols, sym)
+			if len(plan.symbols) >= preMeasureMaxSymbols {
+				break
+			}
+		}
+		out = append(out, plan)
+	}
+	return out
+}
+
+// preMeasureSpecs orders the plan modules, then import paths, then symbols, so
+// the most decisive facts survive the observation cap.
+func preMeasureSpecs(packages []preMeasurePackage) []preMeasureSpec {
+	var specs []preMeasureSpec
+	add := func(kind ObservationKind, args map[string]any) {
+		if len(specs) >= preMeasureMaxObservations {
+			return
+		}
+		specs = append(specs, preMeasureSpec{kind: kind, args: args})
+	}
+	scopeFor := func(p preMeasurePackage) Scope {
+		if p.resolved {
+			return Scope(moduleScopePrefix + p.modulePath)
+		}
+		return ScopeVendor
+	}
+
+	for _, p := range packages {
+		if !p.inGraph {
+			continue
+		}
+		add(KindModules, map[string]any{"path": p.modulePath})
+	}
+	for _, p := range packages {
+		for _, ip := range p.imports {
+			add(KindSearch, map[string]any{"subject": ip, "scope": string(ScopeFirstParty)})
+			add(KindSearch, map[string]any{"subject": ip, "scope": string(ScopeAllGo)})
+			// Third-party references live in the vendor tree; without this
+			// scan a first-party import absence looks like unreachability.
+			add(KindSearch, map[string]any{"subject": ip, "scope": string(ScopeVendor)})
+		}
+	}
+	for _, p := range packages {
+		scope := scopeFor(p)
+		for _, sym := range p.symbols {
+			add(KindSymbols, map[string]any{"subject": sym, "scope": string(scope)})
+			name := lastSegment(sym, ".")
+			add(KindSearch, map[string]any{"subject": name + "(", "scope": string(scope)})
+			add(KindSearch, map[string]any{"subject": name, "scope": string(ScopeFirstParty)})
+			add(KindSearch, map[string]any{"subject": name, "scope": string(scope)})
+		}
+	}
+	return specs
+}

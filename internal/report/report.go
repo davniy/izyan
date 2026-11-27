@@ -14,8 +14,8 @@ import (
 
 	"golang.org/x/mod/semver"
 
-	"github.com/fedorovmv/izyan/internal/domain"
-	"github.com/fedorovmv/izyan/internal/risk"
+	"github.com/davniy/izyan/internal/domain"
+	"github.com/davniy/izyan/internal/risk"
 )
 
 // Write stores report.json, openvex.json, cyclonedx.json, the human reports

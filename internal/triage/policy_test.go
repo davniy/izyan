@@ -1,0 +1,712 @@
+package triage
+
+import (
+	"strings"
+	"testing"
+)
+
+func policyClaim(id string, role ClaimRole, status VerifyStatus, check CheckKind, scope Scope) Claim {
+	return Claim{
+		ID:     id,
+		Role:   role,
+		Status: status,
+		Check:  check,
+		Scope:  scope,
+	}
+}
+
+func claimOn(id string, role ClaimRole, status VerifyStatus, check CheckKind, scope Scope, subject string) Claim {
+	c := policyClaim(id, role, status, check, scope)
+	c.Subject = subject
+	return c
+}
+
+func policyAdvisory() *Advisory {
+	return &Advisory{Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     "example.com/vulnlib",
+		Intervals:   []VersionInterval{{Introduced: "0", Fixed: "1.2.0"}},
+		Symbols:     []string{"vulnlib.ServeAgent", "Handler"},
+		ImportPaths: []string{"example.com/vulnlib/agent"},
+	}}}
+}
+
+func importPathAdvisory() *Advisory {
+	return &Advisory{Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     "example.com/vulnlib",
+		Intervals:   []VersionInterval{{Introduced: "0", Fixed: "1.2.0"}},
+		Symbols:     []string{"vulnlib.ServeAgent"},
+		ImportPaths: []string{"example.com/vulnlib/agent", "example.com/vulnlib/internal/agent"},
+	}}}
+}
+
+func TestPolicyTable(t *testing.T) {
+	adv := policyAdvisory()
+
+	occurrence := claimOn("c1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "ServeAgent")
+	symbol := claimOn("c1", RoleDecisive, StatusVerified, CheckSymbolPresent, ScopeFirstParty, "ServeAgent")
+	quote := claimOn("c2", RoleDecisive, StatusVerified, CheckQuote, "", "internal/server.go")
+	module := claimOn("c3", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
+	module.Want = "v1.0.0"
+	absentModule := module
+	absentModule.Want = "absent"
+	refuted := claimOn("bad", RoleDecisive, StatusRefuted, CheckOccurrence, ScopeFirstParty, "ServeAgent")
+
+	importAbsenceVendor := claimOn("i1", RoleDecisive, StatusVerified, CheckAbsence, ScopeVendor, "example.com/vulnlib/agent")
+	symbolAbsentVendor := claimOn("s1", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeVendor, "ServeAgent")
+	importAbsenceFirstParty := claimOn("i2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib/agent")
+	importAbsenceVendorFP := claimOn("i3", RoleDecisive, StatusVerified, CheckAbsence, ScopeVendor, "example.com/vulnlib/agent")
+	symbolAbsenceFirstParty := claimOn("s2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "ServeAgent")
+	symbolAbsentFirstParty := claimOn("s3", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, "ServeAgent")
+	symbolAbsentAllGo := claimOn("s5", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeAllGo, "ServeAgent")
+	symbolAbsentVendorFP := claimOn("s6", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeAllGo, "ServeAgent")
+	unboundPresence := claimOn("u1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "UnrelatedFunction")
+	presenceAllGo := claimOn("a1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeAllGo, "ServeAgent")
+	unverifiedClaim := claimOn("v1", RoleDecisive, StatusUnverified, CheckOccurrence, ScopeFirstParty, "ServeAgent")
+	symbolLive := claimOn("l1", RoleDecisive, StatusVerified, CheckSymbolLive, Scope("module:example.com/vulnlib"), "ServeAgent")
+	symbolNotLive := claimOn("n1", RoleDecisive, StatusVerified, CheckSymbolNotLive, Scope("module:example.com/vulnlib"), "ServeAgent")
+	importedFirstParty := claimOn("p1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "example.com/vulnlib/agent")
+	transitiveImport := claimOn("t1", RoleDecisive, StatusVerified, CheckTransitiveImport, Scope("module:example.org/wrapper"), "example.org/wrapper/spdy")
+	transitiveUse := claimOn("t2", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "example.org/wrapper/spdy")
+
+	cases := []struct {
+		name     string
+		category Category
+		claims   []Claim
+		adv      *Advisory
+		accepted bool
+		reason   string
+	}{
+		{
+			name:     "empty category",
+			category: "",
+			claims:   []Claim{occurrence},
+			reason:   "category is empty",
+		},
+		{
+			name:     "unknown category",
+			category: Category("definitely_not_a_category"),
+			claims:   []Claim{occurrence},
+			reason:   "unknown category",
+		},
+		{
+			name:     "no decisive claims",
+			category: CategoryFalsePositive,
+			claims:   []Claim{claimOn("c1", RoleSupporting, StatusVerified, CheckQuote, "", "main.go")},
+			reason:   "no decisive claims",
+		},
+		{
+			name:     "decisive refuted vetoes verified evidence",
+			category: CategoryCodeNotPresent,
+			claims:   []Claim{importAbsenceVendorFP, symbolAbsentVendor, refuted},
+			adv:      adv,
+			reason:   "bad",
+		},
+		{
+			name:     "decisive unverified vetoes verified evidence",
+			category: CategoryFalsePositive,
+			claims:   []Claim{quote, unverifiedClaim},
+			reason:   "decisive claims unverified",
+		},
+		{
+			name:     "uncertain always abstains",
+			category: CategoryUncertain,
+			claims:   []Claim{quote},
+			reason:   "uncertain",
+		},
+		{
+			name:     "vulnerable presence",
+			category: CategoryVulnerable,
+			claims:   []Claim{occurrence},
+			accepted: true,
+		},
+		{
+			name:     "vulnerable symbol",
+			category: CategoryVulnerable,
+			claims:   []Claim{symbol},
+			accepted: true,
+		},
+		{
+			name:     "vulnerable presence outside first party",
+			category: CategoryVulnerable,
+			claims:   []Claim{presenceAllGo},
+			reason:   "first_party",
+		},
+		{
+			name:     "vulnerable subject not named by advisory",
+			category: CategoryVulnerable,
+			claims:   []Claim{unboundPresence, module},
+			adv:      adv,
+			reason:   "not named by the advisory",
+		},
+		{
+			name:     "vulnerable with advisory needs module version",
+			category: CategoryVulnerable,
+			claims:   []Claim{occurrence},
+			adv:      adv,
+			reason:   "module_version",
+		},
+		{
+			name:     "vulnerable with advisory and module version",
+			category: CategoryVulnerable,
+			claims:   []Claim{occurrence, module},
+			adv:      adv,
+			accepted: true,
+		},
+		{
+			name:     "vulnerable cannot rest on an absent module",
+			category: CategoryVulnerable,
+			claims:   []Claim{occurrence, absentModule},
+			adv:      adv,
+			reason:   "module_version",
+		},
+		{
+			name:     "vulnerable symbol_live and first-party import",
+			category: CategoryVulnerable,
+			claims:   []Claim{module, symbolLive, importedFirstParty},
+			adv:      adv,
+			accepted: true,
+		},
+		{
+			name:     "vulnerable transitive import form",
+			category: CategoryVulnerable,
+			claims:   []Claim{module, transitiveImport, transitiveUse},
+			adv:      adv,
+			accepted: true,
+		},
+		{
+			name:     "vulnerable import path alone is not enough",
+			category: CategoryVulnerable,
+			claims:   []Claim{module, importedFirstParty},
+			adv:      adv,
+			reason:   "symbol_live",
+		},
+		{
+			name:     "code not present in vendor",
+			category: CategoryCodeNotPresent,
+			claims:   []Claim{importAbsenceVendor, symbolAbsentVendor},
+			adv:      adv,
+			accepted: true,
+		},
+		{
+			name:     "code not present in all_go",
+			category: CategoryCodeNotPresent,
+			claims: []Claim{
+				claimOn("i4", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib/agent"),
+				symbolAbsentAllGo,
+			},
+			adv:      adv,
+			accepted: true,
+		},
+		{
+			name:     "code not present with absent module",
+			category: CategoryCodeNotPresent,
+			claims:   []Claim{importAbsenceVendor, absentModule},
+			adv:      adv,
+			accepted: true,
+		},
+		{
+			name:     "code not present in first_party scope is too narrow",
+			category: CategoryCodeNotPresent,
+			claims:   []Claim{importAbsenceFirstParty, symbolAbsentVendorFP},
+			adv:      adv,
+			reason:   "all_go, vendor or repo",
+		},
+		{
+			name:     "code not present version only",
+			category: CategoryCodeNotPresent,
+			claims:   []Claim{absentModule},
+			adv:      adv,
+			reason:   "version fact alone",
+		},
+		{
+			name:     "code not reachable in first_party",
+			category: CategoryCodeNotReachable,
+			claims:   []Claim{importAbsenceFirstParty, symbolAbsenceFirstParty},
+			adv:      adv,
+			accepted: true,
+		},
+		{
+			name:     "code not reachable symbol absent",
+			category: CategoryCodeNotReachable,
+			claims:   []Claim{importAbsenceFirstParty, symbolAbsentFirstParty},
+			adv:      adv,
+			accepted: true,
+		},
+		{
+			name:     "code not reachable symbol_not_live",
+			category: CategoryCodeNotReachable,
+			claims:   []Claim{symbolNotLive, symbolAbsenceFirstParty},
+			adv:      adv,
+			accepted: true,
+		},
+		{
+			name:     "code not reachable from vendor is wrong scope",
+			category: CategoryCodeNotReachable,
+			claims:   []Claim{importAbsenceVendor, symbolAbsenceFirstParty},
+			adv:      adv,
+			reason:   "first_party",
+		},
+		{
+			name:     "requires configuration gate and code",
+			category: CategoryRequiresConfiguration,
+			claims:   []Claim{quote, occurrence},
+			accepted: true,
+		},
+		{
+			name:     "requires configuration transitive presence",
+			category: CategoryRequiresConfiguration,
+			claims:   []Claim{quote, transitiveImport, transitiveUse},
+			adv:      adv,
+			accepted: true,
+		},
+		{
+			name:     "requires dependency needs code presence",
+			category: CategoryRequiresDependency,
+			claims:   []Claim{quote},
+			reason:   "occurrence or symbol_present",
+		},
+		{
+			name:     "requires environment symbol presence",
+			category: CategoryRequiresEnvironment,
+			claims:   []Claim{quote, symbol},
+			accepted: true,
+		},
+		{
+			name:     "compiler protected quote and code",
+			category: CategoryCompilerProtected,
+			claims:   []Claim{quote, occurrence},
+			accepted: true,
+		},
+		{
+			name:     "runtime protected needs quote",
+			category: CategoryRuntimeProtected,
+			claims:   []Claim{occurrence},
+			reason:   "quote",
+		},
+		{
+			name:     "perimeter protected symbol presence",
+			category: CategoryPerimeterProtected,
+			claims:   []Claim{quote, symbol},
+			accepted: true,
+		},
+		{
+			name:     "mitigating control protected",
+			category: CategoryMitigatingControlProtected,
+			claims:   []Claim{quote, occurrence},
+			accepted: true,
+		},
+		{
+			name:     "false positive quote",
+			category: CategoryFalsePositive,
+			claims:   []Claim{quote},
+			accepted: true,
+		},
+		{
+			name:     "false positive needs quote",
+			category: CategoryFalsePositive,
+			claims:   []Claim{occurrence, module},
+			reason:   "quote",
+		},
+		{
+			name:     "false positive rejects vendor quote",
+			category: CategoryFalsePositive,
+			claims:   []Claim{claimOn("c9", RoleDecisive, StatusVerified, CheckQuote, "", "vendor/example.com/vulnlib/agent/client.go")},
+			reason:   "quote",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := decide(tc.category, tc.claims, tc.adv)
+			if got.Accepted != tc.accepted {
+				t.Fatalf("accepted=%v want %v (reasons=%v)", got.Accepted, tc.accepted, got.Reasons)
+			}
+			if tc.reason != "" {
+				if len(got.Reasons) == 0 {
+					t.Fatalf("expected reason containing %q, got none", tc.reason)
+				}
+				if !strings.Contains(strings.Join(got.Reasons, " "), tc.reason) {
+					t.Fatalf("reasons=%v do not mention %q", got.Reasons, tc.reason)
+				}
+			}
+			if tc.accepted && len(got.Reasons) != 0 {
+				t.Fatalf("accepted category carries rejection reasons: %v", got.Reasons)
+			}
+		})
+	}
+}
+
+func TestDecideUnverifiedDecisiveVeto(t *testing.T) {
+	verified := claimOn("c1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "ServeAgent")
+	unverified := claimOn("c2", RoleDecisive, StatusUnverified, CheckQuote, "", "internal/server.go")
+	unset := claimOn("c3", RoleDecisive, "", CheckQuote, "", "internal/server.go")
+
+	got := Decide(CategoryVulnerable, []Claim{verified, unverified})
+	if got.Accepted {
+		t.Fatal("an unverified decisive claim must not be accepted")
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "decisive claims unverified: c2") {
+		t.Fatalf("unverified claim id missing from reasons: %v", got.Reasons)
+	}
+
+	got = Decide(CategoryVulnerable, []Claim{verified, unset})
+	if got.Accepted || !strings.Contains(strings.Join(got.Reasons, " "), "c3") {
+		t.Fatalf("a decisive claim with no status must be vetoed: %+v", got)
+	}
+
+	supporting := claimOn("s1", RoleSupporting, StatusUnverified, CheckOther, "", "notes")
+	got = Decide(CategoryVulnerable, []Claim{verified, supporting})
+	if !got.Accepted {
+		t.Fatalf("a supporting other claim does not veto: %+v", got)
+	}
+}
+
+func TestDecideAdvisoryBinding(t *testing.T) {
+	adv := policyAdvisory()
+
+	unbound := claimOn("c1", RoleDecisive, StatusVerified, CheckAbsence, ScopeVendor, "example.org/unrelated/pkg")
+	got := decide(CategoryCodeNotPresent, []Claim{unbound}, adv)
+	if got.Accepted {
+		t.Fatal("an unbound absence must not be accepted")
+	}
+	want := "c1: subject example.org/unrelated/pkg is not named by the advisory"
+	if !strings.Contains(strings.Join(got.Reasons, " "), want) {
+		t.Fatalf("reasons=%v do not mention %q", got.Reasons, want)
+	}
+
+	bound := []Claim{
+		claimOn("c1", RoleDecisive, StatusVerified, CheckAbsence, ScopeVendor, "example.com/vulnlib/agent"),
+		claimOn("c2", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeVendor, "ServeAgent"),
+	}
+	if got := decide(CategoryCodeNotPresent, bound, adv); !got.Accepted {
+		t.Fatalf("bound absence should be accepted: %+v", got)
+	}
+
+	presence := claimOn("c3", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "ServeAgent")
+	if got := Decide(CategoryVulnerable, []Claim{presence}); !got.Accepted {
+		t.Fatalf("nil advisory has nothing to bind to: %+v", got)
+	}
+	if got := decide(CategoryVulnerable, []Claim{presence}, &Advisory{}); !got.Accepted {
+		t.Fatalf("advisory without names has nothing to bind to: %+v", got)
+	}
+
+	qualified := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   "example.com/vulnlib",
+		Symbols:   []string{"MapClaims.VerifyAudience"},
+	}}}
+	segment := claimOn("c4", RoleDecisive, StatusVerified, CheckSymbolPresent, ScopeFirstParty, "VerifyAudience")
+	if !boundToAdvisory(segment, qualified) {
+		t.Fatal("a symbol's last dot segment must bind")
+	}
+
+	subpackage := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   "example.com/vulnlib/agent",
+	}}}
+	if !moduleVersionBound("example.com/vulnlib", subpackage) {
+		t.Fatal("a module that provides an advisory package must bind a module_version claim")
+	}
+	if moduleVersionBound("example.com/other", subpackage) {
+		t.Fatal("an unrelated module must not bind a module_version claim")
+	}
+}
+
+func TestDecideCodeNotReachableRequiresImportAndSymbolAbsence(t *testing.T) {
+	adv := policyAdvisory()
+	importAbsence := claimOn("c1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib/agent")
+	symbolAbsence := claimOn("c2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "ServeAgent")
+	symbolAbsent := claimOn("c3", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, "ServeAgent")
+
+	got := decide(CategoryCodeNotReachable, []Claim{importAbsence}, adv)
+	if got.Accepted {
+		t.Fatal("code_not_reachable needs a symbol absence too")
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "symbol") {
+		t.Fatalf("missing symbol-absence reason: %v", got.Reasons)
+	}
+
+	got = decide(CategoryCodeNotReachable, []Claim{symbolAbsence}, adv)
+	if got.Accepted {
+		t.Fatal("code_not_reachable needs the import absence too")
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "import path") {
+		t.Fatalf("missing import-absence reason: %v", got.Reasons)
+	}
+
+	if got := decide(CategoryCodeNotReachable, []Claim{importAbsence, symbolAbsence}, adv); !got.Accepted {
+		t.Fatalf("import and symbol absence should be accepted: %+v", got)
+	}
+
+	importAllGo := claimOn("c4", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib/agent")
+	if got := decide(CategoryCodeNotReachable, []Claim{importAllGo, symbolAbsent}, adv); !got.Accepted {
+		t.Fatalf("all_go import absence and first_party symbol_absent should be accepted: %+v", got)
+	}
+}
+
+func TestDecideVulnerableRequiresFirstPartyScope(t *testing.T) {
+	adv := policyAdvisory()
+	module := claimOn("c3", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
+	module.Want = "v1.0.0"
+
+	allGo := claimOn("c1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeAllGo, "ServeAgent")
+	got := decide(CategoryVulnerable, []Claim{allGo, module}, adv)
+	if got.Accepted {
+		t.Fatal("an all_go hit is not first-party usage")
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "first_party") {
+		t.Fatalf("missing first_party reason: %v", got.Reasons)
+	}
+
+	moduleScope := claimOn("c2", RoleDecisive, StatusVerified, CheckOccurrence, Scope("module:example.com/vulnlib"), "ServeAgent")
+	if got := decide(CategoryVulnerable, []Claim{moduleScope, module}, adv); got.Accepted {
+		t.Fatal("a module-scope hit is not first-party usage")
+	}
+
+	firstParty := claimOn("c4", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "ServeAgent")
+	if got := decide(CategoryVulnerable, []Claim{firstParty, module}, adv); !got.Accepted {
+		t.Fatalf("a first-party hit should be accepted: %+v", got)
+	}
+}
+
+func TestDecideQuoteRejectsVendorPath(t *testing.T) {
+	bad := []string{
+		"vendor/github.com/example/dep/client.go",
+		"testdata/fixtures/handler.go",
+		"internal/server_test.go",
+	}
+	for _, path := range bad {
+		got := Decide(CategoryFalsePositive, []Claim{
+			claimOn("q1", RoleDecisive, StatusVerified, CheckQuote, "", path),
+		})
+		if got.Accepted {
+			t.Fatalf("quote from %s should not be accepted", path)
+		}
+		if !strings.Contains(strings.Join(got.Reasons, " "), "quote") {
+			t.Fatalf("quote rejection reason missing for %s: %v", path, got.Reasons)
+		}
+	}
+
+	got := Decide(CategoryFalsePositive, []Claim{
+		claimOn("q1", RoleDecisive, StatusVerified, CheckQuote, "", "internal/server.go"),
+	})
+	if !got.Accepted {
+		t.Fatalf("a first-party quote should be accepted: %+v", got)
+	}
+}
+
+func TestDecideCounters(t *testing.T) {
+	claims := []Claim{
+		policyClaim("c1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty),
+		policyClaim("c2", RoleDecisive, StatusRefuted, CheckQuote, ""),
+		policyClaim("c3", RoleDecisive, StatusUnverified, CheckOccurrence, ScopeFirstParty),
+		policyClaim("c4", RoleSupporting, StatusVerified, CheckQuote, ""),
+	}
+	got := Decide(CategoryCodeNotReachable, claims)
+	if got.Accepted {
+		t.Fatal("a refuted decisive claim must not be accepted")
+	}
+	if got.DecisiveVerified != 1 || got.DecisiveRefuted != 1 || got.DecisiveUnverified != 1 {
+		t.Fatalf("counters = %+v, want verified=1 refuted=1 unverified=1", got)
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "c2") {
+		t.Fatalf("refuted claim id missing from reasons: %v", got.Reasons)
+	}
+}
+
+func TestDecideEmptyRoleIsDecisive(t *testing.T) {
+	c := claimOn("c1", "", StatusVerified, CheckQuote, "", "main.go")
+	if got := Decide(CategoryFalsePositive, []Claim{c}); !got.Accepted {
+		t.Fatalf("unset role should default to decisive: %+v", got)
+	}
+}
+
+func TestDecideVulnerableSymbolLiveForm(t *testing.T) {
+	adv := importPathAdvisory()
+	module := claimOn("c1", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
+	module.Want = "v1.0.0"
+	live := claimOn("c2", RoleDecisive, StatusVerified, CheckSymbolLive, Scope(moduleScopePrefix+"example.com/vulnlib"), "ServeAgent")
+	imported := claimOn("c3", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "example.com/vulnlib/agent")
+
+	if got := decide(CategoryVulnerable, []Claim{module, live, imported}, adv); !got.Accepted {
+		t.Fatalf("symbol_live plus a first-party import should be accepted: %+v", got)
+	}
+
+	internal := claimOn("c4", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "example.com/vulnlib/internal/agent")
+	got := decide(CategoryVulnerable, []Claim{module, live, internal}, adv)
+	if got.Accepted {
+		t.Fatal("an internal/ import subject cannot show the product reaches the dependency")
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "symbol_live") {
+		t.Fatalf("missing symbol_live reason: %v", got.Reasons)
+	}
+}
+
+func TestDecideVulnerableImportPathAloneIsNotEnough(t *testing.T) {
+	adv := policyAdvisory()
+	module := claimOn("c1", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
+	module.Want = "v1.0.0"
+	imported := claimOn("c2", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "example.com/vulnlib/agent")
+
+	got := decide(CategoryVulnerable, []Claim{module, imported}, adv)
+	if got.Accepted {
+		t.Fatal("an import-path occurrence alone does not show the vulnerable symbol is referenced")
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "advisory symbol") {
+		t.Fatalf("missing advisory-symbol reason: %v", got.Reasons)
+	}
+}
+
+func TestDecideCodeNotReachableNotLiveForm(t *testing.T) {
+	adv := policyAdvisory()
+	notLive := claimOn("c1", RoleDecisive, StatusVerified, CheckSymbolNotLive, Scope(moduleScopePrefix+"example.com/vulnlib"), "ServeAgent")
+	symbolAbsent := claimOn("c2", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, "ServeAgent")
+
+	if got := decide(CategoryCodeNotReachable, []Claim{notLive, symbolAbsent}, adv); !got.Accepted {
+		t.Fatalf("symbol_not_live plus a first-party symbol absence should be accepted: %+v", got)
+	}
+
+	if got := decide(CategoryCodeNotReachable, []Claim{notLive}, adv); got.Accepted {
+		t.Fatal("symbol_not_live alone is not code_not_reachable")
+	}
+}
+
+func TestDecideCodeNotReachableInternalImportAbsenceRejected(t *testing.T) {
+	adv := importPathAdvisory()
+	internalAbsence := claimOn("c1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib/internal/agent")
+	symbolAbsence := claimOn("c2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "ServeAgent")
+
+	got := decide(CategoryCodeNotReachable, []Claim{internalAbsence, symbolAbsence}, adv)
+	if got.Accepted {
+		t.Fatal("absence of an internal/ import path cannot prove unreachability")
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "code_not_reachable needs") {
+		t.Fatalf("missing code_not_reachable reason: %v", got.Reasons)
+	}
+
+	importableAbsence := claimOn("c3", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib/agent")
+	if got := decide(CategoryCodeNotReachable, []Claim{importableAbsence, symbolAbsence}, adv); !got.Accepted {
+		t.Fatalf("an importable advisory path absence should be accepted: %+v", got)
+	}
+}
+
+func TestDecideImportable(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"example.com/vulnlib/agent", true},
+		{"example.com/vulnlib/internal/agent", false},
+		{"internal/agent", false},
+		{"example.com/vulnlib/plugin/agent", false},
+		{"example.com/vulnlib/plugins/agent", true},
+		{"example.com/vulnlib/foointernal/agent", true},
+	}
+	for _, tc := range cases {
+		if got := importable(tc.path); got != tc.want {
+			t.Errorf("importable(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestDecideVulnerableTransitiveForm(t *testing.T) {
+	adv := policyAdvisory()
+	module := claimOn("c1", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
+	module.Want = "v1.0.0"
+	dependency := "k8s.io/apimachinery/pkg/util/httpstream/spdy"
+	transitive := claimOn("c2", RoleDecisive, StatusVerified, CheckTransitiveImport, Scope(moduleScopePrefix+"k8s.io/apimachinery"), dependency)
+	used := claimOn("c3", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, dependency)
+
+	if got := decide(CategoryVulnerable, []Claim{module, transitive, used}, adv); !got.Accepted {
+		t.Fatalf("a transitive_import dependency plus its first-party occurrence should be accepted: %+v", got)
+	}
+
+	got := decide(CategoryVulnerable, []Claim{module, transitive}, adv)
+	if got.Accepted {
+		t.Fatal("a transitive_import claim without first-party usage must not be accepted")
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "transitive_import") {
+		t.Fatalf("missing transitive_import reason: %v", got.Reasons)
+	}
+
+	other := claimOn("c4", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "k8s.io/apimachinery/pkg/util/httpstream")
+	if got := decide(CategoryVulnerable, []Claim{module, transitive, other}, adv); got.Accepted {
+		t.Fatal("an occurrence of a different dependency must not pair with the transitive claim")
+	}
+}
+
+func TestDecideRequiresConfigurationTransitivePresence(t *testing.T) {
+	adv := policyAdvisory()
+	quote := claimOn("q1", RoleDecisive, StatusVerified, CheckQuote, "", "internal/server.go")
+	dependency := "example.org/wrapper/spdy"
+	transitive := claimOn("t1", RoleDecisive, StatusVerified, CheckTransitiveImport, Scope(moduleScopePrefix+"example.org/wrapper"), dependency)
+	used := claimOn("t2", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, dependency)
+
+	if got := decide(CategoryRequiresConfiguration, []Claim{quote, transitive, used}, adv); !got.Accepted {
+		t.Fatalf("a gate quote plus a transitive dependency used in first_party should be accepted: %+v", got)
+	}
+
+	got := decide(CategoryRequiresConfiguration, []Claim{quote, used}, adv)
+	if got.Accepted {
+		t.Fatal("an unbound first-party occurrence must not satisfy presence")
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "not named by the advisory") {
+		t.Fatalf("missing binding reason: %v", got.Reasons)
+	}
+}
+
+func TestDecideBoundFlagOverridesNames(t *testing.T) {
+	adv := policyAdvisory()
+	importAbsent := claimOn("c1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.org/lookalike/lib")
+	importAbsent.Bound = true
+	symbolAbsent := claimOn("c2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "UnrelatedHandler")
+	symbolAbsent.Bound = true
+
+	if got := decide(CategoryCodeNotReachable, []Claim{importAbsent, symbolAbsent}, adv); !got.Accepted {
+		t.Fatalf("a subject bound by measurement should satisfy binding: %+v", got)
+	}
+
+	importAbsent.Bound = false
+	symbolAbsent.Bound = false
+	got := decide(CategoryCodeNotReachable, []Claim{importAbsent, symbolAbsent}, adv)
+	if got.Accepted {
+		t.Fatal("subjects named by nothing in the advisory must not be accepted")
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "not named by the advisory") {
+		t.Fatalf("missing binding reason: %v", got.Reasons)
+	}
+}
+
+func TestDecideImportBindingChildAndParent(t *testing.T) {
+	adv := policyAdvisory()
+	child := claimOn("c1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib/agent/sub")
+	symbolAbsent := claimOn("c2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "ServeAgent")
+	if !isImportSubject(child, adv) {
+		t.Fatal("a child package of an advisory package must bind")
+	}
+	if got := decide(CategoryCodeNotReachable, []Claim{child, symbolAbsent}, adv); !got.Accepted {
+		t.Fatalf("a child package absence should be accepted: %+v", got)
+	}
+
+	parentAdv := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     "example.com/vulnlib/agent",
+		Symbols:     []string{"ServeAgent"},
+		ImportPaths: []string{"example.com/vulnlib/agent/client"},
+	}}}
+	parent := claimOn("p1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib")
+	if !isImportSubject(parent, parentAdv) {
+		t.Fatal("a parent package of an advisory import path must bind")
+	}
+	parentSymbolAbsent := claimOn("p2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "ServeAgent")
+	if got := decide(CategoryCodeNotReachable, []Claim{parent, parentSymbolAbsent}, parentAdv); !got.Accepted {
+		t.Fatalf("a parent package absence should be accepted: %+v", got)
+	}
+
+	nearMiss := claimOn("n1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnli")
+	if isImportSubject(nearMiss, adv) {
+		t.Fatal("a path that is not a slash-prefix of an advisory path must not bind")
+	}
+}

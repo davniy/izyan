@@ -1,0 +1,514 @@
+// Package triage is a lean vulnerability-triage engine for Go products.
+//
+// The invariant is one line: the model proposes a decision and the
+// observations it rests on; deterministic code replays exactly those
+// observations against the pinned snapshot and derives the verdict from the
+// replay. Nothing in this package knows a CVE, a product or a vulnerability
+// class: the only measurement primitives are file reads, literal searches,
+// declaration lookups, module-version lookups and allowlisted fetches.
+//
+// A model claim never becomes evidence by itself. It is admissible only when
+// its declared check can be recomputed from the snapshot, and a negative
+// verdict (NOT_AFFECTED) requires a verified decisive absence or gate claim.
+package triage
+
+import (
+	"context"
+	"net/http"
+	"time"
+)
+
+// SchemaVersion is the decision document schema emitted by Run.
+const SchemaVersion = "lean-triage/v1"
+
+// Category is the VEX-Bench classification vocabulary. The values match the
+// public benchmark categories so a decision can be scored without translation.
+type Category string
+
+const (
+	CategoryFalsePositive              Category = "false_positive"
+	CategoryCodeNotPresent             Category = "code_not_present"
+	CategoryCodeNotReachable           Category = "code_not_reachable"
+	CategoryRequiresConfiguration      Category = "requires_configuration"
+	CategoryRequiresDependency         Category = "requires_dependency"
+	CategoryRequiresEnvironment        Category = "requires_environment"
+	CategoryCompilerProtected          Category = "compiler_protected"
+	CategoryRuntimeProtected           Category = "runtime_protected"
+	CategoryPerimeterProtected         Category = "perimeter_protected"
+	CategoryMitigatingControlProtected Category = "mitigating_control_protected"
+	CategoryUncertain                  Category = "uncertain"
+	CategoryVulnerable                 Category = "vulnerable"
+)
+
+// Categories lists every accepted category in precedence order.
+var Categories = []Category{
+	CategoryFalsePositive,
+	CategoryCodeNotPresent,
+	CategoryCodeNotReachable,
+	CategoryRequiresConfiguration,
+	CategoryRequiresDependency,
+	CategoryRequiresEnvironment,
+	CategoryCompilerProtected,
+	CategoryRuntimeProtected,
+	CategoryPerimeterProtected,
+	CategoryMitigatingControlProtected,
+	CategoryUncertain,
+	CategoryVulnerable,
+}
+
+// Valid reports whether c is a member of Categories.
+func (c Category) Valid() bool {
+	for _, k := range Categories {
+		if c == k {
+			return true
+		}
+	}
+	return false
+}
+
+// Negative reports whether c claims the product is not exploitable.
+func (c Category) Negative() bool {
+	switch c {
+	case CategoryVulnerable, CategoryUncertain, "":
+		return false
+	}
+	return c.Valid()
+}
+
+// Verdict projects the category onto the tri-state decision.
+func (c Category) Verdict() Verdict {
+	switch {
+	case c == CategoryVulnerable:
+		return VerdictExploitable
+	case c.Negative():
+		return VerdictNotAffected
+	default:
+		return VerdictUnknown
+	}
+}
+
+// Verdict is the terminal triage answer.
+type Verdict string
+
+const (
+	VerdictExploitable Verdict = "EXPLOITABLE"
+	VerdictNotAffected Verdict = "NOT_AFFECTED"
+	VerdictUnknown     Verdict = "UNKNOWN"
+)
+
+// ObservationKind names a measurement primitive. Every kind is generic: it
+// takes a subject from the model and measures the snapshot.
+type ObservationKind string
+
+const (
+	// KindRead returns numbered lines of one snapshot file.
+	KindRead ObservationKind = "read"
+	// KindSearch returns literal-substring hits in one scope.
+	KindSearch ObservationKind = "search"
+	// KindSymbols returns declarations of a Go identifier in one scope.
+	KindSymbols ObservationKind = "symbols"
+	// KindModules returns the module graph, optionally one module's version
+	// and advisory-affected status.
+	KindModules ObservationKind = "modules"
+	// KindFetch returns the text of an allowlisted advisory reference URL.
+	KindFetch ObservationKind = "fetch"
+)
+
+// Scope names the file set a search or symbol lookup runs over. The engine
+// computes the file list; the model only picks a scope.
+type Scope string
+
+const (
+	// ScopeFirstParty is every non-test .go file outside vendor and testdata.
+	ScopeFirstParty Scope = "first_party"
+	// ScopeAllGo is every .go file outside vendor, tests included.
+	ScopeAllGo Scope = "all_go"
+	// ScopeVendor is every .go file under vendor.
+	ScopeVendor Scope = "vendor"
+	// ScopeRepo is every file in the snapshot, regardless of extension.
+	ScopeRepo Scope = "repo"
+)
+
+// Valid reports whether s is a known scope.
+func (s Scope) Valid() bool {
+	switch s {
+	case ScopeFirstParty, ScopeAllGo, ScopeVendor, ScopeRepo:
+		return true
+	}
+	return false
+}
+
+// Observation is one recorded tool call. The runtime fills Result and Hash
+// after executing it; the verifier recomputes Hash from the snapshot and
+// rejects a claim whose cited observation no longer replays.
+type Observation struct {
+	ID     string          `json:"id"`
+	Kind   ObservationKind `json:"kind"`
+	Args   map[string]any  `json:"args"`
+	Result string          `json:"result,omitempty"`
+	Hash   string          `json:"hash,omitempty"`
+	Error  string          `json:"error,omitempty"`
+}
+
+// CheckKind is the machine-checkable predicate behind a claim.
+type CheckKind string
+
+const (
+	// CheckSymbolPresent requires >=1 declaration of Subject in Scope.
+	CheckSymbolPresent CheckKind = "symbol_present"
+	// CheckSymbolAbsent requires 0 declarations of Subject in Scope.
+	CheckSymbolAbsent CheckKind = "symbol_absent"
+	// CheckOccurrence requires >=1 literal occurrence of Subject in Scope.
+	CheckOccurrence CheckKind = "occurrence"
+	// CheckAbsence requires 0 literal occurrences of Subject in Scope.
+	CheckAbsence CheckKind = "absence"
+	// CheckModuleVersion compares the product's version of Subject with Want
+	// ("absent", or a version string) and the advisory ranges.
+	CheckModuleVersion CheckKind = "module_version"
+	// CheckSymbolLive requires >=1 call site of Subject (an identifier or
+	// Type.Method named by the advisory) in a dependency source scope
+	// (module:<path> or vendor), excluding its declarations and comments: the
+	// library's own code invokes the vulnerable symbol, so a product using the
+	// library can reach it without naming it.
+	CheckSymbolLive CheckKind = "symbol_live"
+	// CheckSymbolNotLive requires 0 such call sites: neither the product nor
+	// the library names the symbol at a call site.
+	CheckSymbolNotLive CheckKind = "symbol_not_live"
+	// CheckTransitiveImport requires that the third-party package named by
+	// Subject (a module or package path present in the snapshot's vendor tree
+	// or materialized sources) imports an advisory import path: the product
+	// reaches the vulnerable package through that dependency.
+	CheckTransitiveImport CheckKind = "transitive_import"
+	// CheckQuote requires Quote to appear verbatim in the file named by
+	// Subject and in a cited read observation.
+	CheckQuote CheckKind = "quote"
+	// CheckOther is supporting only; the policy never accepts it as decisive.
+	CheckOther CheckKind = "other"
+)
+
+// Valid reports whether c is a recognized check.
+func (c CheckKind) Valid() bool {
+	switch c {
+	case CheckSymbolPresent, CheckSymbolAbsent, CheckOccurrence, CheckAbsence, CheckModuleVersion, CheckQuote, CheckSymbolLive, CheckSymbolNotLive, CheckTransitiveImport, CheckOther:
+		return true
+	}
+	return false
+}
+
+// ClaimRole separates claims that decide from claims that explain.
+type ClaimRole string
+
+const (
+	RoleDecisive   ClaimRole = "decisive"
+	RoleSupporting ClaimRole = "supporting"
+)
+
+// VerifyStatus is the outcome of replaying a claim.
+type VerifyStatus string
+
+const (
+	StatusVerified   VerifyStatus = "VERIFIED"
+	StatusRefuted    VerifyStatus = "REFUTED"
+	StatusUnverified VerifyStatus = "UNVERIFIED"
+)
+
+// Claim is one proposition the model used to reach its category. The verifier
+// replays the predicate itself; Observations only prove the model looked.
+type Claim struct {
+	ID           string       `json:"id"`
+	Statement    string       `json:"statement"`
+	Role         ClaimRole    `json:"role"`
+	Check        CheckKind    `json:"check"`
+	Subject      string       `json:"subject"`
+	Scope        Scope        `json:"scope,omitempty"`
+	Want         string       `json:"want,omitempty"`
+	Quote        string       `json:"quote,omitempty"`
+	Observations []string     `json:"observations,omitempty"`
+	Status       VerifyStatus `json:"status"`
+	Reason       string       `json:"reason,omitempty"`
+	// Bound records that the verifier tied Subject to the advisory by
+	// measurement (for example the subject is declared inside the affected
+	// module's source) even when the advisory text does not name it.
+	Bound bool `json:"bound,omitempty"`
+}
+
+// Advisory is the normalized public vulnerability record. Only Go-ecosystem
+// affected packages carry presence/version facts; the rest is context.
+type Advisory struct {
+	SchemaVersion string              `json:"schema_version"`
+	ID            string              `json:"id"`
+	Aliases       []string            `json:"aliases,omitempty"`
+	Summary       string              `json:"summary,omitempty"`
+	Details       string              `json:"details,omitempty"`
+	Affected      []AffectedPackage   `json:"affected,omitempty"`
+	References    []AdvisoryReference `json:"references,omitempty"`
+	Source        string              `json:"source,omitempty"`
+}
+
+// VersionInterval is one affected range exactly as the advisory states it:
+// half-open [Introduced, Fixed) or closed [Introduced, LastAffected]. An
+// Introduced of "0" means unbounded below. The bounds travel together so no
+// alignment step can pair a fix with the wrong introduction.
+type VersionInterval struct {
+	Introduced   string `json:"introduced"`
+	Fixed        string `json:"fixed,omitempty"`
+	LastAffected string `json:"last_affected,omitempty"`
+}
+
+// AffectedPackage is one affected[].entry of an OSV record.
+type AffectedPackage struct {
+	Ecosystem   string            `json:"ecosystem,omitempty"`
+	Package     string            `json:"package,omitempty"`
+	Intervals   []VersionInterval `json:"intervals,omitempty"`
+	Versions    []string          `json:"versions,omitempty"`
+	Symbols     []string          `json:"symbols,omitempty"`
+	ImportPaths []string          `json:"import_paths,omitempty"`
+}
+
+// AdvisoryReference is one reference URL.
+type AdvisoryReference struct {
+	Type string `json:"type,omitempty"`
+	URL  string `json:"url"`
+}
+
+// GoPackages returns the affected entries in the Go ecosystem.
+func (a *Advisory) GoPackages() []AffectedPackage {
+	if a == nil {
+		return nil
+	}
+	var out []AffectedPackage
+	for _, p := range a.Affected {
+		if p.Ecosystem == "Go" || p.Ecosystem == "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// ReferenceURLs returns every reference URL, deduplicated.
+func (a *Advisory) ReferenceURLs() []string {
+	if a == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, r := range a.References {
+		if r.URL == "" || seen[r.URL] {
+			continue
+		}
+		seen[r.URL] = true
+		out = append(out, r.URL)
+	}
+	return out
+}
+
+// VersionStatus is the advisory's verdict on an installed module version.
+type VersionStatus string
+
+const (
+	VersionAffected    VersionStatus = "affected"
+	VersionNotAffected VersionStatus = "not_affected"
+	VersionUnknown     VersionStatus = "unknown"
+)
+
+// Module is one selected module version in the product.
+type Module struct {
+	Path     string `json:"path"`
+	Version  string `json:"version"`
+	Indirect bool   `json:"indirect,omitempty"`
+}
+
+// ModuleGraph is the product's selected module set, read without invoking the
+// Go toolchain: vendor/modules.txt when vendored, else the main go.mod.
+type ModuleGraph struct {
+	MainPath  string   `json:"main_path,omitempty"`
+	GoVersion string   `json:"go_version,omitempty"`
+	Modules   []Module `json:"modules"`
+	Source    string   `json:"source,omitempty"` // vendor|gomod
+	Vendored  bool     `json:"vendored,omitempty"`
+}
+
+// ModuleSources records where the source of each dependency module can be
+// read: the snapshot's vendor tree, or a directory outside the snapshot pinned
+// to the graph's selected version. Observations over a module scope resolve
+// through it, so a replay reads the same bytes.
+type ModuleSources struct {
+	// Vendored lists modules whose source lives under <repo>/vendor.
+	Vendored map[string]bool `json:"vendored,omitempty"`
+	// Dirs maps a module path to a readable source directory outside the
+	// snapshot.
+	Dirs map[string]string `json:"dirs,omitempty"`
+	// Versions maps a module path to the version Dirs holds.
+	Versions map[string]string `json:"versions,omitempty"`
+}
+
+// Lookup returns the selected version of path, if present.
+func (g *ModuleGraph) Lookup(path string) (Module, bool) {
+	if g == nil {
+		return Module{}, false
+	}
+	for _, m := range g.Modules {
+		if m.Path == path {
+			return m, true
+		}
+	}
+	return Module{}, false
+}
+
+// Case is one triage request.
+type Case struct {
+	CVE      string
+	RepoPath string
+	Commit   string
+	Ticket   string
+	OutDir   string
+}
+
+// CaseInfo is the case as recorded in the decision document.
+type CaseInfo struct {
+	CVE        string `json:"cve"`
+	RepoPath   string `json:"repo_path"`
+	Commit     string `json:"commit,omitempty"`
+	MainModule string `json:"main_module,omitempty"`
+	Vendored   bool   `json:"vendored,omitempty"`
+}
+
+// Decision is the output document of one triage run.
+type Decision struct {
+	SchemaVersion string       `json:"schema_version"`
+	Case          CaseInfo     `json:"case"`
+	Verdict       Verdict      `json:"verdict"`
+	Category      Category     `json:"category"`
+	Confidence    string       `json:"confidence,omitempty"`
+	Summary       string       `json:"summary,omitempty"`
+	Claims        []Claim      `json:"claims,omitempty"`
+	OpenQuestions []string     `json:"open_questions,omitempty"`
+	Policy        PolicyResult `json:"policy"`
+	Model         ModelInfo    `json:"model,omitempty"`
+	Usage         Usage        `json:"usage,omitempty"`
+	ElapsedMS     int64        `json:"elapsed_ms"`
+	Advisory      *Advisory    `json:"advisory,omitempty"`
+	Error         string       `json:"error,omitempty"`
+}
+
+// PolicyResult records why the policy accepted or rejected the proposal.
+type PolicyResult struct {
+	Accepted           bool     `json:"accepted"`
+	Reasons            []string `json:"reasons,omitempty"`
+	DecisiveVerified   int      `json:"decisive_verified"`
+	DecisiveRefuted    int      `json:"decisive_refuted"`
+	DecisiveUnverified int      `json:"decisive_unverified"`
+}
+
+// ModelInfo records the provider identity of the run.
+type ModelInfo struct {
+	Requested string `json:"requested,omitempty"`
+	Returned  string `json:"returned,omitempty"`
+}
+
+// Usage is the run's accounting.
+type Usage struct {
+	PromptTokens     int64 `json:"prompt_tokens,omitempty"`
+	CompletionTokens int64 `json:"completion_tokens,omitempty"`
+	TotalTokens      int64 `json:"total_tokens,omitempty"`
+	LLMCalls         int   `json:"llm_calls,omitempty"`
+	ToolCalls        int   `json:"tool_calls,omitempty"`
+}
+
+// Message is one chat turn handed to a Completer.
+type Message struct {
+	Role    string
+	Content string
+}
+
+// Reply is one completer response.
+type Reply struct {
+	Content          string
+	RequestedModel   string
+	ReturnedModel    string
+	FinishReason     string
+	PromptTokens     int64
+	CompletionTokens int64
+	TotalTokens      int64
+}
+
+// Completer is the only model dependency of the engine. Implementations are
+// adapters over an OpenAI-compatible chat client.
+type Completer interface {
+	Complete(ctx context.Context, system string, messages []Message) (Reply, error)
+}
+
+// Config is one triage run.
+type Config struct {
+	Case                Case
+	Completer           Completer
+	HTTP                *http.Client
+	Model               string
+	CacheDir            string
+	MaxToolCalls        int
+	MaxLLMCalls         int
+	Timeout             time.Duration
+	MaxObservationBytes int
+	// Sources is filled by Run before the session: vendor tree plus the
+	// materialized directories of the advisory's affected modules.
+	Sources *ModuleSources
+	// DownloadModules lets Run fetch missing module sources with
+	// `go mod download` into <CacheDir>/gomod. Off by default.
+	DownloadModules bool
+	Log             func(format string, args ...any)
+}
+
+// BenchCase is one VEX-Bench task.
+type BenchCase struct {
+	TaskID              string `json:"task_id"`
+	RepoURL             string `json:"repo_url"`
+	CommitSHA           string `json:"commit_sha"`
+	CVE                 string `json:"cve_id"`
+	GroundTruth         string `json:"ground_truth"`
+	GroundTruthCategory string `json:"ground_truth_category"`
+	Language            string `json:"-"`
+	PRURL               string `json:"-"`
+	RepoPath            string `json:"-"`
+}
+
+// BenchConfig is one benchmark run.
+type BenchConfig struct {
+	TasksPath string
+	ReposDir  string
+	OutDir    string
+	CaseGlob  string
+	Workers   int
+	Timeout   time.Duration
+	Model     string
+	CacheDir  string
+	// DownloadModules is passed through to every case's Config.
+	DownloadModules bool
+	HTTP            *http.Client
+	// Runner defaults to Run; tests inject a stub.
+	Runner func(ctx context.Context, cfg Config) (*Decision, error)
+	// Completer, when set, is shared by all workers; otherwise the caller
+	// provides one through Runner.
+	Completer Completer
+	Log       func(format string, args ...any)
+}
+
+// BenchSummary is the aggregate of one benchmark run.
+type BenchSummary struct {
+	SchemaVersion        string  `json:"schema_version"`
+	Tasks                int     `json:"tasks"`
+	Exploitable          int     `json:"exploitable"`
+	NotExploitable       int     `json:"not_exploitable"`
+	Decided              int     `json:"decided"`
+	Correct              int     `json:"correct"`
+	FalseSafe            int     `json:"false_safe"`
+	FalsePositive        int     `json:"false_positive"`
+	Abstain              int     `json:"abstain"`
+	Failed               int     `json:"failed"`
+	CategoryCorrect      int     `json:"category_correct"`
+	CategoryAccuracy     float64 `json:"category_accuracy"`
+	Accuracy             float64 `json:"accuracy"`
+	DecidedRate          float64 `json:"decided_rate"`
+	SafeClearRate        float64 `json:"safe_clear_rate"`
+	ExploitabilityRecall float64 `json:"exploitability_recall"`
+	ElapsedMS            int64   `json:"elapsed_ms"`
+}

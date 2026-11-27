@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/fedorovmv/izyan/internal/cveanalysis"
-	"github.com/fedorovmv/izyan/internal/domain"
+	"github.com/davniy/izyan/internal/cveanalysis"
+	"github.com/davniy/izyan/internal/domain"
 )
 
 // Build constructs an audit-ready AnalysisJustification based strictly on

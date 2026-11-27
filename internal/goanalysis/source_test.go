@@ -10,7 +10,7 @@ import (
 
 	"golang.org/x/tools/go/packages"
 
-	"github.com/fedorovmv/izyan/internal/domain"
+	"github.com/davniy/izyan/internal/domain"
 )
 
 var vulnSym = domain.SymbolRef{Package: "example.com/dep/vuln", Symbol: "Parse"}

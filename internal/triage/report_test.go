@@ -1,0 +1,219 @@
+package triage
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func reportFixtureDecision(verdict Verdict, category Category) *Decision {
+	return &Decision{
+		SchemaVersion: SchemaVersion,
+		Case: CaseInfo{
+			CVE:        "CVE-2024-0001",
+			RepoPath:   "/repos/product",
+			Commit:     "0123456789abcdef",
+			MainModule: "example.com/product",
+		},
+		Verdict:    verdict,
+		Category:   category,
+		Summary:    "The vulnerable symbol is not reachable from first-party code.",
+		Confidence: "high",
+		Claims: []Claim{{
+			ID:        "c1",
+			Statement: "ServeAgent | pipeline is absent from first party",
+			Role:      RoleDecisive,
+			Check:     CheckAbsence,
+			Subject:   "ServeAgent",
+			Scope:     ScopeFirstParty,
+			Status:    StatusVerified,
+			Reason:    `search ServeAgent scope=first_party hits=0`,
+		}},
+		OpenQuestions: []string{"Is the binary built with the affected tags?"},
+		Policy: PolicyResult{
+			Accepted:         verdict != VerdictUnknown,
+			DecisiveVerified: 1,
+			Reasons:          []string{"decisive claim c1 refuted"},
+		},
+		Model:     ModelInfo{Requested: "requested-model", Returned: "returned-model"},
+		Usage:     Usage{LLMCalls: 3, ToolCalls: 2, PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120},
+		ElapsedMS: 1234,
+	}
+}
+
+func TestWriteReportArtifacts(t *testing.T) {
+	cases := []struct {
+		name          string
+		verdict       Verdict
+		category      Category
+		wantStatus    string
+		justification string
+		action        string
+	}{
+		{
+			name:       "exploitable",
+			verdict:    VerdictExploitable,
+			category:   CategoryVulnerable,
+			wantStatus: "affected",
+			action:     "Patch: update the affected module to a fixed version and re-check the call site.",
+		},
+		{
+			name:          "not present",
+			verdict:       VerdictNotAffected,
+			category:      CategoryCodeNotPresent,
+			wantStatus:    "not_affected",
+			justification: "component_not_present",
+			action:        "Close the ticket: code_not_present is verified by the cited measurements.",
+		},
+		{
+			name:          "not reachable",
+			verdict:       VerdictNotAffected,
+			category:      CategoryCodeNotReachable,
+			wantStatus:    "not_affected",
+			justification: "vulnerable_code_not_in_execute_path",
+			action:        "Close the ticket: code_not_reachable is verified by the cited measurements.",
+		},
+		{
+			name:          "runtime protected",
+			verdict:       VerdictNotAffected,
+			category:      CategoryRuntimeProtected,
+			wantStatus:    "not_affected",
+			justification: "vulnerable_code_cannot_be_controlled_by_adversary",
+			action:        "Close the ticket: runtime_protected is verified by the cited measurements.",
+		},
+		{
+			name:       "unknown",
+			verdict:    VerdictUnknown,
+			category:   CategoryCodeNotReachable,
+			wantStatus: "under_investigation",
+			action:     "Needs human review: decisive claim c1 refuted.",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			d := reportFixtureDecision(tc.verdict, tc.category)
+			if tc.verdict != VerdictUnknown {
+				d.Policy.Reasons = nil
+			}
+			if err := WriteReport(dir, d); err != nil {
+				t.Fatalf("WriteReport: %v", err)
+			}
+			for _, name := range []string{"decision.json", "decision.md", "vex.json"} {
+				path := filepath.Join(dir, name)
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatalf("%s missing: %v", name, err)
+				}
+				if info.Size() == 0 {
+					t.Fatalf("%s is empty", name)
+				}
+			}
+
+			var got Decision
+			raw, err := os.ReadFile(filepath.Join(dir, "decision.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(raw, &got); err != nil {
+				t.Fatalf("decision.json: %v", err)
+			}
+			if got.Verdict != tc.verdict || got.Category != tc.category {
+				t.Fatalf("decision.json verdict/category = %s/%s", got.Verdict, got.Category)
+			}
+			if len(got.Claims) != 1 || got.Claims[0].Status != StatusVerified {
+				t.Fatalf("claim status lost in decision.json: %+v", got.Claims)
+			}
+
+			md, err := os.ReadFile(filepath.Join(dir, "decision.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			card := string(md)
+			for _, want := range []string{
+				"# CVE-2024-0001 — " + string(tc.verdict) + " (" + string(tc.category) + ")",
+				"**Action:** " + tc.action,
+				"| # | claim | check | scope | status | reason |",
+				"| c1 |",
+				"## Open questions",
+				"## Measurement",
+				"- llm calls: 3",
+				"- tool calls: 2",
+				"- tokens: prompt=100 completion=20 total=120",
+				"- elapsed: 1234 ms",
+			} {
+				if !strings.Contains(card, want) {
+					t.Fatalf("decision.md missing %q\n%s", want, card)
+				}
+			}
+			if !strings.Contains(card, `\|`) {
+				t.Fatalf("table pipe in claim text was not escaped:\n%s", card)
+			}
+
+			var vex vexDocument
+			raw, err = os.ReadFile(filepath.Join(dir, "vex.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(raw, &vex); err != nil {
+				t.Fatalf("vex.json: %v", err)
+			}
+			if vex.Context != "https://openvex.dev/ns/v0.2.0" || vex.Version != 1 {
+				t.Fatalf("vex header = %+v", vex)
+			}
+			if len(vex.Statements) != 1 {
+				t.Fatalf("vex statements = %d", len(vex.Statements))
+			}
+			st := vex.Statements[0]
+			if st.Vulnerability.Name != "CVE-2024-0001" {
+				t.Fatalf("vex vulnerability = %+v", st.Vulnerability)
+			}
+			if st.Status != tc.wantStatus {
+				t.Fatalf("vex status = %q want %q", st.Status, tc.wantStatus)
+			}
+			if st.Justification != tc.justification {
+				t.Fatalf("vex justification = %q want %q", st.Justification, tc.justification)
+			}
+			if len(st.Products) != 1 || !strings.HasPrefix(st.Products[0].ID, "pkg:golang/example.com/product@") {
+				t.Fatalf("vex product = %+v", st.Products)
+			}
+		})
+	}
+}
+
+func TestVexJustificationMapping(t *testing.T) {
+	want := map[Category]string{
+		CategoryCodeNotPresent:             "component_not_present",
+		CategoryFalsePositive:              "component_not_present",
+		CategoryCodeNotReachable:           "vulnerable_code_not_in_execute_path",
+		CategoryRequiresConfiguration:      "vulnerable_code_not_in_execute_path",
+		CategoryRequiresDependency:         "vulnerable_code_not_in_execute_path",
+		CategoryRequiresEnvironment:        "vulnerable_code_not_in_execute_path",
+		CategoryCompilerProtected:          "vulnerable_code_cannot_be_controlled_by_adversary",
+		CategoryRuntimeProtected:           "vulnerable_code_cannot_be_controlled_by_adversary",
+		CategoryPerimeterProtected:         "vulnerable_code_cannot_be_controlled_by_adversary",
+		CategoryMitigatingControlProtected: "vulnerable_code_cannot_be_controlled_by_adversary",
+	}
+	for category, justification := range want {
+		if got := vexJustification(category); got != justification {
+			t.Errorf("vexJustification(%s) = %q want %q", category, got, justification)
+		}
+	}
+	for _, category := range []Category{CategoryVulnerable, CategoryUncertain, ""} {
+		if got := vexJustification(category); got != "" {
+			t.Errorf("vexJustification(%q) = %q want empty", category, got)
+		}
+	}
+}
+
+func TestWriteReportNilDecision(t *testing.T) {
+	if err := WriteReport(t.TempDir(), nil); err == nil {
+		t.Fatal("nil decision must be rejected")
+	}
+	if err := WriteReport("", reportFixtureDecision(VerdictUnknown, CategoryUncertain)); err == nil {
+		t.Fatal("empty directory must be rejected")
+	}
+}

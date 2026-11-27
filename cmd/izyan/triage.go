@@ -1,0 +1,148 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/davniy/izyan/internal/triage"
+)
+
+func runTriage(args []string) error {
+	if len(args) > 0 && args[0] == "bench" {
+		return runTriageBench(args[1:])
+	}
+	fs := flag.NewFlagSet("triage", flag.ContinueOnError)
+	cve := fs.String("cve", "", "CVE/GHSA/GO identifier")
+	repo := fs.String("repo", "", "product snapshot directory")
+	commit := fs.String("commit", "", "snapshot commit (optional, recorded)")
+	ticket := fs.String("ticket", "", "ticket text file (optional context)")
+	out := fs.String("out", "", "output directory (decision.json, decision.md, vex.json)")
+	model := fs.String("model", "", "model override (default LLM_BUILD_MODEL)")
+	llmEnv := fs.String("llm-env", "", "dotenv file with LLM_* variables")
+	maxTools := fs.Int("max-tool-calls", 24, "tool-call budget")
+	timeout := fs.Duration("timeout", 10*time.Minute, "per-case deadline")
+	cacheDir := fs.String("cache-dir", "", "advisory and fetch cache (default <out>/cache)")
+	downloadModules := fs.Bool("download-modules", false, "fetch missing module sources with go mod download")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *cve == "" || *repo == "" || *out == "" {
+		return fmt.Errorf("triage requires --cve, --repo and --out")
+	}
+	if *cacheDir == "" {
+		*cacheDir = filepath.Join(*out, "cache")
+	}
+	completer, usedModel, err := triageCompleter(*llmEnv, *model)
+	if err != nil {
+		return err
+	}
+	var ticketText string
+	if *ticket != "" {
+		raw, err := os.ReadFile(*ticket)
+		if err != nil {
+			return fmt.Errorf("read ticket: %w", err)
+		}
+		ticketText = string(raw)
+	}
+	start := time.Now()
+	d, err := triage.Run(context.Background(), triage.Config{
+		Case: triage.Case{
+			CVE:      *cve,
+			RepoPath: *repo,
+			Commit:   *commit,
+			Ticket:   ticketText,
+			OutDir:   *out,
+		},
+		Completer:       completer,
+		HTTP:            &http.Client{Timeout: 30 * time.Second},
+		Model:           usedModel,
+		CacheDir:        *cacheDir,
+		MaxToolCalls:    *maxTools,
+		Timeout:         *timeout,
+		DownloadModules: *downloadModules,
+		Log:             func(format string, a ...any) { fmt.Fprintf(os.Stderr, format+"\n", a...) },
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s: %s (%s) in %.1fs\n", d.Case.CVE, d.Verdict, d.Category, time.Since(start).Seconds())
+	if d.Error != "" {
+		fmt.Printf("error: %s\n", d.Error)
+	}
+	for _, reason := range d.Policy.Reasons {
+		fmt.Printf("policy: %s\n", reason)
+	}
+	fmt.Printf("decision: %s\n", filepath.Join(*out, "decision.json"))
+	fmt.Printf("report:   %s\n", filepath.Join(*out, "decision.md"))
+	return nil
+}
+
+func runTriageBench(args []string) error {
+	fs := flag.NewFlagSet("triage bench", flag.ContinueOnError)
+	tasks := fs.String("tasks", "", "VEX-Bench tasks JSONL")
+	repos := fs.String("repos-dir", "", "snapshot root (<owner>/<repo>/<sha>)")
+	out := fs.String("out", "", "output directory")
+	caseGlob := fs.String("case", "", "task id filter (glob or substring)")
+	workers := fs.Int("workers", 4, "parallel cases")
+	model := fs.String("model", "", "model override (default LLM_BUILD_MODEL)")
+	llmEnv := fs.String("llm-env", "", "dotenv file with LLM_* variables")
+	timeout := fs.Duration("timeout", 15*time.Minute, "per-case deadline")
+	cacheDir := fs.String("cache-dir", "", "advisory and fetch cache (default <out>/cache)")
+	downloadModules := fs.Bool("download-modules", false, "fetch missing module sources with go mod download")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *tasks == "" || *repos == "" || *out == "" {
+		return fmt.Errorf("triage bench requires --tasks, --repos-dir and --out")
+	}
+	if *cacheDir == "" {
+		*cacheDir = filepath.Join(*out, "cache")
+	}
+	completer, usedModel, err := triageCompleter(*llmEnv, *model)
+	if err != nil {
+		return err
+	}
+	summary, err := triage.RunBench(context.Background(), triage.BenchConfig{
+		TasksPath:       *tasks,
+		ReposDir:        *repos,
+		OutDir:          *out,
+		CaseGlob:        *caseGlob,
+		Workers:         *workers,
+		Timeout:         *timeout,
+		Model:           usedModel,
+		CacheDir:        *cacheDir,
+		DownloadModules: *downloadModules,
+		HTTP:            &http.Client{Timeout: 30 * time.Second},
+		Completer:       completer,
+		Log:             func(format string, a ...any) { fmt.Fprintf(os.Stderr, format+"\n", a...) },
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("cases=%d correct=%d decided=%d abstain=%d failed=%d false_safe=%d false_positive=%d\n",
+		summary.Tasks, summary.Correct, summary.Decided, summary.Abstain, summary.Failed,
+		summary.FalseSafe, summary.FalsePositive)
+	fmt.Printf("accuracy=%.3f decided_rate=%.3f safe_clear=%.3f exploitability_recall=%.3f category_correct=%d\n",
+		summary.Accuracy, summary.DecidedRate, summary.SafeClearRate,
+		summary.ExploitabilityRecall, summary.CategoryCorrect)
+	fmt.Printf("metrics: %s\n", filepath.Join(*out, "metrics.json"))
+	return nil
+}
+
+func triageCompleter(llmEnv, model string) (triage.Completer, string, error) {
+	if llmEnv != "" {
+		if err := triage.LoadDotEnv(llmEnv); err != nil {
+			return nil, "", fmt.Errorf("load %s: %w", llmEnv, err)
+		}
+	}
+	cfg, err := triage.LLMConfigFromEnv(model)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w (set LLM_BASE_URL and LLM_BUILD_MODEL or LLM_ANALYZE_MODEL, or pass --llm-env)", err)
+	}
+	return triage.NewLLMCompleter(cfg), cfg.Model, nil
+}

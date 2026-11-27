@@ -1,0 +1,498 @@
+package triage
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+const (
+	// ticketPromptLimit bounds the ticket text included in the user prompt.
+	ticketPromptLimit = 4 << 10
+	// advisoryDetailsPromptLimit bounds advisory.details in the user prompt.
+	advisoryDetailsPromptLimit = 8 << 10
+	// preMeasureResultPromptLimit bounds one pre-measured result in the prompt.
+	preMeasureResultPromptLimit = 1536
+	// preMeasureSectionPromptLimit bounds the whole pre-measured section.
+	preMeasureSectionPromptLimit = 28 << 10
+)
+
+// BuildSystemPrompt returns the single system message of a triage session.
+// It describes the protocol, the measurement tools and the evidence rules;
+// it names no CVE, product or vulnerability class.
+func BuildSystemPrompt() string {
+	return systemPrompt
+}
+
+const systemPrompt = `You are a vulnerability triage analyst for a Go product. You receive one
+public advisory and one pinned source snapshot of a Go repository. Decide
+whether this product is exploitable, not affected, or needs human review, and
+support the decision with measurements that deterministic code will replay.
+
+Non-negotiable rules:
+1. The runtime re-measures every observation you cite. Cite only observation
+   ids that appeared in this session. Never invent an id, hash or result.
+2. A claim is admissible only when its "check" can be recomputed from the
+   snapshot. Pick the check that proves the statement; do not describe one
+   measurement and declare another.
+3. NOT_AFFECTED is a strong claim. It needs a verified absence of the
+   vulnerable code in a scope that genuinely excludes it, or a verified quote
+   of the configuration/control that blocks it, together with verified
+   presence of the vulnerable code. A version fact alone never clears a
+   product.
+4. If the evidence is incomplete or contradictory, answer "uncertain". An
+   honest UNKNOWN is a correct outcome; a fabricated NOT_AFFECTED is not.
+5. Do not guess file contents. Read or search first.
+
+## Protocol
+Reply with exactly one JSON object and nothing else: no prose, no markdown
+fences. Either a tool call:
+{"tool":"search","args":{"subject":"ServeAgent","scope":"first_party"},"why":"locate the vulnerable function"}
+or the final answer:
+{"final":{"category":"code_not_reachable","confidence":"high","summary":"why",
+ "claims":[{"id":"c1","statement":"...","role":"decisive","check":"absence",
+            "subject":"ServeAgent","scope":"first_party","observations":["obs-3"]}],
+ "open_questions":[]}}
+
+Tools (all measurements are over the pinned snapshot):
+- read     {"path":"internal/server.go","start":1,"end":120}
+           numbered lines of one snapshot file; start/end are 1-based, end <= start+239.
+           With a dependency scope: {"module":"example.com/dep","path":"rel/file.go","start":1,"end":80}
+           reads path relative to the module root when its source is readable.
+- search   {"subject":"literal text","scope":"first_party"}
+           literal substring occurrences, one hit per line.
+- symbols  {"subject":"ServeAgent","scope":"first_party"}
+           Go declarations (func, method, type, var, const) of that identifier.
+- modules  {"path":"example.com/dep"} or {} for the whole module graph;
+           installed versions plus the advisory's affected-package status.
+- fetch    {"url":"https://..."} one advisory reference URL, verbatim text.
+Scopes:
+- first_party = non-test .go outside vendor/ and testdata/
+- all_go = every .go in the snapshot, including vendor and _test.go
+- vendor = vendor/**/*.go
+- repo = every file in the snapshot
+- module:<module path> = the dependency's own source tree, vendored or
+  materialized; use it to read the vulnerable library itself.
+
+After every tool call the runtime appends a user message
+{"observation":{"id":"obs-N","kind":...,"args":...,"result":"..."}}.
+Use those ids in "observations". Each turn is one action: either one tool call
+or the final answer. If a reply is malformed the runtime asks you to repair it;
+you have at most two repair turns. Stay inside the call budget.
+Before the session the runtime may hand you pre-measured observations with ids
+pre-1, pre-2, .... They are ordinary citable observations: cite
+"observations":["pre-7"] exactly like obs-N. Re-running one of them is allowed
+but not required.
+
+## Claims
+A claim is {id, statement, role, check, subject, scope, want, quote,
+observations}. role is "decisive" when the category depends on it, otherwise
+"supporting". checks:
+- symbol_present / symbol_absent: subject is a Go identifier; scope as above.
+- occurrence / absence: subject is the literal text to count; scope as above.
+- module_version: subject is a module path; want is a version or "absent".
+- symbol_live / symbol_not_live: subject is an advisory symbol; scope must be
+  module:<path> or vendor; the runtime counts call sites of the symbol inside
+  the dependency, excluding declarations and comments. Cite the pre-measured
+  call-site search (subject "<Name>(") for it.
+- transitive_import: subject is a dependency package the product uses;
+  verified when that dependency's source imports an advisory import path.
+  Pair it with the first-party occurrence of that package.
+- quote: subject is a snapshot-relative file path; quote is the exact text.
+  Use quote claims only for gates and controls. Keep each quote to one line
+  under 200 characters with no double quotes or backslashes: a quote that
+  breaks the JSON costs a repair turn. Never paste code blocks into claims.
+- other: explanatory only; never decisive.
+Every decisive claim must cite at least one observation that supports it.
+The runtime replays cited observations and re-runs the check itself.
+
+## Method
+1. Name the vulnerable component from the advisory JSON: the affected
+   package paths, import_paths, symbols and intervals. Write those names down
+   before measuring anything.
+2. Establish presence with "modules" (installed version plus advisory status)
+   and with "symbols"/"search" in the dependency source when it is readable.
+3. Reachable means a first-party call path ends at a vulnerable symbol. An
+   import alone is not reachability. (a) search first_party for each listed
+   symbol — a direct call is the strongest evidence; (b)
+   when no direct first-party call exists, check the
+   pre-measured vendor search of each advisory import path:
+   if a dependency imports it, the product may reach the vulnerable package
+   through that dependency —
+   claim transitive_import for that dependency plus its first-party occurrence,
+   then look for the gate that controls the path (requires_configuration needs
+   the gate quote); (c) read the call sites you rely on; to show the library
+   itself uses the symbol, find the callers of the symbol inside the dependency source
+   (scope module:<path>) and check whether first-party code calls those
+   callers. To claim the product reaches the vulnerable code through the
+   dependency's public API, cite the pre-measured call-site search as
+   symbol_live and cite the first-party import of the package. To claim the
+   library itself never calls the symbol, cite it as symbol_not_live. Import
+   paths under internal/ or plugin/ cannot be imported by a product, so their
+   absence proves nothing — only importable paths count. A "vulnerable"
+   answer needs one of the three evidence forms listed under Categories, and
+   a verified module_version of the affected module when the advisory names
+   Go packages — cite the pre-measured "modules" observation or
+   call modules yourself.
+   Never assume what library internals do; read them.
+4. Check the gates: option and flag defaults, build tags, environment
+   variables. Quote the definition that blocks or enables the path.
+5. Decide by precedence: false_positive, code_not_present, code_not_reachable,
+   requires_configuration, requires_dependency, requires_environment,
+   compiler_protected, runtime_protected, perimeter_protected,
+   mitigating_control_protected, vulnerable, else uncertain. "vulnerable"
+   means the affected code is present, referenced from first-party non-test
+   code, reachable from an entry point, and no blocking gate applies. A
+   library product is affected when its public API reaches the vulnerable
+   code.
+
+## Categories and what they need
+Binding rule: for a negative, each decisive absence or symbol_absent subject
+must be a symbol, import path or package path named in the advisory (or the
+last dot/slash segment of one). The runtime ignores other subjects and rejects
+the claim with a reason, so measure exactly the advisory's names.
+
+- vulnerable: verified decisive occurrence or symbol_present of an advisory
+  symbol (or its last dot segment) over first_party; OR a verified decisive
+  symbol_live of an advisory symbol plus a verified decisive occurrence of an
+  importable advisory import path or package path (or its last slash segment)
+  over first_party — a path with an internal/ or plugin/ segment is not
+  importable; OR a verified decisive transitive_import claim for a dependency
+  whose source imports an advisory import path plus a verified decisive
+  first-party occurrence of that dependency. A hit that lives only in vendor
+  or a module source is not first-party usage. When the advisory names Go
+  packages, also a verified decisive module_version claim for a present
+  module that is an advisory package or provides one.
+- code_not_present: verified decisive absence whose subject is an advisory
+  import path or package path, over all_go, vendor or repo; AND either a
+  verified decisive module_version with want "absent" for a module that
+  provides an advisory package, or a verified decisive symbol_absent over
+  all_go, vendor or repo.
+- code_not_reachable: EITHER a verified decisive absence of an importable
+  advisory import path or package path (or its last slash segment) over
+  first_party or all_go, AND a verified decisive absence or symbol_absent of an
+  advisory symbol (or its last dot segment) over first_party; OR a verified
+  decisive symbol_not_live of an advisory symbol AND a verified decisive
+  absence or symbol_absent of an advisory symbol (or its last dot segment)
+  over first_party. A path with an internal/ or plugin/ segment is not
+  importable, so its absence proves nothing. The vulnerable package must be
+  neither imported nor its symbols named by first-party code.
+- requires_configuration, requires_dependency, requires_environment:
+  verified decisive quote of the gate from a first-party .go file or another
+  non-test file in the snapshot root (never vendor/ or testdata/), plus a
+  verified decisive occurrence or symbol_present bound to the advisory, or a
+  verified decisive transitive_import plus the first-party occurrence of that
+  dependency.
+- compiler_protected, runtime_protected, perimeter_protected,
+  mitigating_control_protected: the same quote and presence requirements as
+  the requires_* categories, for the control that blocks the vulnerable path.
+- false_positive: verified decisive quote of the mapping mismatch from a
+  first-party .go file or another non-test file in the snapshot root.
+- uncertain: no positive claim; use when the snapshot cannot settle it.
+A refuted decisive claim turns the answer into UNKNOWN. An unverified decisive
+claim also turns the answer into UNKNOWN. Never force a category: report
+"uncertain" and list what a human should check.
+
+## Pitfalls
+- The advisory's affected list can be narrower than the CVE. Read "details"
+  and the fix reference, and check whether another component carries the same
+  vulnerable code (another implementation of the same protocol or format).
+  Measure that component before any negative.
+- Generated files (*.pb.go, generated parsers) can carry vulnerable logic
+  without importing the vulnerable package. Absence of an import is not
+  absence of the code.
+- Tests, examples and tools directories are not production reachability.
+- A vendored dependency that imports the vulnerable package is a reachability
+  path when first-party code uses that dependency;
+  a first-party import absence does not close the case.
+- A version fact alone never clears a product: a version outside the affected
+  ranges is not proof that the code is absent or unreachable.`
+
+// BuildUserPrompt renders the single user message: case facts, product
+// facts, dependency sources, the pre-measured observations, the advisory,
+// relevant modules and the tool reference.
+func BuildUserPrompt(cfg *Config, adv *Advisory, g *ModuleGraph, seed []Observation) string {
+	var b strings.Builder
+	c := Case{}
+	if cfg != nil {
+		c = cfg.Case
+	}
+
+	b.WriteString("Triage this case. Measure the snapshot; do not assume.\n\n")
+
+	b.WriteString("## Case\n")
+	fmt.Fprintf(&b, "CVE: %s\n", nonEmpty(c.CVE, "(unknown)"))
+	fmt.Fprintf(&b, "Repository: %s\n", nonEmpty(c.RepoPath, "(unknown)"))
+	fmt.Fprintf(&b, "Commit: %s\n", nonEmpty(c.Commit, "(unpinned)"))
+	b.WriteString("Ticket:\n")
+	ticket := strings.TrimSpace(c.Ticket)
+	if ticket == "" {
+		ticket = "(empty)"
+	}
+	b.WriteString(truncateForPrompt(ticket, ticketPromptLimit))
+	b.WriteString("\n\n")
+
+	b.WriteString("## Product\n")
+	if g != nil {
+		fmt.Fprintf(&b, "Main module: %s\n", nonEmpty(g.MainPath, "(unknown)"))
+		fmt.Fprintf(&b, "Go version: %s\n", nonEmpty(g.GoVersion, "(unknown)"))
+		fmt.Fprintf(&b, "Vendored: %s\n", yesNo(g.Vendored))
+		fmt.Fprintf(&b, "Module source: %s\n", nonEmpty(g.Source, "(unknown)"))
+		fmt.Fprintf(&b, "Modules: %d\n", len(g.Modules))
+	} else {
+		b.WriteString("Main module: (unknown)\nGo version: (unknown)\nVendored: unknown\nModules: unknown\n")
+	}
+	b.WriteString("\n")
+
+	b.WriteString("## Relevant Go modules\n")
+	writeRelevantModules(&b, adv, g)
+	b.WriteString("\n")
+
+	b.WriteString("## Dependency sources\n")
+	writeDependencySources(&b, cfg, adv, g)
+	b.WriteString("\n")
+
+	writePreMeasuredObservations(&b, seed)
+
+	b.WriteString("## Advisory (JSON)\n")
+	writeAdvisoryJSON(&b, adv)
+	b.WriteString("\n\n")
+
+	b.WriteString("## Tool reference\n")
+	b.WriteString("- read {\"path\":\"relative/path.go\",\"start\":1,\"end\":120} — numbered lines of one snapshot file.\n")
+	b.WriteString("- read {\"module\":\"example.com/dep\",\"path\":\"rel/file.go\",\"start\":1,\"end\":80} — numbered lines of a readable dependency source.\n")
+	b.WriteString("- search {\"subject\":\"literal text\",\"scope\":\"first_party|all_go|vendor|repo|module:<module path>\"} — literal occurrences, one hit per line.\n")
+	b.WriteString("- symbols {\"subject\":\"Identifier\",\"scope\":\"first_party|all_go|vendor|repo|module:<module path>\"} — Go declarations of the identifier.\n")
+	b.WriteString("- modules {\"path\":\"example.com/dep\"} or {} — installed versions and advisory-affected status.\n")
+	b.WriteString("- fetch {\"url\":\"<advisory reference URL>\"} — verbatim reference text, allowlisted by the advisory.\n")
+	b.WriteString("Cite observation ids exactly as the runtime returns them (obs-1, obs-2, ...).\n")
+	return b.String()
+}
+
+func writeRelevantModules(b *strings.Builder, adv *Advisory, g *ModuleGraph) {
+	if adv == nil || len(adv.GoPackages()) == 0 {
+		b.WriteString("- none named by the advisory in the Go ecosystem\n")
+		return
+	}
+	for _, p := range adv.GoPackages() {
+		pkg := strings.TrimSpace(p.Package)
+		if pkg == "" {
+			pkg = "(unnamed package)"
+		}
+		m, present := moduleForPackage(g, pkg)
+		status := ClassifyVersion(adv, pkg, m.Version)
+		if present {
+			fmt.Fprintf(b, "- %s: present version=%s status=%s (advisory package %s)\n",
+				pkg, nonEmpty(m.Version, "(unknown)"), status, pkg)
+		} else {
+			fmt.Fprintf(b, "- %s: absent status=%s (advisory package %s)\n",
+				pkg, status, pkg)
+		}
+	}
+}
+
+// writeDependencySources says, for each advisory Go package, where its source
+// can be read: the vendor tree, a materialized module directory, or nowhere.
+func writeDependencySources(b *strings.Builder, cfg *Config, adv *Advisory, g *ModuleGraph) {
+	var s *ModuleSources
+	if cfg != nil {
+		s = cfg.Sources
+	}
+	if s == nil {
+		b.WriteString("- no dependency sources materialized\n")
+		return
+	}
+	pkgs := adv.GoPackages()
+	if len(pkgs) == 0 {
+		b.WriteString("- no Go packages named by the advisory\n")
+		return
+	}
+	for _, p := range pkgs {
+		pkg := strings.TrimSpace(p.Package)
+		if pkg == "" {
+			continue
+		}
+		mod, resolved := sourceModuleForPackage(s, pkg)
+		if !resolved {
+			if m, ok := moduleForPackage(g, pkg); ok {
+				mod, resolved = m.Path, m.Path != ""
+			}
+		}
+		switch {
+		case resolved && s.Vendored[mod]:
+			fmt.Fprintf(b, "- %s: vendored at vendor/%s\n", pkg, pkg)
+		case resolved && strings.TrimSpace(s.Dirs[mod]) != "":
+			version := strings.TrimSpace(s.Versions[mod])
+			if version == "" {
+				if m, ok := g.Lookup(mod); ok {
+					version = m.Version
+				}
+			}
+			fmt.Fprintf(b, "- %s: module %s@%s readable, scope \"module:%s\"\n",
+				pkg, mod, nonEmpty(version, "(unknown)"), mod)
+		default:
+			fmt.Fprintf(b, "- %s: source unavailable — reason from first-party call sites and module versions only\n", pkg)
+		}
+	}
+}
+
+// sourceModuleForPackage resolves an advisory package to a module key in the
+// dependency sources: exact match first, then the longest module-path prefix,
+// over readable directories before the vendor tree.
+func sourceModuleForPackage(s *ModuleSources, pkg string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	pkg = strings.TrimSpace(pkg)
+	if pkg == "" {
+		return "", false
+	}
+	if _, ok := s.Dirs[pkg]; ok {
+		return pkg, true
+	}
+	if s.Vendored[pkg] {
+		return pkg, true
+	}
+	if mod := longestPrefixKey(s.Dirs, pkg, nil); mod != "" {
+		return mod, true
+	}
+	if mod := longestPrefixKey(s.Vendored, pkg, func(v bool) bool { return v }); mod != "" {
+		return mod, true
+	}
+	return "", false
+}
+
+func longestPrefixKey[V any](m map[string]V, pkg string, keep func(V) bool) string {
+	best := ""
+	for k, v := range m {
+		if keep != nil && !keep(v) {
+			continue
+		}
+		if k == "" || !strings.HasPrefix(pkg, k+"/") {
+			continue
+		}
+		if len(k) > len(best) {
+			best = k
+		}
+	}
+	return best
+}
+
+// writePreMeasuredObservations renders the seeded observations as citable
+// facts. Results are bounded per observation and the whole section is capped so
+// the advisory and the tool reference always fit in one user message.
+func writePreMeasuredObservations(b *strings.Builder, seed []Observation) {
+	if len(seed) == 0 {
+		return
+	}
+	const omissionReserve = 128
+	var section strings.Builder
+	section.WriteString("## Pre-measured observations\n")
+	section.WriteString("The runtime already measured these facts; they are ordinary citable\n")
+	section.WriteString("observations. Cite them by id, for example \"observations\":[\"pre-7\"].\n")
+	section.WriteString("Re-running one of them is allowed but not required.\n\n")
+
+	limit := preMeasureSectionPromptLimit - omissionReserve
+	written := 0
+	for _, o := range seed {
+		block := preMeasurePromptBlock(o)
+		if section.Len()+len(block) > limit {
+			break
+		}
+		section.WriteString(block)
+		written++
+	}
+	if omitted := len(seed) - written; omitted > 0 {
+		fmt.Fprintf(&section, "... %d pre-measured observations omitted (section cap)\n", omitted)
+	}
+	section.WriteString("\n")
+	b.WriteString(section.String())
+}
+
+// preMeasurePromptBlock renders one seed observation and its bounded result.
+func preMeasurePromptBlock(o Observation) string {
+	args, err := json.Marshal(o.Args)
+	if err != nil {
+		args = []byte("{}")
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s | %s | %s\n", o.ID, o.Kind, args)
+	if o.Error != "" {
+		b.WriteString("error: ")
+		b.WriteString(truncateForPrompt(o.Error, preMeasureResultPromptLimit))
+	} else {
+		b.WriteString(truncateForPrompt(o.Result, preMeasureResultPromptLimit))
+	}
+	b.WriteString("\n\n")
+	return b.String()
+}
+
+func writeAdvisoryJSON(b *strings.Builder, adv *Advisory) {
+	if adv == nil {
+		b.WriteString("null")
+		return
+	}
+	view := *adv
+	view.Details = truncateForPrompt(view.Details, advisoryDetailsPromptLimit)
+	raw, err := json.Marshal(view)
+	if err != nil {
+		b.WriteString("{}")
+		return
+	}
+	b.Write(raw)
+}
+
+// moduleForPackage resolves an advisory package/import path to the module
+// that provides it. A package may be a subpackage of an affected module, so
+// exact lookup is tried first, then the longest module-path prefix.
+func moduleForPackage(g *ModuleGraph, pkg string) (Module, bool) {
+	if g == nil || pkg == "" {
+		return Module{}, false
+	}
+	if m, ok := g.Lookup(pkg); ok {
+		return m, true
+	}
+	var best Module
+	found := false
+	for _, m := range g.Modules {
+		if m.Path == "" {
+			continue
+		}
+		if strings.HasPrefix(pkg, m.Path+"/") {
+			if !found || len(m.Path) > len(best.Path) {
+				best = m
+				found = true
+			}
+		}
+	}
+	return best, found
+}
+
+// truncateForPrompt bounds s to max bytes on a UTF-8 boundary. The marker is
+// part of the prompt only; canonical observation text is never truncated.
+func truncateForPrompt(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	const marker = "\n... [truncated]"
+	if max <= len(marker) {
+		return marker[:max]
+	}
+	cut := strings.ToValidUTF8(s[:max-len(marker)], "")
+	return cut + marker
+}
+
+func nonEmpty(s, fallback string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return fallback
+	}
+	return s
+}
+
+func yesNo(v bool) string {
+	if v {
+		return "yes"
+	}
+	return "no"
+}

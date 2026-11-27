@@ -1,0 +1,633 @@
+package triage
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+)
+
+const (
+	defaultMaxToolCalls         = 24
+	defaultMaxLLMCalls          = 40
+	defaultMaxObservationPrompt = 24 << 10
+	maxSessionRepairs           = 2
+	// maxRepairReasonBytes bounds each repair reason in the log and the
+	// terminal error.
+	maxRepairReasonBytes = 300
+	// forcedFinalWindow is how much of the case deadline must remain before
+	// the session tells the model to answer immediately.
+	forcedFinalWindow = 60 * time.Second
+)
+
+// Forced-finalization budget labels. When a budget is about to run out the
+// session appends one instruction to answer with the final turn only; the
+// label records which budget triggered it.
+const (
+	forcedFinalTools = "tool calls exhausted"
+	forcedFinalCalls = "model calls exhausted"
+	forcedFinalTime  = "time budget exhausted"
+)
+
+// finalAnswer is the content of a {"final":{...}} turn.
+type finalAnswer struct {
+	Category      Category `json:"category"`
+	Confidence    string   `json:"confidence"`
+	Summary       string   `json:"summary"`
+	Claims        []Claim  `json:"claims"`
+	OpenQuestions []string `json:"open_questions"`
+}
+
+// turnEnvelope is one assistant turn. Exactly one of Tool and Final is used;
+// an unknown or empty tool is a protocol error.
+type turnEnvelope struct {
+	Tool  string          `json:"tool"`
+	Args  map[string]any  `json:"args"`
+	Why   string          `json:"why"`
+	Final json.RawMessage `json:"final"`
+}
+
+// session is the mutable state of one bounded tool-call conversation. A
+// sessionResult views it; a finished session keeps the transcript and every
+// budget so a continuation starts where the previous answer stopped.
+type session struct {
+	cfg    Config
+	env    Env
+	system string
+	seed   []Observation
+
+	messages     []Message
+	observations map[string]Observation
+	usage        Usage
+	model        ModelInfo
+	repairs      int
+	// lastRepair keeps the most recent unusable-turn reason for the terminal
+	// error that ends the session.
+	lastRepair string
+	// forcedFinal records that the session already demanded the final answer
+	// once; a further tool call is then a protocol error.
+	forcedFinal bool
+	// lastResort records that the session already asked once for a
+	// category-only answer after the repair budget ran out.
+	lastResort bool
+	final      *finalAnswer
+
+	maxTools int
+	maxCalls int
+	maxObs   int
+	timeout  time.Duration
+}
+
+// sessionResult is everything a session produced, including partial state on
+// error so the caller can still report usage.
+type sessionResult struct {
+	Final        *finalAnswer
+	Observations map[string]Observation
+	Usage        Usage
+	Model        ModelInfo
+	Repairs      int
+	// ForcedFinal records that the session already demanded the final answer
+	// once; a further tool call is then a protocol error.
+	ForcedFinal bool
+
+	session *session
+}
+
+// Transcript returns the chat turns of the session in order, without the
+// system prompt. It lets a reader see what the model was shown and replied.
+func (r *sessionResult) Transcript() []Message {
+	if r == nil || r.session == nil {
+		return nil
+	}
+	return r.session.messages
+}
+
+// runSession drives the bounded tool-call protocol. It returns an error for
+// every unrecoverable malformed turn and for a tool call issued after the
+// session demanded the final answer; it never invents a final answer.
+func runSession(ctx context.Context, cfg Config, adv *Advisory, g *ModuleGraph, seed []Observation) (*sessionResult, error) {
+	s, err := newSession(cfg, adv, g, seed)
+	if err != nil {
+		return nil, err
+	}
+	res := &sessionResult{session: s}
+	err = s.continueToFinal(ctx, "")
+	res.refresh()
+	return res, err
+}
+
+// newSession builds the initial transcript and records the seed observations
+// as citable evidence with their original ids.
+func newSession(cfg Config, adv *Advisory, g *ModuleGraph, seed []Observation) (*session, error) {
+	if cfg.Completer == nil {
+		return nil, fmt.Errorf("triage session: no completer configured")
+	}
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = defaultCaseTimeout
+	}
+	maxTools := cfg.MaxToolCalls
+	if maxTools <= 0 {
+		maxTools = defaultMaxToolCalls
+	}
+	maxCalls := cfg.MaxLLMCalls
+	if maxCalls <= 0 {
+		maxCalls = defaultMaxLLMCalls
+	}
+	maxObs := cfg.MaxObservationBytes
+	if maxObs <= 0 {
+		maxObs = defaultMaxObservationPrompt
+	}
+	s := &session{
+		cfg:          cfg,
+		env:          Env{Repo: cfg.Case.RepoPath, CacheDir: cfg.CacheDir, Sources: cfg.Sources, Advisory: adv},
+		system:       BuildSystemPrompt(),
+		seed:         seed,
+		observations: map[string]Observation{},
+		maxTools:     maxTools,
+		maxCalls:     maxCalls,
+		maxObs:       maxObs,
+		timeout:      timeout,
+	}
+	for _, o := range seed {
+		if strings.TrimSpace(o.ID) == "" {
+			continue
+		}
+		s.observations[o.ID] = o
+	}
+	s.messages = []Message{{Role: "user", Content: BuildUserPrompt(&cfg, adv, g, s.seed)}}
+	return s, nil
+}
+
+// Continue appends feedback to the finished transcript and runs the same
+// bounded loop until the next valid final answer. Budgets, repairs and the
+// forced-final flag carry over; the new answer replaces Final. On error Final
+// keeps the last valid answer and Usage includes the calls already spent.
+func (r *sessionResult) Continue(ctx context.Context, feedback string) error {
+	if r == nil || r.session == nil {
+		return fmt.Errorf("triage session: result is not continuable")
+	}
+	err := r.session.continueToFinal(ctx, feedback)
+	r.refresh()
+	return err
+}
+
+// refresh copies the session state into the result view.
+func (r *sessionResult) refresh() {
+	s := r.session
+	r.Final = s.final
+	r.Observations = s.observations
+	r.Usage = s.usage
+	r.Model = s.model
+	r.Repairs = s.repairs
+	r.ForcedFinal = s.forcedFinal
+}
+
+// continueToFinal runs the protocol loop until the model produces a valid
+// final answer. A non-empty feedback is appended as one user turn first.
+func (s *session) continueToFinal(ctx context.Context, feedback string) error {
+	if feedback != "" {
+		s.messages = append(s.messages, Message{Role: "user", Content: feedback})
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("triage session: %w", err)
+		}
+		if s.usage.LLMCalls >= s.maxCalls {
+			return fmt.Errorf("triage session: completion budget exhausted after %d model calls", s.usage.LLMCalls)
+		}
+		switch {
+		case s.usage.LLMCalls == s.maxCalls-1:
+			s.forceFinal(forcedFinalCalls)
+		case deadlineWithin(ctx, forcedFinalWindow):
+			s.forceFinal(forcedFinalTime)
+		}
+
+		reply, err := s.cfg.Completer.Complete(ctx, s.system, s.messages)
+		if err != nil {
+			return fmt.Errorf("triage session: model call %d: %w", s.usage.LLMCalls+1, err)
+		}
+		s.usage.LLMCalls++
+		s.usage.PromptTokens += reply.PromptTokens
+		s.usage.CompletionTokens += reply.CompletionTokens
+		s.usage.TotalTokens += reply.TotalTokens
+		if reply.RequestedModel != "" {
+			s.model.Requested = reply.RequestedModel
+		}
+		if reply.ReturnedModel != "" {
+			s.model.Returned = reply.ReturnedModel
+		}
+
+		s.messages = append(s.messages, Message{Role: "assistant", Content: reply.Content})
+		raw := extractJSONObject(reply.Content)
+		if raw == "" {
+			// A quote with unescaped double quotes breaks the string-aware
+			// scanner. The whole reply is still one object from the first to
+			// the last brace; try that span before asking for a repair.
+			if span := braceSpan(reply.Content); span != "" {
+				var probe turnEnvelope
+				if err := unmarshalLenient(span, &probe); err == nil {
+					raw = span
+				}
+			}
+		}
+		if raw == "" {
+			reason := "reply contains no JSON object"
+			if strings.Contains(reply.Content, "{") {
+				reason = "reply is not one decodable JSON object; keep every quote a single-line fragment without double quotes or backslashes"
+			}
+			if err := s.repair(reason, reply.Content); err != nil {
+				return err
+			}
+			continue
+		}
+		var turn turnEnvelope
+		if err := unmarshalLenient(raw, &turn); err != nil {
+			if rerr := s.repair("turn is not valid JSON: "+err.Error()+"; keep every quote a single-line fragment without double quotes or backslashes", reply.Content); rerr != nil {
+				return rerr
+			}
+			continue
+		}
+
+		// A turn is exactly one action: either a tool call or the final
+		// answer, never both and never a final the policy cannot read.
+		if strings.TrimSpace(turn.Tool) != "" && hasFinal(turn.Final) {
+			if err := s.repair("turn has both tool and final; reply with exactly one", reply.Content); err != nil {
+				return err
+			}
+			continue
+		}
+		if hasFinal(turn.Final) {
+			var final finalAnswer
+			if err := unmarshalLenient(string(turn.Final), &final); err != nil {
+				if rerr := s.repair("final answer is invalid: "+err.Error(), reply.Content); rerr != nil {
+					return rerr
+				}
+				continue
+			}
+			if problem := finalAnswerProblem(&final); problem != "" {
+				if err := s.repair(problem, reply.Content); err != nil {
+					return err
+				}
+				continue
+			}
+			s.final = &final
+			return nil
+		}
+
+		kind := ObservationKind(strings.TrimSpace(turn.Tool))
+		if !knownTool(kind) {
+			reason := fmt.Sprintf("unknown tool %q; valid tools are read, search, symbols, modules, fetch", turn.Tool)
+			if strings.TrimSpace(turn.Tool) == "" {
+				reason = "missing tool; reply with a tool call or a final answer"
+			}
+			if err := s.repair(reason, reply.Content); err != nil {
+				return err
+			}
+			continue
+		}
+		if s.forcedFinal {
+			return fmt.Errorf("triage session: tool call %q after finalization was forced; the final answer is required", turn.Tool)
+		}
+		if s.usage.ToolCalls >= s.maxTools {
+			s.forceFinal(forcedFinalTools)
+			continue
+		}
+
+		args := turn.Args
+		if args == nil {
+			args = map[string]any{}
+		}
+		obs := Observation{
+			ID:   fmt.Sprintf("obs-%d", s.usage.ToolCalls+1),
+			Kind: kind,
+			Args: args,
+		}
+		result, hash, execErr := ExecuteObservation(ctx, s.env, kind, args)
+		if execErr != nil {
+			obs.Error = execErr.Error()
+		} else {
+			obs.Result = result
+			obs.Hash = hash
+		}
+		s.observations[obs.ID] = obs
+		s.usage.ToolCalls++
+		s.messages = append(s.messages, Message{Role: "user", Content: observationPrompt(obs, s.maxObs)})
+		logf(s.cfg, "triage: %s %s (%d bytes)", obs.ID, kind, len(obs.Result))
+	}
+}
+
+// forceFinal appends the one-time instruction that the next model call must be
+// the final answer. Later triggers are no-ops: the model gets one warning, and
+// a tool call after it is an error.
+func (s *session) forceFinal(budget string) {
+	if s.forcedFinal {
+		return
+	}
+	s.forcedFinal = true
+	s.messages = append(s.messages, Message{Role: "user", Content: forcedFinalMessage(budget)})
+}
+
+// forcedFinalMessage renders the budget notice as the same JSON-object wire
+// form every other user turn uses.
+func forcedFinalMessage(budget string) string {
+	raw, err := json.Marshal(map[string]string{
+		"budget":      budget,
+		"instruction": "Reply now with the final answer only.",
+	})
+	if err != nil {
+		return `{"budget":"` + budget + `","instruction":"Reply now with the final answer only."}`
+	}
+	return string(raw)
+}
+
+// deadlineWithin reports whether ctx has a deadline less than window away.
+func deadlineWithin(ctx context.Context, window time.Duration) bool {
+	deadline, ok := ctx.Deadline()
+	return ok && time.Until(deadline) < window
+}
+
+// finalAnswerProblem names the first reason a final answer cannot be accepted
+// as a decision proposal. An empty string means the answer is well formed.
+// An uncertain answer may carry no claims: the policy maps it to UNKNOWN
+// without needing evidence, so demanding a claim would only burn repairs.
+func finalAnswerProblem(final *finalAnswer) string {
+	if !final.Category.Valid() {
+		if strings.TrimSpace(string(final.Category)) == "" {
+			return "final answer needs a category; use one of " + categoryNames()
+		}
+		return fmt.Sprintf("final answer category %q is not valid; use one of %s", final.Category, categoryNames())
+	}
+	if len(final.Claims) == 0 && final.Category != CategoryUncertain {
+		return "final answer needs at least one claim"
+	}
+	return ""
+}
+
+func categoryNames() string {
+	names := make([]string, len(Categories))
+	for i, c := range Categories {
+		names[i] = string(c)
+	}
+	return strings.Join(names, ", ")
+}
+
+// repair appends a repair instruction and enforces the repair budget. Every
+// issued repair is logged; the terminal error carries the last reason so a
+// failed run says what the model kept getting wrong.
+func (s *session) repair(reason, content string) error {
+	logReason := truncateForPrompt(reason, maxRepairReasonBytes)
+	s.lastRepair = logReason
+	if s.repairs >= maxSessionRepairs {
+		if !s.lastResort {
+			// Two undecodable replies in a row: ask once for the smallest
+			// valid answer so the run abstains with the model's category
+			// instead of failing without one.
+			s.lastResort = true
+			s.messages = append(s.messages, Message{Role: "user", Content: lastResortInstruction(logReason)})
+			logf(s.cfg, "triage: last resort: asking for a category-only final answer")
+			return nil
+		}
+		snippet := truncateForPrompt(strings.Join(strings.Fields(content), " "), 160)
+		return fmt.Errorf("triage session: model produced an unusable turn after %d repairs: %s (last repair: %s)",
+			s.repairs, snippet, logReason)
+	}
+	s.repairs++
+	logf(s.cfg, "triage: repair %d: %s", s.repairs, logReason)
+	s.messages = append(s.messages, Message{Role: "user", Content: repairInstruction(reason)})
+	return nil
+}
+
+func repairInstruction(reason string) string {
+	raw, err := json.Marshal(map[string]any{
+		"repair": reason,
+		"instruction": "Reply with exactly one JSON object and nothing else: either " +
+			`{"tool":"read|search|symbols|modules|fetch","args":{...},"why":"..."} ` +
+			`or {"final":{"category":"...","confidence":"high|medium|low","summary":"...",` +
+			`"claims":[...],"open_questions":[...]}}.`,
+	})
+	if err != nil {
+		return `{"repair":"invalid turn","instruction":"Reply with exactly one JSON object."}`
+	}
+	return string(raw)
+}
+
+func hasFinal(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed != "" && trimmed != "null"
+}
+
+func knownTool(k ObservationKind) bool {
+	switch k {
+	case KindRead, KindSearch, KindSymbols, KindModules, KindFetch:
+		return true
+	}
+	return false
+}
+
+// observationPrompt renders one observation as a user turn, bounding the
+// result text. The Observation keeps the full canonical result.
+func observationPrompt(o Observation, maxResult int) string {
+	view := struct {
+		ID     string          `json:"id"`
+		Kind   ObservationKind `json:"kind"`
+		Args   map[string]any  `json:"args"`
+		Result string          `json:"result,omitempty"`
+		Error  string          `json:"error,omitempty"`
+	}{
+		ID:    o.ID,
+		Kind:  o.Kind,
+		Args:  o.Args,
+		Error: o.Error,
+	}
+	if o.Error == "" {
+		view.Result = truncateForPrompt(o.Result, maxResult)
+	}
+	raw, err := json.Marshal(map[string]any{"observation": view})
+	if err != nil {
+		return `{"observation":{"error":"observation could not be rendered"}}`
+	}
+	return string(raw)
+}
+
+// unmarshalLenient decodes one JSON object, retrying after lenientJSON when
+// the reply carries a raw control byte inside a string literal or a trailing
+// comma. A successful repair is transparent: it consumes no repair turn.
+func unmarshalLenient(raw string, v any) error {
+	first := json.Unmarshal([]byte(raw), v)
+	if first == nil {
+		return nil
+	}
+	fixed := lenientJSON(raw)
+	if fixed == raw {
+		return first
+	}
+	if err := json.Unmarshal([]byte(fixed), v); err != nil {
+		return first
+	}
+	return nil
+}
+
+// lenientJSON makes two small-model malformations decodable: raw newlines,
+// carriage returns and tabs inside string literals are escaped, and a comma
+// before a closing brace or bracket is dropped. Bytes outside strings are
+// otherwise untouched, so a valid object round-trips unchanged.
+func lenientJSON(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	inString := false
+	escaped := false
+	for i := range len(raw) {
+		c := raw[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+				b.WriteByte(c)
+			case c == '\\':
+				escaped = true
+				b.WriteByte(c)
+			case c == '"':
+				inString = false
+				b.WriteByte(c)
+			case c == '\n':
+				b.WriteString(`\n`)
+			case c == '\r':
+				b.WriteString(`\r`)
+			case c == '\t':
+				b.WriteString(`\t`)
+			default:
+				b.WriteByte(c)
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+			b.WriteByte(c)
+		case ',':
+			j := i + 1
+			for j < len(raw) && isJSONSpace(raw[j]) {
+				j++
+			}
+			if j < len(raw) && (raw[j] == '}' || raw[j] == ']') {
+				continue
+			}
+			b.WriteByte(c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func isJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// extractJSONObject returns the first balanced {...} object in s, honoring
+// strings and escapes. It returns "" when no complete object exists or when
+// the remainder holds another object: a turn is exactly one JSON object.
+func extractJSONObject(s string) string {
+	start := strings.IndexByte(s, '{')
+	if start < 0 {
+		return ""
+	}
+	depth := 0
+	inString := false
+	escaped := false
+	end := -1
+scan:
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				end = i
+				break scan
+			}
+		}
+	}
+	if end < 0 || hasTopLevelObject(s[end+1:]) {
+		return ""
+	}
+	return s[start : end+1]
+}
+
+// hasTopLevelObject reports whether s contains a "{" outside a quoted string.
+// It detects the second object of a reply that pastes several JSON documents.
+func hasTopLevelObject(s string) bool {
+	inString := false
+	escaped := false
+	for i := range len(s) {
+		c := s[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{':
+			return true
+		}
+	}
+	return false
+}
+
+// braceSpan returns the text from the first to the last brace of s, or ""
+// when s has no braces.
+func braceSpan(s string) string {
+	start := strings.IndexByte(s, '{')
+	end := strings.LastIndexByte(s, '}')
+	if start < 0 || end < start {
+		return ""
+	}
+	return s[start : end+1]
+}
+
+// lastResortInstruction is the final attempt to obtain a decodable answer: a
+// category and one plain sentence, nothing that can break the JSON.
+func lastResortInstruction(reason string) string {
+	raw, err := json.Marshal(map[string]string{
+		"repair": reason,
+		"instruction": "Your last replies could not be decoded. Reply with exactly this JSON and nothing else, " +
+			"filling only the category and a one-sentence summary without double quotes: " +
+			`{"final":{"category":"<one category name>","confidence":"low","summary":"<one sentence>","claims":[],"open_questions":[]}}`,
+	})
+	if err != nil {
+		return `{"repair":"undecodable reply","instruction":"Reply with a category-only final answer."}`
+	}
+	return string(raw)
+}

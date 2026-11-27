@@ -3,7 +3,7 @@ package report
 import (
 	"testing"
 
-	"github.com/fedorovmv/izyan/internal/domain"
+	"github.com/davniy/izyan/internal/domain"
 )
 
 // pathCase builds the canonical demo case: product checkout at

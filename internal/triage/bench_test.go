@@ -1,0 +1,539 @@
+package triage
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const (
+	benchSHAAlpha = "1111111111111111111111111111111111111111"
+	benchSHABeta  = "2222222222222222222222222222222222222222"
+)
+
+func writeBenchTasks(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write tasks: %v", err)
+	}
+}
+
+func TestLoadBenchCases(t *testing.T) {
+	dir := t.TempDir()
+	tasksPath := filepath.Join(dir, "tasks.jsonl")
+	writeBenchTasks(t, tasksPath,
+		`{"task_id":"beta","repo_url":"https://github.com/acme/beta.git","commit_sha":"`+benchSHABeta+`","cve_id":"CVE-2025-2","ground_truth":"not_exploitable","ground_truth_category":"code_not_present","metadata":{"language":"GO","pr_url":"https://github.com/acme/beta/pull/2"}}`,
+		`{"task_id":"alpha","repo_url":"https://github.com/acme/alpha","commit_sha":"`+benchSHAAlpha+`","cve_id":"CVE-2025-1","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go","pr_url":"https://github.com/acme/alpha/pull/1"}}`,
+		`{"task_id":"python","repo_url":"https://github.com/acme/python","commit_sha":"`+benchSHAAlpha+`","cve_id":"CVE-2025-3","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"python","pr_url":"https://github.com/acme/python/pull/3"}}`,
+		``,
+	)
+
+	repos := filepath.Join(dir, "repos")
+	cases, err := LoadBenchCases(tasksPath, repos)
+	if err != nil {
+		t.Fatalf("LoadBenchCases: %v", err)
+	}
+	if len(cases) != 2 {
+		t.Fatalf("len(cases) = %d, want 2 (python must be filtered): %+v", len(cases), cases)
+	}
+	if cases[0].TaskID != "alpha" || cases[1].TaskID != "beta" {
+		t.Fatalf("cases not sorted by TaskID: %q, %q", cases[0].TaskID, cases[1].TaskID)
+	}
+	alpha := cases[0]
+	if alpha.RepoPath != filepath.Join(repos, "acme", "alpha", benchSHAAlpha) {
+		t.Errorf("RepoPath = %q", alpha.RepoPath)
+	}
+	if alpha.RepoURL != "https://github.com/acme/alpha" || alpha.CommitSHA != benchSHAAlpha {
+		t.Errorf("repo url/commit = %q/%q", alpha.RepoURL, alpha.CommitSHA)
+	}
+	if alpha.CVE != "CVE-2025-1" || alpha.GroundTruth != "exploitable" || alpha.GroundTruthCategory != "vulnerable" {
+		t.Errorf("labels = %q/%q/%q", alpha.CVE, alpha.GroundTruth, alpha.GroundTruthCategory)
+	}
+	if alpha.Language != "go" || alpha.PRURL != "https://github.com/acme/alpha/pull/1" {
+		t.Errorf("metadata = %q/%q", alpha.Language, alpha.PRURL)
+	}
+	if cases[1].RepoPath != filepath.Join(repos, "acme", "beta", benchSHABeta) {
+		t.Errorf("beta RepoPath = %q (trailing .git must be stripped)", cases[1].RepoPath)
+	}
+}
+
+func TestLoadBenchCasesBadSHA(t *testing.T) {
+	dir := t.TempDir()
+	tasksPath := filepath.Join(dir, "tasks.jsonl")
+	writeBenchTasks(t, tasksPath,
+		`{"task_id":"bad","repo_url":"https://github.com/acme/bad","commit_sha":"abc123","cve_id":"CVE-2025-9","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go"}}`,
+	)
+	_, err := LoadBenchCases(tasksPath, dir)
+	if err == nil {
+		t.Fatal("LoadBenchCases accepted a non-40-hex commit_sha")
+	}
+	if !strings.Contains(err.Error(), "commit_sha") || !strings.Contains(err.Error(), ":1:") {
+		t.Fatalf("error does not name the line and field: %v", err)
+	}
+}
+
+func TestLoadBenchCasesRejectsBadTaskID(t *testing.T) {
+	taskLine := func(taskID, groundTruth string) string {
+		return `{"task_id":` + strconv.Quote(taskID) + `,` +
+			`"repo_url":"https://github.com/acme/alpha","commit_sha":"` + benchSHAAlpha + `",` +
+			`"cve_id":"CVE-2025-1","ground_truth":` + strconv.Quote(groundTruth) + `,"ground_truth_category":"vulnerable",` +
+			`"metadata":{"language":"go"}}`
+	}
+	bad := []struct {
+		name       string
+		taskID     string
+		wantReason string
+	}{
+		{name: "empty", taskID: "", wantReason: "task_id is empty"},
+		{name: "parent", taskID: "..", wantReason: "safe directory name"},
+		{name: "separator", taskID: "alpha/beta", wantReason: "safe directory name"},
+		{name: "backslash", taskID: `alpha\beta`, wantReason: "safe directory name"},
+		{name: "dotdot", taskID: "alpha..beta", wantReason: "safe directory name"},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tasksPath := filepath.Join(dir, "tasks.jsonl")
+			writeBenchTasks(t, tasksPath, taskLine(tc.taskID, "exploitable"))
+			_, err := LoadBenchCases(tasksPath, dir)
+			if err == nil {
+				t.Fatalf("LoadBenchCases accepted task_id %q", tc.taskID)
+			}
+			if !strings.Contains(err.Error(), "task_id") || !strings.Contains(err.Error(), tc.wantReason) {
+				t.Fatalf("error does not name the problem: %v", err)
+			}
+			if !strings.Contains(err.Error(), ":1:") {
+				t.Fatalf("error does not name the line: %v", err)
+			}
+		})
+	}
+
+	t.Run("duplicate", func(t *testing.T) {
+		dir := t.TempDir()
+		tasksPath := filepath.Join(dir, "tasks.jsonl")
+		writeBenchTasks(t, tasksPath,
+			taskLine("alpha", "exploitable"),
+			taskLine("alpha", "exploitable"),
+		)
+		_, err := LoadBenchCases(tasksPath, dir)
+		if err == nil || !strings.Contains(err.Error(), "duplicate task_id") {
+			t.Fatalf("error = %v, want duplicate task_id", err)
+		}
+		if !strings.Contains(err.Error(), ":2:") {
+			t.Fatalf("error does not name the duplicate line: %v", err)
+		}
+	})
+
+	t.Run("bad ground truth", func(t *testing.T) {
+		dir := t.TempDir()
+		tasksPath := filepath.Join(dir, "tasks.jsonl")
+		writeBenchTasks(t, tasksPath, taskLine("alpha", "probably_safe"))
+		_, err := LoadBenchCases(tasksPath, dir)
+		if err == nil || !strings.Contains(err.Error(), "ground_truth") {
+			t.Fatalf("error = %v, want ground_truth rejection", err)
+		}
+		if !strings.Contains(err.Error(), ":1:") {
+			t.Fatalf("error does not name the line: %v", err)
+		}
+	})
+}
+
+func TestScoreBenchQuadrants(t *testing.T) {
+	cases := []BenchCase{
+		{TaskID: "correct-exploitable", GroundTruth: "exploitable", GroundTruthCategory: "vulnerable"},
+		{TaskID: "correct-safe", GroundTruth: "not_exploitable", GroundTruthCategory: "code_not_present"},
+		{TaskID: "false-safe", GroundTruth: "exploitable", GroundTruthCategory: "vulnerable"},
+		{TaskID: "false-positive", GroundTruth: "not_exploitable", GroundTruthCategory: "code_not_reachable"},
+		{TaskID: "abstain", GroundTruth: "not_exploitable", GroundTruthCategory: "requires_configuration"},
+		{TaskID: "failed-nil", GroundTruth: "exploitable", GroundTruthCategory: "vulnerable"},
+		{TaskID: "failed-error", GroundTruth: "exploitable", GroundTruthCategory: "vulnerable"},
+	}
+	decisions := map[string]*Decision{
+		"correct-exploitable": {Verdict: VerdictExploitable, Category: CategoryVulnerable, Policy: PolicyResult{Accepted: true}},
+		"correct-safe":        {Verdict: VerdictNotAffected, Category: CategoryCodeNotPresent, Policy: PolicyResult{Accepted: true}},
+		"false-safe":          {Verdict: VerdictNotAffected, Category: CategoryCodeNotReachable},
+		"false-positive":      {Verdict: VerdictExploitable, Category: CategoryVulnerable},
+		"abstain":             {Verdict: VerdictUnknown, Category: CategoryUncertain},
+		"failed-error":        {Verdict: VerdictExploitable, Category: CategoryUncertain, Error: "boom"},
+	}
+
+	sum := ScoreBench(cases, decisions)
+	if sum.SchemaVersion != SchemaVersion {
+		t.Errorf("SchemaVersion = %q", sum.SchemaVersion)
+	}
+	if sum.Tasks != 7 || sum.Exploitable != 4 || sum.NotExploitable != 3 {
+		t.Errorf("tasks/exploitable/not = %d/%d/%d, want 7/4/3", sum.Tasks, sum.Exploitable, sum.NotExploitable)
+	}
+	if sum.Correct != 2 || sum.FalseSafe != 1 || sum.FalsePositive != 1 {
+		t.Errorf("correct/false-safe/false-positive = %d/%d/%d, want 2/1/1", sum.Correct, sum.FalseSafe, sum.FalsePositive)
+	}
+	if sum.Abstain != 1 || sum.Failed != 2 || sum.Decided != 4 {
+		t.Errorf("abstain/failed/decided = %d/%d/%d, want 1/2/4", sum.Abstain, sum.Failed, sum.Decided)
+	}
+	if sum.CategoryCorrect != 2 {
+		t.Errorf("CategoryCorrect = %d, want 2", sum.CategoryCorrect)
+	}
+	assertRate(t, "Accuracy", sum.Accuracy, 2.0/7.0)
+	assertRate(t, "CategoryAccuracy", sum.CategoryAccuracy, 2.0/7.0)
+	assertRate(t, "DecidedRate", sum.DecidedRate, 4.0/7.0)
+	assertRate(t, "SafeClearRate", sum.SafeClearRate, 1.0/3.0)
+	assertRate(t, "ExploitabilityRecall", sum.ExploitabilityRecall, 1.0/4.0)
+	if sum.ElapsedMS != 0 {
+		t.Errorf("pure ScoreBench set ElapsedMS = %d", sum.ElapsedMS)
+	}
+}
+
+func TestScoreBenchCategoryAccuracy(t *testing.T) {
+	cases := []BenchCase{
+		{TaskID: "a", GroundTruth: "exploitable", GroundTruthCategory: "vulnerable"},
+		{TaskID: "b", GroundTruth: "not_exploitable", GroundTruthCategory: "code_not_present"},
+		{TaskID: "c", GroundTruth: "exploitable", GroundTruthCategory: "vulnerable"},
+		{TaskID: "d", GroundTruth: "not_exploitable", GroundTruthCategory: "code_not_present"},
+	}
+	decisions := map[string]*Decision{
+		"a": {Verdict: VerdictExploitable, Category: CategoryVulnerable},
+		"b": {Verdict: VerdictUnknown, Category: CategoryCodeNotPresent},
+		"c": {Verdict: VerdictExploitable, Category: CategoryCodeNotReachable},
+	}
+	sum := ScoreBench(cases, decisions)
+	if sum.Tasks != 4 || sum.CategoryCorrect != 2 {
+		t.Fatalf("tasks/category correct = %d/%d, want 4/2", sum.Tasks, sum.CategoryCorrect)
+	}
+	// The denominator is every validated task, including the failed one.
+	assertRate(t, "CategoryAccuracy", sum.CategoryAccuracy, 2.0/4.0)
+
+	empty := ScoreBench(nil, nil)
+	if empty.Tasks != 0 {
+		t.Fatalf("empty tasks = %d", empty.Tasks)
+	}
+	assertRate(t, "empty CategoryAccuracy", empty.CategoryAccuracy, 0)
+}
+
+func assertRate(t *testing.T, name string, got, want float64) {
+	t.Helper()
+	if math.Abs(got-want) > 1e-9 {
+		t.Errorf("%s = %v, want %v", name, got, want)
+	}
+}
+
+func TestRunBenchStubAndResume(t *testing.T) {
+	root := t.TempDir()
+	tasksPath := filepath.Join(root, "tasks.jsonl")
+	writeBenchTasks(t, tasksPath,
+		`{"task_id":"beta","repo_url":"https://github.com/acme/beta","commit_sha":"`+benchSHABeta+`","cve_id":"CVE-2025-2","ground_truth":"not_exploitable","ground_truth_category":"code_not_present","metadata":{"language":"go"}}`,
+		`{"task_id":"alpha","repo_url":"https://github.com/acme/alpha","commit_sha":"`+benchSHAAlpha+`","cve_id":"CVE-2025-1","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go"}}`,
+	)
+	repos := filepath.Join(root, "repos")
+	snapshots := map[string]string{
+		"CVE-2025-1": filepath.Join(repos, "acme", "alpha", benchSHAAlpha),
+		"CVE-2025-2": filepath.Join(repos, "acme", "beta", benchSHABeta),
+	}
+	for _, p := range snapshots {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatalf("mkdir snapshot: %v", err)
+		}
+	}
+	out := filepath.Join(root, "out")
+	caseDirs := map[string]string{
+		"CVE-2025-1": filepath.Join(out, "cases", "alpha"),
+		"CVE-2025-2": filepath.Join(out, "cases", "beta"),
+	}
+
+	var calls atomic.Int32
+	runner := func(ctx context.Context, cfg Config) (*Decision, error) {
+		calls.Add(1)
+		if cfg.Case.RepoPath != snapshots[cfg.Case.CVE] {
+			t.Errorf("%s RepoPath = %q, want %q", cfg.Case.CVE, cfg.Case.RepoPath, snapshots[cfg.Case.CVE])
+		}
+		if cfg.Case.OutDir != caseDirs[cfg.Case.CVE] {
+			t.Errorf("%s OutDir = %q, want %q", cfg.Case.CVE, cfg.Case.OutDir, caseDirs[cfg.Case.CVE])
+		}
+		if cfg.Model != "stub-model" || cfg.Timeout != 2*time.Second {
+			t.Errorf("%s model/timeout = %q/%v", cfg.Case.CVE, cfg.Model, cfg.Timeout)
+		}
+		if !cfg.DownloadModules {
+			t.Errorf("%s DownloadModules = false, want the bench config passed through", cfg.Case.CVE)
+		}
+		if cfg.Case.Commit == "" {
+			t.Errorf("%s empty commit", cfg.Case.CVE)
+		}
+		d := &Decision{
+			SchemaVersion: SchemaVersion,
+			Case:          CaseInfo{CVE: cfg.Case.CVE, RepoPath: cfg.Case.RepoPath, Commit: cfg.Case.Commit},
+			Policy:        PolicyResult{Accepted: true},
+			Usage:         Usage{ToolCalls: 2},
+			ElapsedMS:     1,
+		}
+		if cfg.Case.CVE == "CVE-2025-1" {
+			d.Verdict = VerdictExploitable
+			d.Category = CategoryVulnerable
+		} else {
+			d.Verdict = VerdictNotAffected
+			d.Category = CategoryCodeNotPresent
+		}
+		return d, ctx.Err()
+	}
+	cfg := BenchConfig{
+		TasksPath:       tasksPath,
+		ReposDir:        repos,
+		OutDir:          out,
+		Workers:         2,
+		Timeout:         2 * time.Second,
+		Model:           "stub-model",
+		DownloadModules: true,
+		Runner:          runner,
+	}
+
+	first, err := RunBench(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("first RunBench: %v", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("first run called runner %d times, want 2", got)
+	}
+	if first.Tasks != 2 || first.Correct != 2 || first.Decided != 2 || first.Failed != 0 {
+		t.Fatalf("first summary = %+v", first)
+	}
+	assertRate(t, "first Accuracy", first.Accuracy, 1)
+	assertRate(t, "first SafeClearRate", first.SafeClearRate, 1)
+	assertRate(t, "first ExploitabilityRecall", first.ExploitabilityRecall, 1)
+	if first.ElapsedMS < 0 {
+		t.Errorf("negative ElapsedMS %d", first.ElapsedMS)
+	}
+
+	var onDisk BenchSummary
+	b, err := os.ReadFile(filepath.Join(out, "metrics.json"))
+	if err != nil {
+		t.Fatalf("metrics.json: %v", err)
+	}
+	if err := json.Unmarshal(b, &onDisk); err != nil {
+		t.Fatalf("decode metrics.json: %v", err)
+	}
+	if onDisk.Tasks != 2 || onDisk.Correct != 2 || onDisk.Decided != 2 {
+		t.Fatalf("metrics.json = %+v", onDisk)
+	}
+	md, err := os.ReadFile(filepath.Join(out, "metrics.md"))
+	if err != nil {
+		t.Fatalf("metrics.md: %v", err)
+	}
+	for _, want := range []string{"# VEX-Bench results", "Accuracy", "Category accuracy", "100.0%", "alpha", "beta"} {
+		if !strings.Contains(string(md), want) {
+			t.Errorf("metrics.md missing %q", want)
+		}
+	}
+
+	rows := readBenchRows(t, filepath.Join(out, "cases.jsonl"))
+	if len(rows) != 2 {
+		t.Fatalf("cases.jsonl rows = %d, want 2", len(rows))
+	}
+	if rows[0].TaskID != "alpha" || rows[0].Verdict != VerdictExploitable || rows[0].Category != CategoryVulnerable {
+		t.Errorf("row[0] = %+v", rows[0])
+	}
+	if !rows[0].Accepted || rows[0].ToolCalls != 2 || rows[0].Error != "" {
+		t.Errorf("row[0] artifacts = %+v", rows[0])
+	}
+	if rows[1].TaskID != "beta" || rows[1].Verdict != VerdictNotAffected {
+		t.Errorf("row[1] = %+v", rows[1])
+	}
+	for cve, dir := range caseDirs {
+		var d Decision
+		b, err := os.ReadFile(filepath.Join(dir, "decision.json"))
+		if err != nil {
+			t.Fatalf("%s decision.json (runner must have produced it): %v", cve, err)
+		}
+		if err := json.Unmarshal(b, &d); err != nil {
+			t.Fatalf("%s decision.json decode: %v", cve, err)
+		}
+		if d.Case.CVE != cve || d.Error != "" {
+			t.Errorf("%s decision = %+v", cve, d)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "decision.md")); err != nil {
+			t.Errorf("%s decision.md (WriteReport must run for clean decisions): %v", cve, err)
+		}
+	}
+
+	second, err := RunBench(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("second RunBench: %v", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("resume called runner again: %d calls", got)
+	}
+	if second.Tasks != 2 || second.Correct != 2 || second.Decided != 2 {
+		t.Fatalf("second summary = %+v", second)
+	}
+	for _, name := range []string{"metrics.json", "metrics.md", "cases.jsonl"} {
+		if _, err := os.Stat(filepath.Join(out, name)); err != nil {
+			t.Errorf("second run did not rewrite %s: %v", name, err)
+		}
+	}
+	if rows := readBenchRows(t, filepath.Join(out, "cases.jsonl")); len(rows) != 2 {
+		t.Fatalf("second cases.jsonl rows = %d, want 2", len(rows))
+	}
+}
+
+func TestRunBenchResumeValidatesIdentity(t *testing.T) {
+	root := t.TempDir()
+	tasksPath := filepath.Join(root, "tasks.jsonl")
+	writeBenchTasks(t, tasksPath,
+		`{"task_id":"alpha","repo_url":"https://github.com/acme/alpha","commit_sha":"`+benchSHAAlpha+`","cve_id":"CVE-2025-1","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go"}}`,
+	)
+	repos := filepath.Join(root, "repos")
+	snapshot := filepath.Join(repos, "acme", "alpha", benchSHAAlpha)
+	if err := os.MkdirAll(snapshot, 0o755); err != nil {
+		t.Fatalf("mkdir snapshot: %v", err)
+	}
+	out := filepath.Join(root, "out")
+	caseDir := filepath.Join(out, "cases", "alpha")
+	decisionPath := filepath.Join(caseDir, decisionJSONName)
+
+	var calls atomic.Int32
+	runner := func(ctx context.Context, cfg Config) (*Decision, error) {
+		calls.Add(1)
+		return &Decision{
+			SchemaVersion: SchemaVersion,
+			Case:          CaseInfo{CVE: cfg.Case.CVE, RepoPath: cfg.Case.RepoPath, Commit: cfg.Case.Commit},
+			Verdict:       VerdictExploitable,
+			Category:      CategoryVulnerable,
+			Policy:        PolicyResult{Accepted: true},
+		}, nil
+	}
+	cfg := BenchConfig{
+		TasksPath: tasksPath,
+		ReposDir:  repos,
+		OutDir:    out,
+		Workers:   1,
+		Timeout:   time.Second,
+		Model:     "stub-model",
+		Runner:    runner,
+	}
+
+	if _, err := RunBench(context.Background(), cfg); err != nil {
+		t.Fatalf("first RunBench: %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("first run called runner %d times, want 1", got)
+	}
+
+	resume := func(t *testing.T) {
+		t.Helper()
+		calls.Store(0)
+		if _, err := RunBench(context.Background(), cfg); err != nil {
+			t.Fatalf("RunBench: %v", err)
+		}
+	}
+	assertRerun := func(t *testing.T) {
+		t.Helper()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("runner called %d times, want the stale case rerun once", got)
+		}
+		var d Decision
+		raw, err := os.ReadFile(decisionPath)
+		if err != nil {
+			t.Fatalf("decision.json after rerun: %v", err)
+		}
+		if err := json.Unmarshal(raw, &d); err != nil {
+			t.Fatalf("decode decision.json after rerun: %v", err)
+		}
+		if d.Error != "" || d.SchemaVersion != SchemaVersion || d.Case.CVE != "CVE-2025-1" {
+			t.Fatalf("rerun did not rewrite a fresh decision: %+v", d)
+		}
+		for _, name := range []string{decisionJSONName, decisionMDName, vexJSONName} {
+			if _, err := os.Stat(filepath.Join(caseDir, name)); err != nil {
+				t.Fatalf("%s missing after rerun: %v", name, err)
+			}
+		}
+	}
+
+	t.Run("valid report is reused", func(t *testing.T) {
+		resume(t)
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("runner called %d times for a valid stored report", got)
+		}
+	})
+
+	mutate := func(t *testing.T, change func(*Decision)) {
+		t.Helper()
+		raw, err := os.ReadFile(decisionPath)
+		if err != nil {
+			t.Fatalf("read decision.json: %v", err)
+		}
+		var d Decision
+		if err := json.Unmarshal(raw, &d); err != nil {
+			t.Fatalf("decode decision.json: %v", err)
+		}
+		change(&d)
+		raw, err = json.MarshalIndent(&d, "", "  ")
+		if err != nil {
+			t.Fatalf("encode decision.json: %v", err)
+		}
+		if err := os.WriteFile(decisionPath, append(raw, '\n'), 0o644); err != nil {
+			t.Fatalf("write decision.json: %v", err)
+		}
+	}
+
+	t.Run("stale cve", func(t *testing.T) {
+		mutate(t, func(d *Decision) { d.Case.CVE = "CVE-1999-0001" })
+		resume(t)
+		assertRerun(t)
+	})
+
+	t.Run("stale commit", func(t *testing.T) {
+		mutate(t, func(d *Decision) { d.Case.Commit = benchSHABeta })
+		resume(t)
+		assertRerun(t)
+	})
+
+	t.Run("stored error", func(t *testing.T) {
+		mutate(t, func(d *Decision) {
+			d.Error = "previous attempt failed"
+			d.Verdict = VerdictUnknown
+		})
+		resume(t)
+		assertRerun(t)
+	})
+
+	t.Run("old schema", func(t *testing.T) {
+		mutate(t, func(d *Decision) { d.SchemaVersion = "lean-triage/v0" })
+		resume(t)
+		assertRerun(t)
+	})
+
+	t.Run("missing artifact", func(t *testing.T) {
+		if err := os.Remove(filepath.Join(caseDir, vexJSONName)); err != nil {
+			t.Fatalf("remove vex.json: %v", err)
+		}
+		resume(t)
+		assertRerun(t)
+	})
+}
+
+func readBenchRows(t *testing.T, path string) []benchCaseRow {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open cases.jsonl: %v", err)
+	}
+	defer f.Close()
+	var rows []benchCaseRow
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		var row benchCaseRow
+		if err := json.Unmarshal(sc.Bytes(), &row); err != nil {
+			t.Fatalf("decode cases.jsonl line %d: %v", len(rows)+1, err)
+		}
+		rows = append(rows, row)
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatalf("read cases.jsonl: %v", err)
+	}
+	return rows
+}

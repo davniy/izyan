@@ -1,0 +1,969 @@
+package triage
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"html"
+	"io"
+	"io/fs"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	readMaxLines       = 240
+	readMaxBytes       = 64 << 10
+	readMaxLineBytes   = 512
+	scanMaxFileBytes   = 16 << 20
+	scanMaxLineBytes   = 4 << 20
+	searchMaxHits      = 200
+	searchMaxSubject   = 200
+	symbolMaxHits      = 100
+	fetchMaxBytes      = 256 << 10
+	scanCtxCheckEvery  = 64
+	moduleScopePrefix  = "module:"
+	searchIncompleteLn = "incomplete: %d files could not be scanned"
+)
+
+// FetchClient performs allowlisted advisory-reference fetches. It is a
+// package variable so tests and the runner can share one bounded client.
+var FetchClient = &http.Client{Timeout: 20 * time.Second}
+
+var (
+	htmlScriptRE = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script\s*>`)
+	htmlStyleRE  = regexp.MustCompile(`(?is)<style\b[^>]*>.*?</style\s*>`)
+	htmlTagRE    = regexp.MustCompile(`(?is)<[^>]*>`)
+)
+
+// Env is the snapshot and advisory context of one measurement.
+type Env struct {
+	Repo     string
+	CacheDir string
+	Sources  *ModuleSources
+	Advisory *Advisory
+}
+
+// Coverage reports how many files a scan attempted and how many it could not
+// read. Skipped files make a negative (absence) measurement incomplete.
+type Coverage struct {
+	Files   int `json:"files"`
+	Skipped int `json:"skipped"`
+}
+
+// Hit is one line-level measurement of the snapshot.
+type Hit struct {
+	Path string
+	Line int
+	Text string
+}
+
+// ExecuteObservation runs one bounded measurement over the snapshot and
+// returns its canonical result text and the SHA-256 of that text.
+func ExecuteObservation(ctx context.Context, env Env, kind ObservationKind, args map[string]any) (result, hash string, err error) {
+	var text string
+	switch kind {
+	case KindRead:
+		text, err = executeRead(ctx, env, args)
+	case KindSearch:
+		text, err = executeSearch(ctx, env, args)
+	case KindSymbols:
+		text, err = executeSymbols(ctx, env, args)
+	case KindModules:
+		text, err = executeModules(env.Repo, env.Advisory, args)
+	case KindFetch:
+		text, err = executeFetch(ctx, env, args)
+	default:
+		return "", "", fmt.Errorf("observation: unknown kind %q", kind)
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	return text, obsHashText(text), nil
+}
+
+// ReplayObservation recomputes an observation. Fetch replays from the body
+// cache, so a reference that disappears from the network still verifies.
+func ReplayObservation(ctx context.Context, env Env, o Observation) (string, error) {
+	switch o.Kind {
+	case KindRead, KindSearch, KindSymbols, KindModules, KindFetch:
+		result, _, err := ExecuteObservation(ctx, env, o.Kind, o.Args)
+		return result, err
+	default:
+		return "", fmt.Errorf("observation: unknown kind %q", o.Kind)
+	}
+}
+
+// SearchHits returns every literal substring hit in scope, sorted by path and
+// line. The presentation cap (200) is applied by ExecuteObservation.
+func SearchHits(ctx context.Context, env Env, scope Scope, subject string) ([]Hit, Coverage, error) {
+	if err := validateSearchSubject(subject); err != nil {
+		return nil, Coverage{}, err
+	}
+	targets, err := scopeTargets(ctx, env, scope, "search")
+	if err != nil {
+		return nil, Coverage{}, err
+	}
+	var hits []Hit
+	cov := Coverage{Files: len(targets)}
+	for i, target := range targets {
+		if i%scanCtxCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, cov, err
+			}
+		}
+		fileHits, ok := searchTarget(target, subject)
+		if !ok {
+			cov.Skipped++
+			continue
+		}
+		hits = append(hits, fileHits...)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, cov, err
+	}
+	sortHits(hits)
+	return hits, cov, nil
+}
+
+// DeclarationHits returns Go declarations named subject in scope, sorted by
+// path and line. An unqualified subject matches any declared name. A
+// qualified subject never matches a bare function: T.M requires a method M on
+// receiver base type T, and pkg.T.M uses the last two segments.
+func DeclarationHits(ctx context.Context, env Env, scope Scope, subject string) ([]Hit, Coverage, error) {
+	if err := validateSymbolSubject(subject); err != nil {
+		return nil, Coverage{}, err
+	}
+	targets, err := scopeTargets(ctx, env, scope, "symbols")
+	if err != nil {
+		return nil, Coverage{}, err
+	}
+	var goTargets []scanTarget
+	for _, target := range targets {
+		if strings.HasSuffix(target.display, ".go") {
+			goTargets = append(goTargets, target)
+		}
+	}
+	query := newSymbolQuery(subject)
+	var hits []Hit
+	cov := Coverage{Files: len(goTargets)}
+	for i, target := range goTargets {
+		if i%scanCtxCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, cov, err
+			}
+		}
+		fileHits, ok := symbolTarget(target, query)
+		if !ok {
+			cov.Skipped++
+			continue
+		}
+		hits = append(hits, fileHits...)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, cov, err
+	}
+	sortHits(hits)
+	return hits, cov, nil
+}
+
+// scanTarget is one file a scope expanded to: path is the filesystem
+// location, display is the canonical path printed in results.
+type scanTarget struct {
+	path    string
+	display string
+}
+
+func scopeTargets(ctx context.Context, env Env, scope Scope, op string) ([]scanTarget, error) {
+	root, prefix, isModule, err := resolveScope(env, scope, op)
+	if err != nil {
+		return nil, err
+	}
+	var targets []scanTarget
+	seen := 0
+	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == root {
+			return nil
+		}
+		if seen%scanCtxCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		seen++
+		if d.Type()&fs.ModeSymlink != 0 || d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if isModule {
+			if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
+				return nil
+			}
+		} else if !scopeAccepts(scope, rel) {
+			return nil
+		}
+		targets = append(targets, scanTarget{path: path, display: prefix + rel})
+		return nil
+	})
+	if walkErr != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("scope %s: %w", scope, walkErr)
+	}
+	sort.Slice(targets, func(i, j int) bool { return targets[i].display < targets[j].display })
+	return targets, nil
+}
+
+// resolveScope expands a scope to its filesystem root and the canonical path
+// prefix of every hit. Module scopes resolve through env.Sources.
+func resolveScope(env Env, scope Scope, op string) (root, prefix string, isModule bool, err error) {
+	switch scope {
+	case ScopeFirstParty, ScopeAllGo, ScopeVendor, ScopeRepo:
+		return evalScopeRoot(env.Repo)
+	}
+	modPath, ok := moduleScopePath(scope)
+	if !ok {
+		return "", "", false, fmt.Errorf("%s: unknown scope %q", op, scope)
+	}
+	if env.Sources == nil {
+		return "", "", false, moduleUnavailable(modPath)
+	}
+	dir, version, ok := env.Sources.Resolve(modPath)
+	if !ok {
+		return "", "", false, moduleUnavailable(modPath)
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", "", false, moduleUnavailable(modPath)
+	}
+	return resolved, "mod:" + modPath + "@" + version + "/", true, nil
+}
+
+func evalScopeRoot(repo string) (root, prefix string, isModule bool, err error) {
+	if strings.TrimSpace(repo) == "" {
+		return "", "", false, fmt.Errorf("repo path is empty")
+	}
+	resolved, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		// Let the walk report the underlying error with its path.
+		return repo, "", false, nil
+	}
+	return resolved, "", false, nil
+}
+
+func moduleUnavailable(modPath string) error {
+	return fmt.Errorf("module source unavailable for %s; rerun with --download-modules", modPath)
+}
+
+func moduleScopePath(scope Scope) (string, bool) {
+	raw := string(scope)
+	if !strings.HasPrefix(raw, moduleScopePrefix) {
+		return "", false
+	}
+	path := strings.TrimSpace(strings.TrimPrefix(raw, moduleScopePrefix))
+	return path, path != ""
+}
+
+func validScope(scope Scope) bool {
+	if scope.Valid() {
+		return true
+	}
+	_, ok := moduleScopePath(scope)
+	return ok
+}
+
+func scopeAccepts(scope Scope, rel string) bool {
+	segs := strings.Split(rel, "/")
+	if len(segs) == 0 {
+		return false
+	}
+	base := segs[len(segs)-1]
+	isGo := strings.HasSuffix(base, ".go")
+	underVendor := false
+	underTestdata := false
+	for _, seg := range segs[:len(segs)-1] {
+		switch seg {
+		case "vendor":
+			underVendor = true
+		case "testdata":
+			underTestdata = true
+		}
+	}
+	switch scope {
+	case ScopeFirstParty:
+		return isGo && !underVendor && !underTestdata && !strings.HasSuffix(base, "_test.go")
+	case ScopeAllGo:
+		return isGo
+	case ScopeVendor:
+		return isGo && len(segs) > 1 && segs[0] == "vendor"
+	case ScopeRepo:
+		return true
+	}
+	return false
+}
+
+// searchTarget scans one file line by line. It reports ok=false when the file
+// cannot be read, exceeds the 16 MiB cap, or a line exceeds the scanner
+// buffer; such a file counts as skipped, not as a negative fact.
+func searchTarget(target scanTarget, subject string) ([]Hit, bool) {
+	info, err := os.Stat(target.path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > scanMaxFileBytes {
+		return nil, false
+	}
+	f, err := os.Open(target.path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), scanMaxLineBytes)
+	var hits []Hit
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := strings.TrimSuffix(scanner.Text(), "\r")
+		if strings.Contains(line, subject) {
+			hits = append(hits, Hit{Path: target.display, Line: lineNo, Text: line})
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, false
+	}
+	return hits, true
+}
+
+type symbolQuery struct {
+	parts []string
+}
+
+func newSymbolQuery(subject string) symbolQuery {
+	return symbolQuery{parts: strings.Split(subject, ".")}
+}
+
+func (q symbolQuery) qualified() bool {
+	return len(q.parts) > 1
+}
+
+func symbolTarget(target scanTarget, query symbolQuery) ([]Hit, bool) {
+	info, err := os.Stat(target.path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > scanMaxFileBytes {
+		return nil, false
+	}
+	src, err := os.ReadFile(target.path)
+	if err != nil {
+		return nil, false
+	}
+	fset := token.NewFileSet()
+	file, parseErr := parser.ParseFile(fset, target.display, src, parser.SkipObjectResolution)
+	if parseErr != nil || file == nil {
+		return nil, false
+	}
+	lines := strings.Split(string(src), "\n")
+	var hits []Hit
+	matchName := func(name string) bool {
+		if name == "" {
+			return false
+		}
+		// A qualified subject names a method; non-method declarations only
+		// answer an unqualified subject.
+		return !query.qualified() && name == query.parts[0]
+	}
+	matchFunc := func(decl *ast.FuncDecl) bool {
+		if decl.Name == nil {
+			return false
+		}
+		if !query.qualified() {
+			return decl.Name.Name == query.parts[0]
+		}
+		isMethod := decl.Recv != nil && len(decl.Recv.List) > 0
+		if !isMethod {
+			// A qualified subject never matches a bare function.
+			return false
+		}
+		recvType := query.parts[len(query.parts)-2]
+		method := query.parts[len(query.parts)-1]
+		if decl.Name.Name != method {
+			return false
+		}
+		return receiverBase(decl.Recv.List[0].Type) == recvType
+	}
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if matchFunc(d) {
+				hits = append(hits, declHit(fset, lines, target.display, d.Pos()))
+			}
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				switch s := spec.(type) {
+				case *ast.TypeSpec:
+					if s.Name != nil && matchName(s.Name.Name) {
+						hits = append(hits, declHit(fset, lines, target.display, s.Pos()))
+					}
+					// A method declared in an interface is a declaration of
+					// that name too; without it an interface method line
+					// would read as a call site.
+					if iface, ok := s.Type.(*ast.InterfaceType); ok {
+						for _, field := range iface.Methods.List {
+							for _, n := range field.Names {
+								if n != nil && matchName(n.Name) {
+									hits = append(hits, declHit(fset, lines, target.display, n.Pos()))
+								}
+							}
+						}
+					}
+				case *ast.ValueSpec:
+					for _, n := range s.Names {
+						if n != nil && matchName(n.Name) {
+							hits = append(hits, declHit(fset, lines, target.display, n.Pos()))
+						}
+					}
+				}
+			}
+		}
+	}
+	return hits, true
+}
+
+// receiverBase strips pointer, generic instantiation and parentheses from a
+// method receiver expression.
+func receiverBase(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.StarExpr:
+		return receiverBase(e.X)
+	case *ast.IndexExpr:
+		return receiverBase(e.X)
+	case *ast.IndexListExpr:
+		return receiverBase(e.X)
+	case *ast.ParenExpr:
+		return receiverBase(e.X)
+	case *ast.Ident:
+		return e.Name
+	}
+	return ""
+}
+
+func declHit(fset *token.FileSet, lines []string, display string, pos token.Pos) Hit {
+	line := fset.Position(pos).Line
+	text := ""
+	if line >= 1 && line <= len(lines) {
+		text = strings.TrimSpace(strings.TrimSuffix(lines[line-1], "\r"))
+	}
+	return Hit{Path: display, Line: line, Text: text}
+}
+
+func executeRead(ctx context.Context, env Env, args map[string]any) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	rawPath, ok := obsArgString(args, "path")
+	if !ok || rawPath == "" {
+		return "", fmt.Errorf("read: path is required")
+	}
+	start, ok := obsArgInt(args, "start")
+	if !ok || start < 1 {
+		return "", fmt.Errorf("read: start must be a positive line number")
+	}
+	end, ok := obsArgInt(args, "end")
+	if !ok || end < start {
+		return "", fmt.Errorf("read: end must be >= start")
+	}
+	if end-start+1 > readMaxLines {
+		return "", fmt.Errorf("read: %d lines requested, max %d", end-start+1, readMaxLines)
+	}
+
+	var (
+		clean   string
+		full    string
+		display string
+	)
+	moduleArg, _ := obsArgString(args, "module")
+	moduleArg = strings.TrimSpace(moduleArg)
+	if moduleArg != "" {
+		if env.Sources == nil {
+			return "", moduleUnavailable(moduleArg)
+		}
+		dir, version, found := env.Sources.Resolve(moduleArg)
+		if !found {
+			return "", moduleUnavailable(moduleArg)
+		}
+		root, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return "", moduleUnavailable(moduleArg)
+		}
+		clean, full, err = containedPath(root, rawPath)
+		if err != nil {
+			return "", fmt.Errorf("read: %w", err)
+		}
+		display = "mod:" + moduleArg + "@" + version + "/" + filepath.ToSlash(clean)
+	} else {
+		var err error
+		clean, full, err = snapshotPath(env.Repo, rawPath)
+		if err != nil {
+			return "", fmt.Errorf("read: %w", err)
+		}
+		display = filepath.ToSlash(clean)
+	}
+
+	f, err := os.Open(full)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", display, err)
+	}
+	defer f.Close()
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "read %s:%d-%d", display, start, end)
+	reader := bufio.NewReaderSize(f, 64*1024)
+	lineNo := 0
+	contentBytes := 0
+	for lineNo < end {
+		if lineNo%scanCtxCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+		}
+		line, readErr := reader.ReadString('\n')
+		if len(line) > 0 {
+			lineNo++
+			line = strings.TrimSuffix(line, "\n")
+			line = strings.TrimSuffix(line, "\r")
+			if lineNo >= start {
+				contentBytes += len(line)
+				if contentBytes > readMaxBytes {
+					return "", fmt.Errorf("read %s: selected lines exceed %d bytes", display, readMaxBytes)
+				}
+				b.WriteByte('\n')
+				b.WriteString(strconv.Itoa(lineNo))
+				b.WriteString(": ")
+				b.WriteString(clipReadLine(line))
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return "", fmt.Errorf("read %s: %w", display, readErr)
+		}
+	}
+	return b.String(), nil
+}
+
+// clipReadLine cuts a line longer than 512 bytes with a trailing ellipsis so
+// the canonical view stays readable. Quote checks use the file bytes, never
+// this view.
+func clipReadLine(line string) string {
+	if len(line) <= readMaxLineBytes {
+		return line
+	}
+	return truncateUTF8(line, readMaxLineBytes) + "…"
+}
+
+func executeSearch(ctx context.Context, env Env, args map[string]any) (string, error) {
+	subject, ok := obsArgString(args, "subject")
+	if !ok {
+		return "", fmt.Errorf("search: subject is required")
+	}
+	rawScope, _ := obsArgString(args, "scope")
+	scope := Scope(rawScope)
+	hits, cov, err := SearchHits(ctx, env, scope, subject)
+	if err != nil {
+		return "", err
+	}
+	reported := hits
+	if len(reported) > searchMaxHits {
+		reported = reported[:searchMaxHits]
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "search %s scope=%s hits=%d files=%d skipped=%d", subject, scope, len(reported), cov.Files, cov.Skipped)
+	for _, hit := range reported {
+		fmt.Fprintf(&b, "\n%s:%d: %s", hit.Path, hit.Line, hit.Text)
+	}
+	if len(hits) > searchMaxHits {
+		b.WriteString("\n... truncated")
+	}
+	writeIncomplete(&b, cov)
+	return b.String(), nil
+}
+
+func executeSymbols(ctx context.Context, env Env, args map[string]any) (string, error) {
+	subject, ok := obsArgString(args, "subject")
+	if !ok {
+		return "", fmt.Errorf("symbols: subject is required")
+	}
+	rawScope, _ := obsArgString(args, "scope")
+	scope := Scope(rawScope)
+	hits, cov, err := DeclarationHits(ctx, env, scope, subject)
+	if err != nil {
+		return "", err
+	}
+	reported := hits
+	if len(reported) > symbolMaxHits {
+		reported = reported[:symbolMaxHits]
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "symbols %s scope=%s decls=%d files=%d skipped=%d", subject, scope, len(reported), cov.Files, cov.Skipped)
+	for _, hit := range reported {
+		fmt.Fprintf(&b, "\n%s:%d: %s", hit.Path, hit.Line, hit.Text)
+	}
+	if len(hits) > symbolMaxHits {
+		b.WriteString("\n... truncated")
+	}
+	writeIncomplete(&b, cov)
+	return b.String(), nil
+}
+
+func writeIncomplete(b *strings.Builder, cov Coverage) {
+	if cov.Skipped > 0 {
+		fmt.Fprintf(b, "\n"+searchIncompleteLn, cov.Skipped)
+	}
+}
+
+func executeModules(repo string, adv *Advisory, args map[string]any) (string, error) {
+	pathArg, _ := obsArgString(args, "path")
+	pathArg = strings.TrimSpace(pathArg)
+	graph, err := LoadModuleGraph(repo)
+	if err != nil {
+		return "", err
+	}
+	if len(graph.Modules) == 0 {
+		return "", fmt.Errorf("modules: empty module graph")
+	}
+
+	var b strings.Builder
+	header := "all"
+	if pathArg != "" {
+		header = pathArg
+	}
+	fmt.Fprintf(&b, "modules %s", header)
+	if pathArg != "" {
+		var found bool
+		for _, m := range graph.Modules {
+			if m.Path != pathArg {
+				continue
+			}
+			found = true
+			fmt.Fprintf(&b, "\n%s %s %s", m.Path, m.Version, ClassifyVersion(adv, m.Path, m.Version))
+		}
+		if !found {
+			if graph.MainPath == pathArg {
+				fmt.Fprintf(&b, "\n%s (main module) unknown", pathArg)
+			} else {
+				fmt.Fprintf(&b, "\n%s absent unknown", pathArg)
+			}
+		}
+		return b.String(), nil
+	}
+
+	for _, m := range graph.Modules {
+		fmt.Fprintf(&b, "\n%s %s %s", m.Path, m.Version, ClassifyVersion(adv, m.Path, m.Version))
+	}
+	if adv != nil {
+		pkgs := map[string]bool{}
+		for _, p := range adv.GoPackages() {
+			if p.Package != "" {
+				pkgs[p.Package] = true
+			}
+		}
+		names := make([]string, 0, len(pkgs))
+		for name := range pkgs {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if m, ok := graph.Lookup(name); ok {
+				fmt.Fprintf(&b, "\n%s present %s", name, m.Version)
+			} else if graph.MainPath == name {
+				fmt.Fprintf(&b, "\n%s present (main module)", name)
+			} else {
+				fmt.Fprintf(&b, "\n%s absent", name)
+			}
+		}
+	}
+	return b.String(), nil
+}
+
+func executeFetch(ctx context.Context, env Env, args map[string]any) (string, error) {
+	rawURL, ok := obsArgString(args, "url")
+	if !ok || rawURL == "" {
+		return "", fmt.Errorf("fetch: url is required")
+	}
+	allowed := 0
+	permitted := false
+	if env.Advisory != nil {
+		urls := env.Advisory.ReferenceURLs()
+		allowed = len(urls)
+		for _, u := range urls {
+			if u == rawURL {
+				permitted = true
+				break
+			}
+		}
+	}
+	if !permitted {
+		return "", fmt.Errorf("fetch: url %q is not an advisory reference (allowed %d)", rawURL, allowed)
+	}
+
+	var cachePath string
+	if env.CacheDir != "" {
+		cachePath = filepath.Join(env.CacheDir, "fetch", fetchCacheName(rawURL)+".txt")
+	}
+	var body []byte
+	cached := false
+	if cachePath != "" {
+		b, err := os.ReadFile(cachePath)
+		if err == nil {
+			body = b
+			cached = true
+		} else if !os.IsNotExist(err) {
+			return "", fmt.Errorf("fetch: read cache: %w", err)
+		}
+	}
+	if !cached {
+		body = nil
+		var err error
+		body, err = fetchURLBody(ctx, rawURL)
+		if err != nil {
+			return "", err
+		}
+		if cachePath != "" {
+			if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+				return "", fmt.Errorf("fetch: create cache dir: %w", err)
+			}
+			if err := os.WriteFile(cachePath, body, 0o644); err != nil {
+				return "", fmt.Errorf("fetch: write cache: %w", err)
+			}
+		}
+	}
+	body = obsTruncateBytes(body, fetchMaxBytes)
+	sum := sha256.Sum256(body)
+	var b strings.Builder
+	fmt.Fprintf(&b, "fetch %s bytes=%d sha256=%x", rawURL, len(body), sum)
+	if len(body) > 0 {
+		b.WriteByte('\n')
+		b.Write(body)
+	}
+	return b.String(), nil
+}
+
+func fetchURLBody(ctx context.Context, rawURL string) ([]byte, error) {
+	client := FetchClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fetch: build request for %s: %w", rawURL, err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch: GET %s: %w", rawURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		status := resp.Status
+		if status == "" {
+			status = fmt.Sprintf("%d", resp.StatusCode)
+		}
+		return nil, fmt.Errorf("fetch: GET %s: %s", rawURL, status)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, fetchMaxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("fetch: read %s: %w", rawURL, err)
+	}
+	if len(raw) > fetchMaxBytes {
+		raw = raw[:fetchMaxBytes]
+	}
+	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(contentType, "text/html") {
+		raw = stripHTMLText(raw)
+	}
+	return obsTruncateBytes(raw, fetchMaxBytes), nil
+}
+
+func stripHTMLText(b []byte) []byte {
+	s := string(b)
+	s = htmlScriptRE.ReplaceAllString(s, " ")
+	s = htmlStyleRE.ReplaceAllString(s, " ")
+	s = htmlTagRE.ReplaceAllString(s, " ")
+	return []byte(html.UnescapeString(s))
+}
+
+func fetchCacheName(rawURL string) string {
+	sum := sha256.Sum256([]byte(rawURL))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+func validateSearchSubject(subject string) error {
+	if subject == "" {
+		return fmt.Errorf("search: subject is required")
+	}
+	if strings.ContainsAny(subject, "\r\n") {
+		return fmt.Errorf("search: subject must be a single line")
+	}
+	if utf8.RuneCountInString(subject) > searchMaxSubject {
+		return fmt.Errorf("search: subject exceeds %d characters", searchMaxSubject)
+	}
+	return nil
+}
+
+func validateSymbolSubject(subject string) error {
+	if strings.TrimSpace(subject) == "" {
+		return fmt.Errorf("symbols: subject is required")
+	}
+	if strings.ContainsAny(subject, "\r\n") {
+		return fmt.Errorf("symbols: subject must be a single line")
+	}
+	return nil
+}
+
+func sortHits(hits []Hit) {
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].Path != hits[j].Path {
+			return hits[i].Path < hits[j].Path
+		}
+		return hits[i].Line < hits[j].Line
+	})
+}
+
+// snapshotPath validates a model-supplied relative path against the snapshot.
+// The snapshot root is resolved once per call so a symlinked repository path
+// still walks and still bounds the file.
+func snapshotPath(repo, raw string) (string, string, error) {
+	if strings.TrimSpace(repo) == "" {
+		return "", "", fmt.Errorf("root path is empty")
+	}
+	root := repo
+	if resolved, err := filepath.EvalSymlinks(repo); err == nil {
+		root = resolved
+	}
+	return containedPath(root, raw)
+}
+
+// containedPath validates a model-supplied relative path against an already
+// resolved root and returns both its cleaned form (header spelling) and its
+// filesystem location. Absolute paths, any ".." segment and symlinks
+// resolving outside the root are rejected.
+func containedPath(root, raw string) (string, string, error) {
+	if strings.TrimSpace(root) == "" {
+		return "", "", fmt.Errorf("root path is empty")
+	}
+	if raw == "" {
+		return "", "", fmt.Errorf("path is empty")
+	}
+	slashed := strings.ReplaceAll(raw, "\\", "/")
+	if strings.HasPrefix(slashed, "/") || filepath.IsAbs(raw) {
+		return "", "", fmt.Errorf("path %q is absolute", raw)
+	}
+	for _, seg := range strings.Split(slashed, "/") {
+		if seg == ".." {
+			return "", "", fmt.Errorf("path %q contains ..", raw)
+		}
+	}
+	clean := filepath.Clean(filepath.FromSlash(slashed))
+	if clean == "." || clean == "" || clean == string(filepath.Separator) {
+		return "", "", fmt.Errorf("path %q is not a file", raw)
+	}
+	full := filepath.Join(root, clean)
+	if resolved, err := filepath.EvalSymlinks(full); err == nil {
+		rel, err := filepath.Rel(root, resolved)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", "", fmt.Errorf("path %q resolves outside the snapshot", raw)
+		}
+	}
+	return clean, full, nil
+}
+
+func obsArgString(args map[string]any, key string) (string, bool) {
+	if args == nil {
+		return "", false
+	}
+	v, ok := args[key]
+	if !ok {
+		return "", false
+	}
+	s, ok := v.(string)
+	return s, ok
+}
+
+func obsArgInt(args map[string]any, key string) (int, bool) {
+	if args == nil {
+		return 0, false
+	}
+	v, ok := args[key]
+	if !ok {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int8:
+		return int(n), true
+	case int16:
+		return int(n), true
+	case int32:
+		return int(n), true
+	case int64:
+		return int(n), true
+	case float32:
+		f := float64(n)
+		if f != math.Trunc(f) {
+			return 0, false
+		}
+		return int(f), true
+	case float64:
+		if n != math.Trunc(n) {
+			return 0, false
+		}
+		return int(n), true
+	case json.Number:
+		i, err := n.Int64()
+		if err != nil {
+			return 0, false
+		}
+		return int(i), true
+	case string:
+		i, err := strconv.Atoi(strings.TrimSpace(n))
+		if err != nil {
+			return 0, false
+		}
+		return i, true
+	}
+	return 0, false
+}
+
+func obsHashText(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
+func obsTruncateBytes(b []byte, max int) []byte {
+	if len(b) <= max {
+		return b
+	}
+	return b[:max]
+}

@@ -3,7 +3,7 @@ package evaluator
 import (
 	"testing"
 
-	"github.com/fedorovmv/izyan/internal/domain"
+	"github.com/davniy/izyan/internal/domain"
 )
 
 func TestServerTransportInputRoleMismatch_ServerRoleClientOnly(t *testing.T) {

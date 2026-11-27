@@ -8,8 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 
-	"github.com/fedorovmv/izyan/internal/domain"
-	"github.com/fedorovmv/izyan/internal/report"
+	"github.com/davniy/izyan/internal/domain"
+	"github.com/davniy/izyan/internal/report"
 )
 
 // runRemediate implements `izyan remediate`: analyze the case,

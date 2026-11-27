@@ -3,7 +3,7 @@ package cveanalysis
 import (
 	"strings"
 
-	"github.com/fedorovmv/izyan/internal/domain"
+	"github.com/davniy/izyan/internal/domain"
 )
 
 // AffectedPackagePaths returns every package path the advisory names —

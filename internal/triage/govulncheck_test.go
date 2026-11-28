@@ -738,9 +738,23 @@ func TestDecideGovulncheckForms(t *testing.T) {
 		t.Fatalf("reachable plus lexical = %+v", both)
 	}
 
-	negativeContradicted := Decide(CategoryCodeNotReachable, []Claim{unreachable, reachable})
+	withSymbols := &Advisory{ID: "GO-2025-0001", Affected: []AffectedPackage{{
+		Ecosystem: "Go", Package: "example.com/dep", Symbols: []string{"ServeAgent"},
+	}}}
+	negativeContradicted := decide(CategoryCodeNotReachable, []Claim{unreachable, reachable}, withSymbols)
 	if negativeContradicted.Accepted {
-		t.Fatalf("negative survived a reachable symbol: %+v", negativeContradicted)
+		t.Fatalf("negative survived a reachable named symbol: %+v", negativeContradicted)
+	}
+	// A package-level record makes govulncheck mark every function of the
+	// module vulnerable; a trace to any of them must not veto a lexical
+	// negative (trivy calling docker's client, helm importing containerd).
+	packageLevel := &Advisory{ID: "GO-2025-0002", Affected: []AffectedPackage{{
+		Ecosystem: "Go", Package: "example.com/dep",
+	}}}
+	importAbsent := Claim{ID: "c2", Role: RoleDecisive, Status: StatusVerified,
+		Check: CheckAbsence, Scope: ScopeFirstParty, Subject: "example.com/dep/api", Bound: true}
+	if got := decide(CategoryCodeNotReachable, []Claim{reachable, importAbsent}, packageLevel); !got.Accepted {
+		t.Fatalf("package-level reachable trace vetoed a lexical negative: %+v", got)
 	}
 	if !hasReason(negativeContradicted.Reasons, "govulncheck finds a reachable vulnerable symbol (GO-2025-0001)") {
 		t.Fatalf("negative contradiction reason = %v", negativeContradicted.Reasons)

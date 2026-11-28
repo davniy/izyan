@@ -146,6 +146,9 @@ func decisionMarkdown(d *Decision) string {
 	if d.Error != "" {
 		fmt.Fprintf(&b, "**Error:** %s\n\n", markdownInline(d.Error))
 	}
+	if d.Warning != "" {
+		fmt.Fprintf(&b, "**Warning:** %s\n\n", markdownInline(d.Warning))
+	}
 	fmt.Fprintf(&b, "**Action:** %s\n\n", actionFor(d))
 	if len(d.Policy.Basis) > 0 {
 		fmt.Fprintf(&b, "Basis: %s\n\n", strings.Join(d.Policy.Basis, ", "))
@@ -210,7 +213,9 @@ func decisionMarkdown(d *Decision) string {
 	fmt.Fprintf(&b, "- tool calls: %d\n", d.Usage.ToolCalls)
 	fmt.Fprintf(&b, "- tokens: prompt=%d completion=%d total=%d\n",
 		d.Usage.PromptTokens, d.Usage.CompletionTokens, d.Usage.TotalTokens)
-	fmt.Fprintf(&b, "- elapsed: %d ms\n", d.ElapsedMS)
+	fmt.Fprintf(&b, "- elapsed: %d ms (scan %d, model %d, second investigators %d)\n",
+		d.ElapsedMS, d.Timing.ScanMS, d.Timing.ModelMS, d.Timing.FallbackMS)
+	fmt.Fprintf(&b, "- slowest model call: %d ms\n", d.Usage.SlowestCallMS)
 	return b.String()
 }
 

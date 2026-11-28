@@ -396,6 +396,9 @@ type Case struct {
 	Commit   string
 	Ticket   string
 	OutDir   string
+	// Name labels every log line of the run (the bench task id), so the lines
+	// of parallel cases stay distinguishable. Optional.
+	Name string
 }
 
 // CaseInfo is the case as recorded in the decision document.
@@ -405,6 +408,16 @@ type CaseInfo struct {
 	Commit     string `json:"commit,omitempty"`
 	MainModule string `json:"main_module,omitempty"`
 	Vendored   bool   `json:"vendored,omitempty"`
+}
+
+// Timing splits the case time between its phases; a phase that did not run
+// is zero. Scan covers the pre-measured observations including govulncheck,
+// Model the primary session with its verification and repair turns,
+// Fallback the second investigators.
+type Timing struct {
+	ScanMS     int64 `json:"scan_ms"`
+	ModelMS    int64 `json:"model_ms"`
+	FallbackMS int64 `json:"fallback_ms,omitempty"`
 }
 
 // Decision is the output document of one triage run.
@@ -421,11 +434,12 @@ type Decision struct {
 	Model         ModelInfo    `json:"model,omitempty"`
 	Usage         Usage        `json:"usage,omitempty"`
 	ElapsedMS     int64        `json:"elapsed_ms"`
+	Timing        Timing       `json:"timing"`
 	Advisory      *Advisory    `json:"advisory,omitempty"`
 	Error         string       `json:"error,omitempty"`
 	// Warning records a non-fatal problem (a repair turn that failed while the
-	// previous answer stayed published). Error is reserved for runs that
-	// produced no answer at all.
+	// previous answer stayed published; a verdict published after the case
+	// deadline). Error is reserved for runs that produced no answer at all.
 	Warning   string           `json:"warning,omitempty"`
 	Fallbacks []FallbackResult `json:"fallbacks,omitempty"`
 }
@@ -470,13 +484,16 @@ type FallbackSpec struct {
 	Completer Completer
 }
 
-// Usage is the run's accounting.
+// Usage is the run's accounting. SlowestCallMS is the longest single model
+// call; a value near the client timeout points at the gateway, not at the
+// investigation.
 type Usage struct {
 	PromptTokens     int64 `json:"prompt_tokens,omitempty"`
 	CompletionTokens int64 `json:"completion_tokens,omitempty"`
 	TotalTokens      int64 `json:"total_tokens,omitempty"`
 	LLMCalls         int   `json:"llm_calls,omitempty"`
 	ToolCalls        int   `json:"tool_calls,omitempty"`
+	SlowestCallMS    int64 `json:"slowest_call_ms,omitempty"`
 }
 
 // Message is one chat turn handed to a Completer.

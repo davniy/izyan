@@ -328,7 +328,12 @@ func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
 			res.Reasons = append(res.Reasons,
 				"code_not_reachable needs one of four forms: an importable advisory import path absent from all_go alone; an import path absent from first_party or all_go plus a symbol absent from first_party; symbol_not_live over all_go plus a symbol absent from first_party; or a govulncheck_unreachable finding")
 		}
-		if gvReachableForm {
+		// A reachable trace vetoes the negative only when the advisory names
+		// the vulnerable symbols. A package-level record makes govulncheck
+		// treat every function of the module as vulnerable, so a call to a
+		// client wrapper or an init function "reaches" the bug (trivy calling
+		// docker's Client.ImageHistory; helm importing containerd's remotes).
+		if gvReachableForm && len(advisorySymbols(adv)) > 0 {
 			res.Reasons = append(res.Reasons, fmt.Sprintf(
 				"govulncheck finds a reachable vulnerable symbol (%s)",
 				strings.Join(sortedClaimSubjects(gvReachable), ", ")))

@@ -79,7 +79,7 @@ affected.
 |---|---|---|---|
 | k8s CVE-2022-41717 | x/net at `v0.3.1-0.20221206200815-1e63c2f08a10`: semver says affected (fixed 0.4.0) | code_not_present — the pinned commit is the fix | **Fixed generically**: `fixcheck` compares the advisory symbols with the fixed release; identical → `fixed_code_present` → code_not_present, and `vulnerable` is rejected |
 | moby CVE-2026-39883 | `New` occurred in files importing any child of `go.opentelemetry.io/otel/sdk` (trace, metric…) | not exploitable | **Fixed generically**: a symbol occurrence counts only in files importing the advisory import path (`…/sdk/resource`), where moby has no `New(` call |
-| k8s CVE-2024-24786 | first-party uses cel-go; `cel-go/common/types/object.go` imports and calls `protojson.Unmarshal` | code_not_reachable | Lexical truth; a call graph would be needed to see that k8s never reaches that conversion. Left as is (same structure as the true positive cilium-1228cbc). The transitive match itself was tightened to exact advisory import paths |
+| k8s CVE-2024-24786 | first-party uses cel-go; `cel-go/common/types/object.go` imports and calls `protojson.Unmarshal` | code_not_reachable | Lexical truth. The call graph was measured later (govulncheck, runs 13–16): it reports a first-party path to `protojson.Unmarshal` too, so the label rests on data flow that neither instrument sees. Left as is (same structure as the true positive cilium-1228cbc). The transitive match itself was tightened to exact advisory import paths |
 | podman CVE-2024-37298 | first-party calls `schema.NewDecoder().Decode(&query, r.URL.Query())` | code_not_reachable | Lexical truth: the vulnerable call is there; the label rests on the decoded struct shapes. Left as is |
 
 The two remaining false positives are the price of lexical reachability; removing
@@ -107,3 +107,41 @@ CVE-2024-37298) and, in one run of two, moby CVE-2026-39883 through `symbol_live
 (the package is imported and calls `New` internally; the bench labels the path
 not exploitable). k8s CVE-2022-41717 is correct in both runs. Abstentions vary
 between five and six cases; each carries the blocking measurement.
+
+## Call graph (govulncheck, mandatory since run 13)
+
+| Run | Policy for the call graph | Decided | Correct | False-safe | False positive | Abstain | Failed | Exploitable recall | Wall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 13 | a reachable trace alone decides `vulnerable` | 21/30 | 13 | 0 | 8 | 5 | 4 | 5/7 | 37 min |
+| 14 | reachable corroborates; unreachable decides `code_not_reachable`; reachable vetoes every lexical negative | 19/30 | 16 | 0 | 3 | 9 | 2 | 5/7 | 77 min |
+| 15 | the veto applies only to advisories that name symbols | 23/30 | 19 | 0 | 4 | 6 | 1 | 6/7 | 73 min |
+| 16 | same; accepted answers survive the case deadline | 24/30 | 21 | 0 | 3 | 6 | 0 | 7/7 | 85 min |
+
+What the call graph does and does not settle on this corpus:
+
+* **Reachable is not exploitability.** 13 cases carry a verified reachable
+  trace — 5 exploitable, 8 not. The eight: a docker client method that never
+  reaches the daemon-side bug (trivy CVE-2024-32473); code inside a
+  pseudo-version that already carries the fix (k8s CVE-2022-41717); a
+  vendored dependency the product really calls (k8s CVE-2024-24786 — the
+  case this document expected a call graph to close; govulncheck reports
+  the path too); a handler that really decodes query parameters (podman
+  CVE-2024-37298); and three paths the bench labels not reachable or
+  configuration-gated although a trace exists (cilium CVE-2026-33186,
+  cilium CVE-2026-35469 at 43bff35, moby CVE-2026-39984).
+* **Package-level records over-approximate.** An advisory without symbols
+  makes govulncheck mark every function of the module vulnerable: trivy's
+  call to docker's `Client.ImageHistory`, helm's `init` in containerd's
+  `remotes` and moby's `init` in `pkg/verification` read as reachable. A
+  trace vetoes a lexical negative only when the advisory names the symbols.
+* **Unreachable is precise.** Five negatives rest on it, all correct:
+  headscale CVE-2024-4533, podman CVE-2025-58181, echo CVE-2020-26160, istio
+  CVE-2024-45338, moby CVE-2026-39883. Four of them the lexical forms closed
+  in runs 11–12 as well.
+* **It is expensive and does not always finish.** Scans take 0.3–35 s on
+  the vendored snapshots; the four rancher cases either exceed the 9 GiB RSS
+  cap or use their whole time share (about ten minutes each), and k8s
+  CVE-2021-3121 fails to load packages. With a 6 GiB limit only two scans
+  run at once, so the bench runs on two workers and takes three times longer.
+  Each failed scan is recorded as `UNVERIFIED` with its reason and the case
+  falls back to the lexical forms.

@@ -1312,6 +1312,76 @@ func TestRunDeadlineExceededIsUnknown(t *testing.T) {
 	}
 }
 
+func TestSettleDeadlineKeepsAcceptedVerdict(t *testing.T) {
+	// The deadline passed during the last verification pass of an answer the
+	// policy accepted: its claims were verified in time, so it is published.
+	accepted := &Decision{
+		Verdict: VerdictNotAffected, Category: CategoryCodeNotReachable,
+		Policy: PolicyResult{Accepted: true}, Warning: "repair turn failed",
+	}
+	if settleDeadline(accepted) {
+		t.Fatal("an accepted answer was reported as unsettled")
+	}
+	if accepted.Verdict != VerdictNotAffected || accepted.Error != "" {
+		t.Fatalf("accepted verdict = %s error = %q, want the verdict kept and no error", accepted.Verdict, accepted.Error)
+	}
+	want := "repair turn failed; case deadline passed before the verdict was published"
+	if accepted.Warning != want {
+		t.Fatalf("warning = %q, want %q", accepted.Warning, want)
+	}
+
+	rejected := &Decision{Verdict: VerdictUnknown, Category: CategoryVulnerable, Policy: PolicyResult{}}
+	if !settleDeadline(rejected) {
+		t.Fatal("a rejected answer survived the deadline")
+	}
+	if rejected.Verdict != VerdictUnknown || rejected.Error != "deadline exceeded" || rejected.Warning != "" {
+		t.Fatalf("rejected verdict = %+v", rejected)
+	}
+}
+
+func TestRunLabelsLogLinesWithCaseName(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	_, client := leanAdvisoryServer(t)
+	stub := &scriptedTriageCompleter{replies: []Reply{{Content: `{"final":{"category":"uncertain",` +
+		`"confidence":"low","summary":"Nothing was measured.","claims":[],"open_questions":[]}}`}}}
+	var lines []string
+	d, err := Run(context.Background(), Config{
+		Case: Case{CVE: "CVE-2024-0001", RepoPath: repo, Name: "product-abc123-CVE-2024-0001"},
+		Completer: delayedCompleter{
+			inner: stub, delay: 5 * time.Millisecond,
+		},
+		HTTP:     client,
+		CacheDir: t.TempDir(),
+		Log:      func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) },
+	})
+	if err != nil || d.Error != "" {
+		t.Fatalf("Run: err = %v, decision error = %q", err, d.Error)
+	}
+	if len(lines) == 0 {
+		t.Fatal("the run logged nothing")
+	}
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "triage: [product-abc123-CVE-2024-0001] ") {
+			t.Fatalf("unlabeled log line: %q", line)
+		}
+	}
+	if d.Timing.ScanMS <= 0 || d.Timing.ModelMS < 5 || d.Timing.FallbackMS != 0 || d.Usage.SlowestCallMS < 5 {
+		t.Fatalf("timing = %+v, want the scan and model phases measured and no fallback", d.Timing)
+	}
+}
+
+// delayedCompleter answers from another completer after a fixed pause, so a
+// session takes measurable time.
+type delayedCompleter struct {
+	inner Completer
+	delay time.Duration
+}
+
+func (c delayedCompleter) Complete(ctx context.Context, system string, messages []Message) (Reply, error) {
+	time.Sleep(c.delay)
+	return c.inner.Complete(ctx, system, messages)
+}
+
 func TestRunReturnsReportWriteError(t *testing.T) {
 	blocker := filepath.Join(t.TempDir(), "blocker")
 	if err := os.WriteFile(blocker, []byte("not a directory"), 0o644); err != nil {

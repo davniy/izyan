@@ -15,9 +15,10 @@ challenge + fact gate + certificates + census + replay) with one rule:
 > `UNKNOWN`, never `NOT_AFFECTED`.
 
 There is no per-CVE, per-CWE or per-product code. The whole measurement surface
-is five primitives (read, literal search, Go declaration lookup, module-version
-lookup, allowlisted reference fetch) over two source sets (the snapshot and the
-pinned source of the affected dependency modules), and six claim checks.
+is a handful of primitives (read, literal search, Go declaration lookup,
+module-version lookup, allowlisted reference fetch, fix comparison) over two
+source sets (the snapshot and the pinned source of the affected dependency
+modules), one pre-measured call-graph scan, and the claim predicates below.
 
 ## Package layout
 
@@ -137,7 +138,7 @@ covers more Go modules than the primary record names.
 |---|---|
 | `vulnerable` | `module_version` of an advisory module when the advisory names Go packages, with no verified `fixed_code_present` for that module, **and** one of: an `occurrence`/`symbol_present` of an advisory symbol in `first_party` (counted only in files importing an advisory import path); `symbol_live` inside the dependency plus an `occurrence` in `first_party` of an importable advisory import path; `transitive_import` plus the `occurrence` in `first_party` of that same dependency. A verified `govulncheck_reachable` corroborates and is listed in `Basis`; a verified `govulncheck_unreachable` (with no reachable) rejects |
 | `code_not_present` | either `absence` of an advisory import/package path over `all_go`/`vendor`/`repo` plus `module_version` absent or `symbol_absent` over the same broad scope; or `fixed_code_present` plus `module_version` for that module — the installed pseudo-version already carries the fix |
-| `code_not_reachable` | `govulncheck_unreachable` **or** one of: `absence` of an importable advisory import path over `all_go` alone (nothing in the build closure imports it); `absence` of an importable advisory import path over `first_party`/`all_go` plus `absence`/`symbol_absent` of an advisory symbol over `first_party`; `symbol_not_live` over `all_go` plus `absence`/`symbol_absent` of that symbol over `first_party`. Rejected when a verified `govulncheck_reachable` exists |
+| `code_not_reachable` | `govulncheck_unreachable` **or** one of: `absence` of an importable advisory import path over `all_go` alone (nothing in the build closure imports it); `absence` of an importable advisory import path over `first_party`/`all_go` plus `absence`/`symbol_absent` of an advisory symbol over `first_party`; `symbol_not_live` over `all_go` plus `absence`/`symbol_absent` of that symbol over `first_party`. Rejected when a verified `govulncheck_reachable` exists and the advisory names the vulnerable symbols: a package-level record makes govulncheck count every function of the module, so its trace says nothing about the bug and does not veto |
 | `requires_configuration`, `requires_dependency`, `requires_environment` | `quote` from a first-party file plus `occurrence`/`symbol_present` of advisory-named code, or `transitive_import` plus the first-party use of that dependency |
 | `compiler_protected`, `runtime_protected`, `perimeter_protected`, `mitigating_control_protected` | same as above |
 | `false_positive` | `quote` from a first-party file |
@@ -209,7 +210,14 @@ After verification the runtime may continue the session once per kind: an
 evidence repair when a decisive claim failed (the turn names each claim, the
 runtime's reason, and an existing observation that already measured it), and a
 commit turn when the answer is `uncertain` or rejected with nothing to repair.
-A failed continuation keeps the previous answer and is recorded as a warning.
+A failed continuation keeps the previous answer and is recorded as a warning,
+shown on the report card.
+
+The case deadline publishes `UNKNOWN` only when no accepted answer exists. An
+answer the policy accepted is complete once its claims are verified; when the
+deadline passes during that last verification pass the verdict stands and the
+overrun is recorded as a warning. Runs 14 and 15 lost an accepted, correct
+answer on rancher CVE-2025-58181 to the earlier rule that discarded it.
 
 When the result is still `UNKNOWN` and a fallback model is configured, a second
 investigator runs the same session from scratch under the same policy. Its
@@ -235,10 +243,12 @@ negative.
 ## Output
 
 `decision.json` (schema `lean-triage/v1`): case, verdict, category, summary,
-claims with per-claim status and reason, policy result, model, usage, advisory.
+claims with per-claim status and reason, policy result, model, usage, advisory;
+`warning` for non-fatal problems, `timing` for the case time split between the
+scan, the model session and the second investigators.
 
-`decision.md`: one card for a human — verdict, category, why, action, evidence
-table, open questions, measurement.
+`decision.md`: one card for a human — verdict, category, why, action, error and
+warning lines, evidence table, open questions, measurement with the time split.
 
 `vex.json`: OpenVEX statement — `affected`, `not_affected` with a justification,
 or `under_investigation`.
@@ -275,7 +285,8 @@ false-safe, false-positive, abstain, failed, category accuracy. Snapshots are
 resolved as `<repos-dir>/<owner>/<repo>/<commit>`; a missing snapshot is
 `failed`, never safe. `--case` accepts a glob or substring over `task_id`. A
 case is reused on rerun only when its three artifacts exist, carry the same
-CVE and commit, and have no error.
+CVE and commit, and have no error. Every log line of a case carries its task
+id in brackets, so parallel cases stay distinguishable in one stream.
 
 ## Bench results (VEX-Bench, 30 Go cases: 7 exploitable / 23 not)
 
@@ -288,6 +299,10 @@ repeat and DeepSeek-V4.1-Flash), one pass each:
 | 9 | + two second investigators | 25/30 | 21 | 0 | 4 | 5 | 0 | 7/7 | 14/23 | 38 min |
 | 11 | + fix presence (package comparison), exact import scoping | 25/30 | 22 | 0 | 3 | 5 | 0 | 6/7 | 16/23 | 24 min |
 | 12 | same rules, repeat | 24/30 | 22 | 0 | 2 | 6 | 0 | 7/7 | 15/23 | 30 min |
+| 13 | + govulncheck, symmetric (a reachable trace decides `vulnerable`) | 21/30 | 13 | 0 | 8 | 5 | 4 | 5/7 | 8/23 | 37 min |
+| 14 | + govulncheck, asymmetric (reachable corroborates, unreachable decides `code_not_reachable`) | 19/30 | 16 | 0 | 3 | 9 | 2 | 5/7 | 11/23 | 77 min |
+| 15 | + reachable vetoes a negative only when the advisory names symbols | 23/30 | 19 | 0 | 4 | 6 | 1 | 6/7 | 13/23 | 73 min |
+| 16 | same rules; accepted answer survives the deadline, time split recorded | 24/30 | 21 | 0 | 3 | 6 | 0 | 7/7 | 14/23 | 85 min |
 
 Across runs 11 and 12 the primary model decided 22–23 cases and the second
 investigators 2 (DeepSeek: podman CVE-2023-48795 and one of helm CVE-2021-21334
@@ -296,6 +311,56 @@ investigators 2 (DeepSeek: podman CVE-2023-48795 and one of helm CVE-2021-21334
 CVE-2024-32473, trivy CVE-2024-24791, minikube CVE-2019-5736, go-zero
 CVE-2022-32149 and one of helm CVE-2021-21334 / k8s CVE-2021-3121 — each with
 the measurement that blocked it in `policy.reasons`.
+
+govulncheck runs 13–16 were measured with the call graph as a mandatory
+pre-measurement (GOMEMLIMIT 6 GiB per scan; the scan budget of 16 GiB then
+admits two scans at once and the bench clamps its workers to two;
+`--download-modules`, tag `containers_image_openpgp`):
+
+* **Run 13, symmetric form** — `govulncheck_reachable` alone decided
+  `vulnerable`. govulncheck verified a reachable vulnerable symbol in 13
+  cases: the five exploitable ones it could scan and eight non-exploitable
+  ones, where the same call path exists because the product disabled the
+  feature, fixed the code inside a pseudo-version, or calls a client wrapper
+  of a daemon-side bug. Eight false positives.
+* **Run 14, asymmetric form** — reachable corroborates, unreachable decides
+  `code_not_reachable`. False positives fell to three, each also resting on
+  lexical evidence, but the reachable veto on lexical negatives cost
+  coverage: for a package-level advisory (no symbols: docker, containerd)
+  govulncheck marks every function of the module vulnerable, so trivy's call
+  to `Client.ImageHistory` and helm's import of containerd's `remotes` read
+  as "reachable".
+* **Run 15, symbol-gated veto** — a reachable trace vetoes a lexical negative
+  only when the advisory names the vulnerable symbols. The one failure was
+  the harness, not the model: rancher CVE-2025-58181 had an accepted answer
+  and was published `UNKNOWN` because the case deadline fired during its last
+  verification pass.
+* **Run 16, final rules** — an accepted answer survives the deadline (three
+  rancher verdicts, all correct, published with the overrun as a warning).
+  25 of 30 scans completed; rancher CVE-2025-47914/58181 hit the 9 GiB RSS
+  cap, the two rancher 8761419 scans used their whole time share (about ten
+  minutes each) without reaching a result, and k8s CVE-2021-3121 failed to
+  load packages. Each of those cases was decided by the lexical forms.
+
+Where the time goes in run 16 (167 case-minutes): the call graph 28, the
+primary sessions 60, the second investigators 80. They decided six cases the
+primary left open — four through DeepSeek, two through the Qwen repeat — in
+3–13 minutes each. The two rancher 4dc4f53 sessions spent 11–13 minutes in
+two to four model calls with at most 33k prompt tokens; per-call latency was
+not recorded in that run, so the stall is attributed to the gateway by
+elimination only, and every model call is now logged with its latency
+(`usage.slowest_call_ms` on the decision).
+
+Net against runs 11–12: the same coverage within run-to-run variance
+(24 against 24–25 decided), one fewer correct answer, and three times the
+wall clock. On this corpus the call graph is worth one verdict: of the five
+negatives it carries, runs 11–12 closed four by the lexical forms alone, and
+only moby CVE-2026-39883 (a false positive in run 11) owes its verdict to
+it. Its reachable side improved no verdict in any of the four runs: a trace
+corroborates positives, and as a veto on lexical negatives it cost two
+correct closures (run 14) and recovered none. It stays, as the user required,
+authoritative for closure when it reports a symbol unreachable — and never
+carries a positive.
 
 Earlier arms on the same corpus (`eval/baselines/vexbench/`):
 
@@ -307,11 +372,12 @@ Earlier arms on the same corpus (`eval/baselines/vexbench/`):
 | plain Qwen3.8 agent, one run | 28/30 | 26 | 0 | 6/7 | 20/23 |
 | lean triage, first policy (run 3) | 17/30 | 14 | 0 | 4/7 | 10/23 |
 | lean triage, GLM-5.2 primary, first policy | 10/30 | 8 | 0 | 2/7 | 6/23 |
-| **lean triage, final rules (runs 11–12)** | **24–25/30** | **22** | **0** | 6–7/7 | 15–16/23 |
+| lean triage, lexical rules, no call graph (runs 11–12) | 24–25/30 | 22 | **0** | 6–7/7 | 15–16/23 |
+| **lean triage, govulncheck mandatory, current rules (runs 15–16)** | 23–24/30 | 19–21 | **0** | 6–7/7 | 13–14/23 |
 
-Reading: with the final rules the lean tool decides 80–83% of the corpus with
-zero false-safes and 22 correct answers in both stability runs; the remaining
-false positives are lexical truths the bench labels non-exploitable (a
-vendored dependency that really calls `protojson.Unmarshal`, a first-party
-`schema.Decoder.Decode` on query parameters). A plain agent still clears more
-safe cases, at the cost of one false-safe per run.
+Reading: the lean tool decides 77–83% of the corpus with zero false-safes in
+every run since 11 and 19–22 correct answers; the remaining false positives
+are lexical truths the bench labels non-exploitable (a vendored dependency
+that really calls `protojson.Unmarshal`, a first-party `schema.Decoder.Decode`
+on query parameters and, in four of six runs, moby CVE-2026-39984). A plain
+agent still clears more safe cases, at the cost of one false-safe per run.

@@ -210,11 +210,21 @@ func (s *session) continueToFinal(ctx context.Context, feedback string) error {
 			s.forceFinal(forcedFinalTime)
 		}
 
+		callStarted := time.Now()
 		reply, err := s.cfg.Completer.Complete(ctx, s.system, elideObservations(s.messages, keepRecentObservations))
 		if err != nil {
+			logf(s.cfg, "triage: model call %d failed after %s", s.usage.LLMCalls+1, time.Since(callStarted).Round(time.Millisecond))
 			return fmt.Errorf("triage session: model call %d: %w", s.usage.LLMCalls+1, err)
 		}
 		s.usage.LLMCalls++
+		// A stalled gateway answers after minutes, not seconds; the slowest call
+		// says whether the case time went to the model or elsewhere.
+		elapsed := time.Since(callStarted)
+		logf(s.cfg, "triage: model call %d: %s, %d completion tokens",
+			s.usage.LLMCalls, elapsed.Round(time.Millisecond), reply.CompletionTokens)
+		if ms := elapsed.Milliseconds(); ms > s.usage.SlowestCallMS {
+			s.usage.SlowestCallMS = ms
+		}
 		s.usage.PromptTokens += reply.PromptTokens
 		s.usage.CompletionTokens += reply.CompletionTokens
 		s.usage.TotalTokens += reply.TotalTokens

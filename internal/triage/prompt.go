@@ -142,11 +142,15 @@ closure. A reachable trace proves that a call path exists, not that the
 product is exploitable: the same path is present when the installed code is
 identical to the fixed release (fixcheck identical), when the path is behind
 a disabled option (requires_configuration), or when the reached symbol is a
-client wrapper of a daemon-side bug. For vulnerable, still cite the lexical
+client wrapper of a daemon-side bug. For an advisory that names no symbols,
+govulncheck treats every function of the module as vulnerable, so a trace to
+any function of the module (a client method, an init) says nothing about the
+bug: decide from the lexical forms. For vulnerable, still cite the lexical
 evidence and still weigh fixcheck, gates and what the vulnerable function
 needs; cite govulncheck_reachable in addition. When status is not ok or the
-id is level=none, fall back to the lexical forms and say in the summary that
-the call graph could not settle it.
+id is level=none, the call graph is simply unavailable: decide exactly as you
+would without it, from the lexical forms — do not abstain because of it — and
+note the scan status in the summary.
 
 ## Method
 1. Name the vulnerable component from the advisory JSON: the affected

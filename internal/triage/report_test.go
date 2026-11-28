@@ -38,8 +38,9 @@ func reportFixtureDecision(verdict Verdict, category Category) *Decision {
 			Reasons:          []string{"decisive claim c1 refuted"},
 		},
 		Model:     ModelInfo{Requested: "requested-model", Returned: "returned-model"},
-		Usage:     Usage{LLMCalls: 3, ToolCalls: 2, PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120},
+		Usage:     Usage{LLMCalls: 3, ToolCalls: 2, PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120, SlowestCallMS: 400},
 		ElapsedMS: 1234,
+		Timing:    Timing{ScanMS: 100, ModelMS: 1000, FallbackMS: 134},
 	}
 }
 
@@ -143,7 +144,8 @@ func TestWriteReportArtifacts(t *testing.T) {
 				"- llm calls: 3",
 				"- tool calls: 2",
 				"- tokens: prompt=100 completion=20 total=120",
-				"- elapsed: 1234 ms",
+				"- elapsed: 1234 ms (scan 100, model 1000, second investigators 134)",
+				"- slowest model call: 400 ms",
 			} {
 				if !strings.Contains(card, want) {
 					t.Fatalf("decision.md missing %q\n%s", want, card)
@@ -181,6 +183,18 @@ func TestWriteReportArtifacts(t *testing.T) {
 				t.Fatalf("vex product = %+v", st.Products)
 			}
 		})
+	}
+}
+
+func TestReportShowsWarning(t *testing.T) {
+	d := reportFixtureDecision(VerdictNotAffected, CategoryCodeNotReachable)
+	d.Warning = "case deadline passed before the verdict was published"
+	card := decisionMarkdown(d)
+	if !strings.Contains(card, "**Warning:** case deadline passed before the verdict was published") {
+		t.Fatalf("decision.md hides the warning:\n%s", card)
+	}
+	if d := decisionMarkdown(reportFixtureDecision(VerdictNotAffected, CategoryCodeNotReachable)); strings.Contains(d, "Warning:") {
+		t.Fatalf("decision.md shows a warning the decision does not carry:\n%s", d)
 	}
 }
 

@@ -96,6 +96,15 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	if timeout <= 0 {
 		timeout = defaultCaseTimeout
 	}
+	// Every log line of the run carries the case name, so the lines of
+	// parallel cases stay distinguishable in one stream.
+	if cfg.Log != nil && cfg.Case.Name != "" {
+		inner := cfg.Log
+		name := cfg.Case.Name
+		cfg.Log = func(format string, args ...any) {
+			inner("triage: ["+name+"] "+strings.TrimPrefix(format, "triage: "), args...)
+		}
+	}
 
 	cve := strings.TrimSpace(cfg.Case.CVE)
 	repoPath := strings.TrimSpace(cfg.Case.RepoPath)
@@ -185,12 +194,15 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	}
 	logf(cfg, "triage: %s pre-measured %d observations in %s",
 		cve, len(pre), time.Since(preStarted).Round(time.Millisecond))
+	d.Timing.ScanMS = time.Since(preStarted).Milliseconds()
 
 	// One evidence-repair round and one commit round run inside investigate:
 	// each re-measures what the model already measured. A failed continuation
 	// never discards the previous answer; its verified claims and policy
 	// outcome stay published.
+	modelStarted := time.Now()
 	res, answer, warn, err := investigate(runCtx, cfg, env, adv, g, pre)
+	d.Timing.ModelMS = time.Since(modelStarted).Milliseconds()
 	if err != nil {
 		if res != nil {
 			d.Usage = res.Usage
@@ -213,20 +225,23 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	} else {
 		d.Verdict = VerdictUnknown
 	}
-	// A run whose deadline passed before the verdict is not evidence: publish
-	// UNKNOWN with the verified claims kept for the human reader.
-	if err := runCtx.Err(); err != nil {
-		d.Verdict = VerdictUnknown
-		d.Error = "deadline exceeded"
+	// A deadline that passes after the answer was judged leaves an accepted
+	// verdict standing: its claims were verified before the deadline, so the
+	// decision is complete. Without an accepted answer the deadline publishes
+	// UNKNOWN; the verified claims stay in the report for the human reader.
+	if err := runCtx.Err(); err != nil && settleDeadline(d) {
 		logf(cfg, "triage: %s: %v before the verdict; publishing UNKNOWN", cve, err)
 	}
 	// When the primary model could not decide and no technical error blocks
 	// the run, every second investigator measures the same case independently.
 	if d.Verdict == VerdictUnknown && d.Error == "" && len(cfg.Fallbacks) > 0 {
+		fallbackStarted := time.Now()
 		runFallbackInvestigators(runCtx, cfg, env, adv, g, pre, d)
+		d.Timing.FallbackMS = time.Since(fallbackStarted).Milliseconds()
 	}
-	logf(cfg, "triage: %s verdict=%s category=%s accepted=%t claims=%d",
-		cve, d.Verdict, d.Category, d.Policy.Accepted, len(d.Claims))
+	logf(cfg, "triage: %s verdict=%s category=%s accepted=%t claims=%d scan=%dms model=%dms fallback=%dms",
+		cve, d.Verdict, d.Category, d.Policy.Accepted, len(d.Claims),
+		d.Timing.ScanMS, d.Timing.ModelMS, d.Timing.FallbackMS)
 
 	d.ElapsedMS = time.Since(started).Milliseconds()
 	writeTranscript(cfg, res)
@@ -253,6 +268,20 @@ func investigate(ctx context.Context, cfg Config, env Env, adv *Advisory, g *Mod
 	answer := verifyAnswer(ctx, env, adv, res.Final, res.Observations)
 	warn := refineAnswer(ctx, cfg, env, adv, res, &answer)
 	return res, answer, warn, nil
+}
+
+// settleDeadline applies a case deadline that passed while the answer was
+// judged. An accepted answer is published and the overrun recorded as a
+// warning; it returns true when no accepted answer existed and the verdict
+// became UNKNOWN with the deadline as its error.
+func settleDeadline(d *Decision) bool {
+	if d.Policy.Accepted {
+		d.Warning = appendDecisionError(d.Warning, "case deadline passed before the verdict was published")
+		return false
+	}
+	d.Verdict = VerdictUnknown
+	d.Error = "deadline exceeded"
+	return true
 }
 
 // writeTranscript persists the session turns next to the decision. A failed
@@ -622,13 +651,17 @@ func deadlineOf(ctx context.Context) time.Time {
 	return time.Now()
 }
 
-// addUsage folds one investigator's accounting into another.
+// addUsage folds one investigator's accounting into another; the slowest
+// call is a maximum, everything else a sum.
 func addUsage(dst *Usage, src Usage) {
 	dst.PromptTokens += src.PromptTokens
 	dst.CompletionTokens += src.CompletionTokens
 	dst.TotalTokens += src.TotalTokens
 	dst.LLMCalls += src.LLMCalls
 	dst.ToolCalls += src.ToolCalls
+	if src.SlowestCallMS > dst.SlowestCallMS {
+		dst.SlowestCallMS = src.SlowestCallMS
+	}
 }
 
 // writeFallbackTranscript persists one investigator's turns next to the

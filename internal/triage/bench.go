@@ -348,7 +348,7 @@ func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*De
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	runCfg := Config{
-		Case:            Case{CVE: c.CVE, RepoPath: c.RepoPath, Commit: c.CommitSHA, OutDir: dir},
+		Case:            Case{CVE: c.CVE, RepoPath: c.RepoPath, Commit: c.CommitSHA, OutDir: dir, Name: c.TaskID},
 		Completer:       cfg.Completer,
 		HTTP:            cfg.HTTP,
 		Model:           cfg.Model,

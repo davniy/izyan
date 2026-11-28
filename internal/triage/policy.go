@@ -3,6 +3,7 @@ package triage
 import (
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -77,6 +78,29 @@ func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
 		return c.Check == CheckOccurrence && c.Scope == ScopeFirstParty &&
 			transitiveSubjects[strings.TrimSpace(c.Subject)]
 	}
+	// The govulncheck forms are measured reachability, not lexical evidence:
+	// one VERIFIED finding decides whether a first-party call path reaches a
+	// vulnerable symbol, independently of which identifier the product names.
+	gvReachable := map[string]bool{}
+	gvUnreachable := map[string]bool{}
+	for _, c := range claims {
+		if !isDecisive(c) || c.Status != StatusVerified {
+			continue
+		}
+		subject := strings.TrimSpace(c.Subject)
+		if subject == "" {
+			continue
+		}
+		switch c.Check {
+		case CheckGovulncheckReachable:
+			gvReachable[subject] = true
+		case CheckGovulncheckUnreachable:
+			gvUnreachable[subject] = true
+		}
+	}
+	gvReachableForm := len(gvReachable) > 0
+	gvUnreachableForm := len(gvUnreachable) > 0
+	var basis []string
 	// A verified decisive measurement that names nothing in the advisory
 	// cannot carry a category: the runtime ignores it and records why.
 	unbound := map[int]bool{}
@@ -201,13 +225,37 @@ func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
 		imported := verifiedBound(func(c Claim) bool {
 			return c.Check == CheckOccurrence && c.Scope == ScopeFirstParty && isImportSubject(c, adv)
 		})
+		// govulncheck reachability is a call-path fact, not an exploitability
+		// fact: the bench's non-exploitable cases are reachable too (a fixed
+		// pseudo-version, a gated feature, a client wrapper of a daemon bug).
+		// It corroborates a lexical form and vetoes the negative side; it
+		// never decides vulnerable on its own.
 		if !directSymbol && !(liveSymbol && imported) && !transitiveForm {
 			res.Reasons = append(res.Reasons,
-				"vulnerable needs an advisory symbol referenced in first_party, or symbol_live plus a first-party import, or a transitive_import dependency plus its first-party usage")
+				"vulnerable needs an advisory symbol referenced in first_party, or symbol_live plus a first-party import, or a transitive_import dependency plus its first-party usage; a govulncheck_reachable finding corroborates but does not replace them")
 		}
 		if adv != nil && len(adv.GoPackages()) > 0 && !verifiedModule(modulePresent) {
 			res.Reasons = append(res.Reasons,
 				"advisory names Go affected packages; vulnerable requires a verified decisive module_version claim for a present module")
+		}
+		// govulncheck's silence on the calls a lexical form counted is a
+		// contradiction: the call graph sees the whole build closure.
+		if gvUnreachableForm && !gvReachableForm {
+			res.Reasons = append(res.Reasons, fmt.Sprintf(
+				"govulncheck finds no reachable vulnerable symbol (%s); lexical reachability contradicted",
+				strings.Join(sortedClaimSubjects(gvUnreachable), ", ")))
+		}
+		if gvReachableForm {
+			basis = append(basis, "govulncheck_reachable")
+		}
+		if directSymbol {
+			basis = append(basis, "lexical:symbol_occurrence")
+		}
+		if liveSymbol && imported {
+			basis = append(basis, "lexical:symbol_live+import")
+		}
+		if transitiveForm {
+			basis = append(basis, "lexical:transitive_import")
 		}
 		// A module whose advisory symbols are identical to the first fixed
 		// release carries the fix: no vulnerable reading of that module holds.
@@ -241,6 +289,14 @@ func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
 			res.Reasons = append(res.Reasons,
 				"code_not_present requires an absence of an advisory import path or package path over all_go, vendor or repo together with an absent module or symbol, or a fixed_code_present plus a module_version for that same module")
 		}
+		switch {
+		case fixedCodeForm:
+			basis = append(basis, "fixed_code_present")
+		case absenceOK && moduleGone:
+			basis = append(basis, "lexical:import_absence_all_go")
+		case absenceOK && symbolGone:
+			basis = append(basis, "lexical:import_absence+symbol_absence")
+		}
 
 	case CategoryCodeNotReachable:
 		// Form (a'): an importable advisory import path (or package path
@@ -268,9 +324,26 @@ func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
 		notLive := verifiedBound(func(c Claim) bool {
 			return c.Check == CheckSymbolNotLive && c.Scope == ScopeAllGo && isSymbolSubject(c, adv)
 		})
-		if !(allGoImportAbsent || (importAbsent && symbolAbsent) || (notLive && symbolAbsent)) {
+		if !(allGoImportAbsent || (importAbsent && symbolAbsent) || (notLive && symbolAbsent) || gvUnreachableForm) {
 			res.Reasons = append(res.Reasons,
-				"code_not_reachable needs one of three forms: an importable advisory import path absent from all_go alone; an import path absent from first_party or all_go plus a symbol absent from first_party; or symbol_not_live over all_go plus a symbol absent from first_party")
+				"code_not_reachable needs one of four forms: an importable advisory import path absent from all_go alone; an import path absent from first_party or all_go plus a symbol absent from first_party; symbol_not_live over all_go plus a symbol absent from first_party; or a govulncheck_unreachable finding")
+		}
+		if gvReachableForm {
+			res.Reasons = append(res.Reasons, fmt.Sprintf(
+				"govulncheck finds a reachable vulnerable symbol (%s)",
+				strings.Join(sortedClaimSubjects(gvReachable), ", ")))
+		}
+		if gvUnreachableForm {
+			basis = append(basis, "govulncheck_unreachable")
+		}
+		if allGoImportAbsent {
+			basis = append(basis, "lexical:import_absence_all_go")
+		}
+		if importAbsent && symbolAbsent {
+			basis = append(basis, "lexical:import_absence+symbol_absence")
+		}
+		if notLive && symbolAbsent {
+			basis = append(basis, "lexical:symbol_not_live+symbol_absence")
 		}
 
 	case CategoryRequiresConfiguration, CategoryRequiresDependency, CategoryRequiresEnvironment:
@@ -282,6 +355,9 @@ func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
 			res.Reasons = append(res.Reasons, fmt.Sprintf(
 				"%s requires a verified decisive occurrence or symbol_present of the vulnerable code", category))
 		}
+		if verifiedBound(quoteOK) && (verifiedBound(presence) || transitiveForm) {
+			basis = append(basis, "lexical:quote+presence")
+		}
 
 	case CategoryCompilerProtected, CategoryRuntimeProtected, CategoryPerimeterProtected, CategoryMitigatingControlProtected:
 		if !verifiedBound(quoteOK) {
@@ -292,14 +368,23 @@ func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
 			res.Reasons = append(res.Reasons, fmt.Sprintf(
 				"%s requires a verified decisive occurrence or symbol_present of the vulnerable code", category))
 		}
+		if verifiedBound(quoteOK) && (verifiedBound(presence) || transitiveForm) {
+			basis = append(basis, "lexical:quote+presence")
+		}
 
 	case CategoryFalsePositive:
 		if !verifiedBound(quoteOK) {
 			res.Reasons = append(res.Reasons,
 				"false_positive requires a verified decisive quote of the mapping mismatch from a first-party or non-vendor, non-test file")
 		}
+		if verifiedBound(quoteOK) {
+			basis = append(basis, "lexical:quote")
+		}
 	}
 	res.Accepted = len(res.Reasons) == 0
+	if res.Accepted {
+		res.Basis = basis
+	}
 	return res
 }
 
@@ -614,4 +699,15 @@ func decisiveIDsWithStatus(claims []Claim, status VerifyStatus) []string {
 		ids = append(ids, claimLabel(c, i))
 	}
 	return ids
+}
+
+// sortedClaimSubjects lists the subjects of a set in stable order, so a
+// policy reason reads the same across runs.
+func sortedClaimSubjects(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for subject := range set {
+		out = append(out, subject)
+	}
+	sort.Strings(out)
+	return out
 }

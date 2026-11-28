@@ -289,16 +289,22 @@ func TestRunSeedsObservations(t *testing.T) {
 	if _, err := LoadModuleGraph(repo); err != nil {
 		t.Fatalf("LoadModuleGraph: %v", err)
 	}
-	seed := PreMeasure(ctx, Env{Repo: repo, CacheDir: cache, Sources: &ModuleSources{}, Advisory: adv}, adv, nil)
+	seed, _ := PreMeasure(ctx, Env{Repo: repo, CacheDir: cache, Sources: &ModuleSources{}, Advisory: adv}, adv, GovulncheckConfig{}, nil)
 	runID := ""
+	modulesID := ""
 	for _, o := range seed {
+		if o.Kind == KindModules && modulesID == "" {
+			modulesID = o.ID
+		}
 		if o.Kind == KindSearch && o.Args["subject"] == "Run" && o.Args["scope"] == string(ScopeFirstParty) {
 			runID = o.ID
-			break
 		}
 	}
 	if runID == "" {
 		t.Fatalf("seed has no first-party search of Run: %+v", seed)
+	}
+	if modulesID == "" {
+		t.Fatalf("seed has no modules observation: %+v", seed)
 	}
 	stub := &scriptedTriageCompleter{replies: []Reply{
 		{Content: fmt.Sprintf(`{"final":{"category":"vulnerable","confidence":"high",`+
@@ -309,8 +315,8 @@ func TestRunSeedsObservations(t *testing.T) {
 			`"scope":"first_party","observations":[%q]},`+
 			`{"id":"c2","statement":"vulnlib is pinned at an affected version",`+
 			`"role":"decisive","check":"module_version","subject":"example.com/vulnlib",`+
-			`"want":"v1.0.0","observations":["pre-1"]}`+
-			`],"open_questions":[]}}`, runID)},
+			`"want":"v1.0.0","observations":[%q]}`+
+			`],"open_questions":[]}}`, runID, modulesID)},
 	}}
 	d, err := Run(context.Background(), Config{
 		Case:      Case{CVE: "CVE-2024-0001", RepoPath: repo},
@@ -341,7 +347,7 @@ func TestRunSeedsObservations(t *testing.T) {
 	prompt := lastUserMessage(t, stub.calls[0])
 	for _, want := range []string{
 		"## Pre-measured observations",
-		"pre-1 | modules |",
+		modulesID + " | modules |",
 		`{"path":"example.com/vulnlib"}`,
 	} {
 		if !strings.Contains(prompt, want) {

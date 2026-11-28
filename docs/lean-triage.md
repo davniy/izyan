@@ -66,6 +66,7 @@ vulnerable code can be compared with the fixed code.
 | `modules` | `path` (optional) | `modules <path\|all>` then `path version status` lines |
 | `fetch` | `url` | `fetch <url> bytes=<n> sha256=<h>` then body text; only advisory reference URLs; cached |
 | `fixcheck` | `module` | `fixcheck <module> installed=<v> fixed=<F> status=identical\|differs\|unknown` then one line per vulnerable package: `identical (N files)` or `differs (<changed files>)` |
+| `govulncheck` | `modules` (advisory Go packages, informational) | `govulncheck status=ok db=… db_modified=… tool=… go=… patterns=… [roots_failed=…] modules=<n>` then one line per advisory OSV id: `level=module\|package\|symbol\|none` with module, fixed version, package; symbol level adds up to three `trace:` lines from the vulnerable symbol to the first-party entry | 
 
 Scopes: `first_party` = `*.go` outside `vendor/` and `testdata/`, no tests;
 `all_go` = every `*.go` in the snapshot, vendor and tests included; `vendor` =
@@ -87,6 +88,7 @@ type `T`. A bare name never matches a qualified subject.
 | `occurrence` / `absence` | ≥1 / 0 literal occurrences in `scope`; for an advisory symbol in `first_party` only files importing an advisory import path count (the package path and its children only when the advisory lists no import paths) | the opposite |
 | `module_version` | `want == "absent"` and the module is absent, or the selected version equals `want` | otherwise |
 | `fixed_code_present` | every non-test Go file of each advisory package of `subject` (a module) is byte-identical in the installed and the fixed release — the comparison unit is the package because a fix lands in a callee, not in the listed entry point | any file differs; unknown when nothing could be compared |
+| `govulncheck_reachable` / `govulncheck_unreachable` | subject is an OSV id of the advisory. Reachable: a symbol-level finding whose entry frame is first-party non-test code. Unreachable: the module was scanned and the deepest level is module or package | reachable: only vendor/test entries or no symbol-level finding; unreachable: a first-party symbol-level finding; both UNVERIFIED when the tool failed, the id has no finding, symbol-level entries are only tests/vendor, or every advisory import path is a `plugin/` generator |
 | `quote` | `quote` appears verbatim in the current bytes of file `subject` | absent |
 | `symbol_live` / `symbol_not_live` | `symbol_live`: ≥1 call site of `subject` inside the package that declares it (scope `module:<path>` or `vendor`); `symbol_not_live`: 0 call sites anywhere in the whole build closure (scope `all_go`) — declarations and comments excluded | the opposite |
 | `transitive_import` | a dependency the product uses imports an advisory import path (exact; the package path and its children only when the advisory lists no import paths), directly or through one more vendored dependency | no such import |
@@ -133,9 +135,9 @@ covers more Go modules than the primary record names.
 
 | Category | Required verified decisive claims |
 |---|---|
-| `vulnerable` | `module_version` of an advisory module when the advisory names Go packages, with no verified `fixed_code_present` for that module; **and** one of: an `occurrence`/`symbol_present` of an advisory symbol in `first_party` (counted only in files importing an advisory import path); `symbol_live` inside the dependency plus an `occurrence` in `first_party` of an importable advisory import path; `transitive_import` plus the `occurrence` in `first_party` of that same dependency (the runtime synthesizes the `transitive_import` claim for every first-party occurrence of a vendored package) |
+| `vulnerable` | `module_version` of an advisory module when the advisory names Go packages, with no verified `fixed_code_present` for that module, **and** one of: an `occurrence`/`symbol_present` of an advisory symbol in `first_party` (counted only in files importing an advisory import path); `symbol_live` inside the dependency plus an `occurrence` in `first_party` of an importable advisory import path; `transitive_import` plus the `occurrence` in `first_party` of that same dependency. A verified `govulncheck_reachable` corroborates and is listed in `Basis`; a verified `govulncheck_unreachable` (with no reachable) rejects |
 | `code_not_present` | either `absence` of an advisory import/package path over `all_go`/`vendor`/`repo` plus `module_version` absent or `symbol_absent` over the same broad scope; or `fixed_code_present` plus `module_version` for that module — the installed pseudo-version already carries the fix |
-| `code_not_reachable` | one of: `absence` of an importable advisory import path over `all_go` alone (nothing in the build closure imports it); `absence` of an importable advisory import path over `first_party`/`all_go` plus `absence`/`symbol_absent` of an advisory symbol over `first_party`; `symbol_not_live` over `all_go` plus `absence`/`symbol_absent` of that symbol over `first_party` |
+| `code_not_reachable` | `govulncheck_unreachable` **or** one of: `absence` of an importable advisory import path over `all_go` alone (nothing in the build closure imports it); `absence` of an importable advisory import path over `first_party`/`all_go` plus `absence`/`symbol_absent` of an advisory symbol over `first_party`; `symbol_not_live` over `all_go` plus `absence`/`symbol_absent` of that symbol over `first_party`. Rejected when a verified `govulncheck_reachable` exists |
 | `requires_configuration`, `requires_dependency`, `requires_environment` | `quote` from a first-party file plus `occurrence`/`symbol_present` of advisory-named code, or `transitive_import` plus the first-party use of that dependency |
 | `compiler_protected`, `runtime_protected`, `perimeter_protected`, `mitigating_control_protected` | same as above |
 | `false_positive` | `quote` from a first-party file |
@@ -157,6 +159,49 @@ the installed version of each advisory module, the first-party and
 whole-snapshot occurrences of each advisory import path, and for each advisory
 symbol its declarations, its call sites inside the dependency, and its
 first-party occurrences. The model cites them directly or re-measures.
+
+## govulncheck
+
+The mandatory call-graph measurement for Go cases. One scan per case; the raw
+stream is cached under `<cache>/govulncheck/` and replayed by re-parsing it, so
+the verifier never re-runs the tool and a cited observation still has to match
+a real measurement byte for byte.
+
+Invocation: `govulncheck -json [-db <url>] [-tags <tags>] <patterns>` with
+`GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux`, `-mod=vendor` + `GOPROXY=off` on
+a vendored snapshot and `-mod=mod` otherwise, a private build cache deleted
+afterwards. Patterns: `./...`; when that fails to load, every top-level
+directory with Go files (minus vendor/test/testdata/hack/docs) is scanned on
+its own and the successful streams are merged — a root that fails is reported
+as `roots_failed`, a root that matches no package of the module is skipped.
+Timing and memory on the bench snapshots: echo 5 s, podman 11 s / 2.9 GiB, k8s
+50 s / 7.4 GiB per scan; cilium, moby and the non-vendored rancher exceed
+9 GiB and are killed by the watchdog.
+
+Reading: a module-level finding means the module is in the build; a
+package-level finding means the package is imported but no listed symbol is
+called; a symbol-level finding carries the call trace from the vulnerable
+symbol to the entry frame — first-party, vendored or a test. The runtime
+synthesizes the matching `govulncheck_*` claim for every advisory id. The
+policy applies it asymmetrically, as the measurements demand: an unreachable
+scan decides `code_not_reachable` (5 of 5 correct in the bench) and rejects a
+lexical `vulnerable`; a reachable trace only corroborates `vulnerable` — a
+call path is not exploitability, and 8 of the bench's 23 non-exploitable
+cases carry one (a fixed pseudo-version, a gated feature, a client wrapper
+of a daemon bug). `fixcheck` stays: govulncheck takes its ranges from the
+same database and cannot see a fix inside a pseudo-version. When the tool is
+unavailable, fails, exceeds the memory budget, or finds nothing for the
+advisory ids, the claims are UNVERIFIED with the reason and the case is
+decided by the lexical forms; the report's `Basis` line says which
+measurement carried it.
+
+Resources: every scan runs under `GOMEMLIMIT` (default 4 GiB) with `GOGC=50`
+in its own process group, and a watchdog kills the group when its resident
+set exceeds one and a half times the limit — the soft limit alone let a
+cilium scan reach 10 GiB. The number of scans running at once is bounded by a
+16 GiB budget divided by the limit (4 GiB → 4, 6 GiB → 2); the bench clamps
+its workers to that count. A scan may use a third of the case deadline per
+phase, so the model keeps its share.
 
 ## Continuations and the second investigator
 
@@ -214,6 +259,13 @@ izyan triage bench --tasks <vex_bench.jsonl> --repos-dir <repos> --out /tmp/benc
 `LLM_TIMEOUT_SEC`, `LLM_MAX_TOKENS`); otherwise the same variables are read
 from the environment. `--download-modules` lets the run fetch the affected
 modules' source into `<out>/cache/gomod` when it is not cached.
+
+`--govulncheck-bin`, `--govulncheck-db` (`file://` for a local mirror),
+`--govulncheck-tags` (build tags for the scan; podman needs
+`containers_image_openpgp` to drop a cgo dependency), `--govulncheck-timeout`
+(default 5m per phase), `--govulncheck-mem-limit` (GOMEMLIMIT, default 4GiB)
+and `--govulncheck-max-concurrent` (0 = derived, -1 = unbounded) configure
+the call-graph measurement.
 
 ## Bench
 

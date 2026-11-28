@@ -144,7 +144,7 @@ func newSession(cfg Config, adv *Advisory, g *ModuleGraph, seed []Observation) (
 	}
 	s := &session{
 		cfg:          cfg,
-		env:          Env{Repo: cfg.Case.RepoPath, CacheDir: cfg.CacheDir, Sources: cfg.Sources, Advisory: adv},
+		env:          Env{Repo: cfg.Case.RepoPath, CacheDir: cfg.CacheDir, Sources: cfg.Sources, Advisory: adv, Govulncheck: cfg.Govulncheck},
 		system:       BuildSystemPrompt(),
 		seed:         seed,
 		observations: map[string]Observation{},
@@ -288,7 +288,7 @@ func (s *session) continueToFinal(ctx context.Context, feedback string) error {
 
 		kind := ObservationKind(strings.TrimSpace(turn.Tool))
 		if !knownTool(kind) {
-			reason := fmt.Sprintf("unknown tool %q; valid tools are read, search, symbols, modules, fixcheck, fetch", turn.Tool)
+			reason := fmt.Sprintf("unknown tool %q; valid tools are read, search, symbols, modules, fixcheck, govulncheck, fetch", turn.Tool)
 			if strings.TrimSpace(turn.Tool) == "" {
 				reason = "missing tool; reply with a tool call or a final answer"
 			}
@@ -416,7 +416,7 @@ func repairInstruction(reason string) string {
 	raw, err := json.Marshal(map[string]any{
 		"repair": reason,
 		"instruction": "Reply with exactly one JSON object and nothing else: either " +
-			`{"tool":"read|search|symbols|modules|fixcheck|fetch","args":{...},"why":"..."} ` +
+			`{"tool":"read|search|symbols|modules|fixcheck|govulncheck|fetch","args":{...},"why":"..."} ` +
 			`or {"final":{"category":"...","confidence":"high|medium|low","summary":"...",` +
 			`"claims":[...],"open_questions":[...]}}.`,
 	})
@@ -433,7 +433,7 @@ func hasFinal(raw json.RawMessage) bool {
 
 func knownTool(k ObservationKind) bool {
 	switch k {
-	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindFetch:
+	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindGovulncheck, KindFetch:
 		return true
 	}
 	return false

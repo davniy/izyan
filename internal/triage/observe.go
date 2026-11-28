@@ -57,6 +57,11 @@ type Env struct {
 	CacheDir string
 	Sources  *ModuleSources
 	Advisory *Advisory
+	// Govulncheck configures the call-graph measurement of this case.
+	Govulncheck GovulncheckConfig
+	// GovulncheckScan is the scan measured before the session. The two
+	// govulncheck checks read it; observations re-execute through the cache.
+	GovulncheckScan *GovulncheckScan
 }
 
 // Coverage reports how many files a scan attempted and how many it could not
@@ -88,6 +93,8 @@ func ExecuteObservation(ctx context.Context, env Env, kind ObservationKind, args
 		text, err = executeModules(env.Repo, env.Advisory, args)
 	case KindFixCheck:
 		text, err = executeFixCheck(ctx, env, args)
+	case KindGovulncheck:
+		text = RenderGovulncheck(env.Advisory, RunGovulncheck(ctx, env, env.Govulncheck, nil))
 	case KindFetch:
 		text, err = executeFetch(ctx, env, args)
 	default:
@@ -106,7 +113,7 @@ func ExecuteObservation(ctx context.Context, env Env, kind ObservationKind, args
 // cache, so a reference that disappears from the network still verifies.
 func ReplayObservation(ctx context.Context, env Env, o Observation) (string, error) {
 	switch o.Kind {
-	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindFetch:
+	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindGovulncheck, KindFetch:
 		result, _, err := ExecuteObservation(ctx, env, o.Kind, o.Args)
 		return result, err
 	default:

@@ -67,9 +67,10 @@ func TestPreMeasureBuildsCitableView(t *testing.T) {
 	sources := MaterializeAdvisoryModules(context.Background(), repo, "", g, adv, false, nil)
 	env := Env{Repo: repo, Sources: sources, Advisory: adv}
 
-	obs := PreMeasure(context.Background(), env, adv, nil)
+	obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{}, nil)
 
 	wantKinds := []ObservationKind{
+		KindGovulncheck,
 		KindModules, KindFixCheck,
 		KindSearch, KindSearch, KindSearch,
 		KindSymbols, KindSearch, KindSearch, KindSearch, KindSearch,
@@ -89,58 +90,61 @@ func TestPreMeasureBuildsCitableView(t *testing.T) {
 			t.Fatalf("observation %s errored: %s", obs[i].ID, obs[i].Error)
 		}
 	}
+	if !strings.HasPrefix(obs[0].Result, "govulncheck status=") {
+		t.Fatalf("first observation is not the govulncheck scan: %s", obs[0].Result)
+	}
 
 	// modules first, then the fixed-release comparison, then the import-path
 	// searches, then the symbols.
-	if got := obs[0].Args["path"]; got != "example.com/vulnlib" {
+	if got := obs[1].Args["path"]; got != "example.com/vulnlib" {
 		t.Fatalf("modules path = %v", got)
 	}
-	if got := obs[1].Args["module"]; got != "example.com/vulnlib" {
+	if got := obs[2].Args["module"]; got != "example.com/vulnlib" {
 		t.Fatalf("fixcheck module = %v", got)
 	}
-	if !strings.Contains(obs[1].Result, "status=unknown") {
-		t.Fatalf("fixcheck without a fixed source should be unknown: %s", obs[1].Result)
+	if !strings.Contains(obs[2].Result, "status=unknown") {
+		t.Fatalf("fixcheck without a fixed source should be unknown: %s", obs[2].Result)
 	}
-	for _, i := range []int{2, 3, 4} {
+	for _, i := range []int{3, 4, 5} {
 		if got := obs[i].Args["subject"]; got != "example.com/vulnlib" {
 			t.Fatalf("import search %s subject = %v", obs[i].ID, got)
 		}
 	}
-	if got, want := obs[2].Args["scope"], string(ScopeFirstParty); got != want {
+	if got, want := obs[3].Args["scope"], string(ScopeFirstParty); got != want {
 		t.Fatalf("first import search scope = %v, want %s", got, want)
 	}
-	if got, want := obs[3].Args["scope"], string(ScopeAllGo); got != want {
+	if got, want := obs[4].Args["scope"], string(ScopeAllGo); got != want {
 		t.Fatalf("all_go import search scope = %v, want %s", got, want)
 	}
-	if got, want := obs[4].Args["scope"], string(ScopeVendor); got != want {
+	if got, want := obs[5].Args["scope"], string(ScopeVendor); got != want {
 		t.Fatalf("vendor import search scope = %v, want %s", got, want)
 	}
-	if got := obs[5].Args["subject"]; got != "Run" {
+	if got := obs[6].Args["subject"]; got != "Run" {
 		t.Fatalf("first symbol = %v", got)
 	}
-	if got, want := obs[5].Args["scope"], "module:example.com/vulnlib"; got != want {
+	if got, want := obs[6].Args["scope"], "module:example.com/vulnlib"; got != want {
 		t.Fatalf("first symbol scope = %v, want %s (module source is readable)", got, want)
 	}
-	if !strings.Contains(obs[5].Result, "decls=1") {
-		t.Fatalf("symbols result did not declare Run: %s", obs[5].Result)
+	if !strings.Contains(obs[6].Result, "decls=1") {
+		t.Fatalf("symbols result did not declare Run: %s", obs[6].Result)
 	}
-	if got := obs[6].Args["subject"]; got != "Run(" {
+	if got := obs[7].Args["subject"]; got != "Run(" {
 		t.Fatalf("call-site search subject = %v, want Run(", got)
 	}
-	if got, want := obs[6].Args["scope"], "module:example.com/vulnlib"; got != want {
+	if got, want := obs[7].Args["scope"], "module:example.com/vulnlib"; got != want {
 		t.Fatalf("call-site search scope = %v, want %s", got, want)
 	}
-	if !strings.Contains(obs[6].Result, "mod:example.com/vulnlib@v1.0.0/") {
-		t.Fatalf("call-site search used the wrong prefix: %s", obs[6].Result)
+	if !strings.Contains(obs[7].Result, "mod:example.com/vulnlib@v1.0.0/") {
+		t.Fatalf("call-site search used the wrong prefix: %s", obs[7].Result)
 	}
-	if !strings.Contains(obs[7].Result, "main.go") {
-		t.Fatalf("first-party Run search missed the call site: %s", obs[7].Result)
+	if !strings.Contains(obs[8].Result, "main.go") {
+		t.Fatalf("first-party Run search missed the call site: %s", obs[8].Result)
 	}
-	if !strings.Contains(obs[9].Result, "mod:example.com/vulnlib@v1.0.0/") {
-		t.Fatalf("module Run search used the wrong prefix: %s", obs[9].Result)
+	if !strings.Contains(obs[10].Result, "mod:example.com/vulnlib@v1.0.0/") {
+		t.Fatalf("module Run search used the wrong prefix: %s", obs[10].Result)
 	}
-	if !strings.Contains(obs[0].Result, "affected") {
-		t.Fatalf("modules result lost the advisory status: %s", obs[0].Result)
+	if !strings.Contains(obs[1].Result, "affected") {
+		t.Fatalf("modules result lost the advisory status: %s", obs[1].Result)
 	}
 
 	for _, o := range obs {
@@ -173,7 +177,7 @@ func TestPreMeasureIncludesCallSiteSearches(t *testing.T) {
 	}
 	sources := MaterializeAdvisoryModules(context.Background(), repo, "", g, adv, false, nil)
 	env := Env{Repo: repo, Sources: sources, Advisory: adv}
-	obs := PreMeasure(context.Background(), env, adv, nil)
+	obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{}, nil)
 
 	symbolIndex := -1
 	for i, o := range obs {
@@ -218,7 +222,7 @@ func TestPreMeasureIncludesVendorImportSearch(t *testing.T) {
 	}
 	sources := MaterializeAdvisoryModules(context.Background(), repo, "", g, adv, false, nil)
 	env := Env{Repo: repo, Sources: sources, Advisory: adv}
-	obs := PreMeasure(context.Background(), env, adv, nil)
+	obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{}, nil)
 
 	var scopes []string
 	for _, o := range obs {
@@ -260,7 +264,7 @@ go 1.22
 	env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv}
 
 	var logs []string
-	obs := PreMeasure(context.Background(), env, adv, func(format string, args ...any) {
+	obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{}, func(format string, args ...any) {
 		logs = append(logs, fmt.Sprintf(format, args...))
 	})
 
@@ -274,6 +278,9 @@ go 1.22
 	for i, o := range obs {
 		if o.ID != fmt.Sprintf("pre-%d", i+1) {
 			t.Fatalf("observation %d id = %q", i, o.ID)
+		}
+		if o.Kind == KindGovulncheck {
+			continue
 		}
 		scope, _ := o.Args["scope"].(string)
 		if strings.HasPrefix(scope, moduleScopePrefix) {

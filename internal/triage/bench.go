@@ -38,6 +38,7 @@ type benchCaseRow struct {
 	Verdict            Verdict  `json:"verdict"`
 	Category           Category `json:"category"`
 	Accepted           bool     `json:"accepted"`
+	Basis              []string `json:"basis,omitempty"`
 	FallbackModels     string   `json:"fallback_models,omitempty"`
 	FallbackCategories string   `json:"fallback_categories,omitempty"`
 	FallbackAccepted   bool     `json:"fallback_accepted"`
@@ -245,6 +246,15 @@ func RunBench(ctx context.Context, cfg BenchConfig) (BenchSummary, error) {
 	if workers <= 0 {
 		workers = 4
 	}
+	// A worker holds a scan slot while govulncheck runs; more workers than
+	// slots only queue cases against their own deadline.
+	if slots := GovulncheckConcurrency(cfg.Govulncheck); slots > 0 && slots < workers &&
+		resolveGovulncheckBinary(cfg.Govulncheck.Bin) != "" {
+		if cfg.Log != nil {
+			cfg.Log("triage: bench workers %d -> %d (govulncheck slots: GOMEMLIMIT %s)", workers, slots, FormatByteSize(GovulncheckMemLimit(cfg.Govulncheck)))
+		}
+		workers = slots
+	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = 15 * time.Minute
@@ -346,6 +356,7 @@ func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*De
 		DownloadModules: cfg.DownloadModules,
 		Timeout:         timeout,
 		Fallbacks:       cfg.Fallbacks,
+		Govulncheck:     cfg.Govulncheck,
 		Log:             cfg.Log,
 	}
 
@@ -484,6 +495,7 @@ func writeBenchOutputs(outDir string, cases []BenchCase, results map[string]*Dec
 			row.Verdict = d.Verdict
 			row.Category = d.Category
 			row.Accepted = d.Policy.Accepted
+			row.Basis = d.Policy.Basis
 			if len(d.Fallbacks) > 0 {
 				models := make([]string, len(d.Fallbacks))
 				categories := make([]string, len(d.Fallbacks))

@@ -31,6 +31,12 @@ func runTriage(args []string) error {
 	timeout := fs.Duration("timeout", 10*time.Minute, "per-case deadline")
 	cacheDir := fs.String("cache-dir", "", "advisory and fetch cache (default <out>/cache)")
 	downloadModules := fs.Bool("download-modules", false, "fetch missing module sources with go mod download")
+	gvBin := fs.String("govulncheck-bin", "", "govulncheck executable (default PATH, then $HOME/go/bin/govulncheck)")
+	gvDB := fs.String("govulncheck-db", "", "vulnerability database for govulncheck (-db)")
+	gvTags := fs.String("govulncheck-tags", "", "build tags for the govulncheck scan (-tags)")
+	gvTimeout := fs.Duration("govulncheck-timeout", 5*time.Minute, "per-scan govulncheck timeout")
+	gvMem := fs.String("govulncheck-mem-limit", "4GiB", "GOMEMLIMIT per govulncheck process (4GiB, 6G, ...)")
+	gvConc := fs.Int("govulncheck-max-concurrent", 0, "govulncheck processes at once (0: 16GiB budget / mem limit; -1: unbounded)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -39,6 +45,10 @@ func runTriage(args []string) error {
 	}
 	if *cacheDir == "" {
 		*cacheDir = filepath.Join(*out, "cache")
+	}
+	gvc, err := triageGovulncheckConfig(*gvBin, *gvDB, *gvTags, *gvTimeout, *gvMem, *gvConc)
+	if err != nil {
+		return err
 	}
 	completer, usedModel, err := triageCompleter(*llmEnv, *model)
 	if err != nil {
@@ -73,6 +83,7 @@ func runTriage(args []string) error {
 		Timeout:         *timeout,
 		DownloadModules: *downloadModules,
 		Fallbacks:       fallbacks,
+		Govulncheck:     gvc,
 		Log:             func(format string, a ...any) { fmt.Fprintf(os.Stderr, format+"\n", a...) },
 	})
 	if err != nil {
@@ -104,6 +115,12 @@ func runTriageBench(args []string) error {
 	timeout := fs.Duration("timeout", 15*time.Minute, "per-case deadline")
 	cacheDir := fs.String("cache-dir", "", "advisory and fetch cache (default <out>/cache)")
 	downloadModules := fs.Bool("download-modules", false, "fetch missing module sources with go mod download")
+	gvBin := fs.String("govulncheck-bin", "", "govulncheck executable (default PATH, then $HOME/go/bin/govulncheck)")
+	gvDB := fs.String("govulncheck-db", "", "vulnerability database for govulncheck (-db)")
+	gvTags := fs.String("govulncheck-tags", "", "build tags for the govulncheck scan (-tags)")
+	gvTimeout := fs.Duration("govulncheck-timeout", 5*time.Minute, "per-scan govulncheck timeout")
+	gvMem := fs.String("govulncheck-mem-limit", "4GiB", "GOMEMLIMIT per govulncheck process (4GiB, 6G, ...)")
+	gvConc := fs.Int("govulncheck-max-concurrent", 0, "govulncheck processes at once (0: 16GiB budget / mem limit; -1: unbounded)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -112,6 +129,10 @@ func runTriageBench(args []string) error {
 	}
 	if *cacheDir == "" {
 		*cacheDir = filepath.Join(*out, "cache")
+	}
+	gvc, err := triageGovulncheckConfig(*gvBin, *gvDB, *gvTags, *gvTimeout, *gvMem, *gvConc)
+	if err != nil {
+		return err
 	}
 	completer, usedModel, err := triageCompleter(*llmEnv, *model)
 	if err != nil {
@@ -134,6 +155,7 @@ func runTriageBench(args []string) error {
 		HTTP:            &http.Client{Timeout: 30 * time.Second},
 		Completer:       completer,
 		Fallbacks:       fallbacks,
+		Govulncheck:     gvc,
 		Log:             func(format string, a ...any) { fmt.Fprintf(os.Stderr, format+"\n", a...) },
 	})
 	if err != nil {
@@ -189,4 +211,20 @@ func triageFallbackSpecs(models []string) ([]triage.FallbackSpec, error) {
 		specs = append(specs, triage.FallbackSpec{Model: cfg.Model, Completer: triage.NewLLMCompleter(cfg)})
 	}
 	return specs, nil
+}
+
+// triageGovulncheckConfig assembles the scan configuration from the flags.
+func triageGovulncheckConfig(bin, db, tags string, timeout time.Duration, memLimit string, maxConcurrent int) (triage.GovulncheckConfig, error) {
+	mem, err := triage.ParseByteSize(memLimit)
+	if err != nil {
+		return triage.GovulncheckConfig{}, fmt.Errorf("--govulncheck-mem-limit: %w", err)
+	}
+	return triage.GovulncheckConfig{
+		Bin:           bin,
+		DB:            db,
+		Tags:          tags,
+		Timeout:       timeout,
+		MemLimit:      mem,
+		MaxConcurrent: maxConcurrent,
+	}, nil
 }

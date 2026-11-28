@@ -3,6 +3,7 @@ package triage
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -50,20 +51,37 @@ type preMeasureResult struct {
 	done bool
 }
 
-// PreMeasure runs the deterministic first pass an analyst would run: for every
-// Go affected package the advisory names, it measures the installed module, the
-// first-party and whole-snapshot occurrences of each import path, and the
+// PreMeasure runs the deterministic first pass an analyst would run: first the
+// govulncheck scan (the authoritative call-graph measurement, one per case),
+// then for every Go affected package the advisory names the installed module,
+// the first-party and whole-snapshot occurrences of each import path, and the
 // declarations and callers of each listed symbol. Results are ordinary
 // observations with canonical text and hash, so the model can cite them and the
 // verifier can replay them.
-func PreMeasure(ctx context.Context, env Env, adv *Advisory, log func(format string, args ...any)) []Observation {
+func PreMeasure(ctx context.Context, env Env, adv *Advisory, gv GovulncheckConfig, log func(format string, args ...any)) ([]Observation, *GovulncheckScan) {
 	if adv == nil {
-		return nil
+		return nil, nil
+	}
+	scan := RunGovulncheck(ctx, env, gv, log)
+	out := make([]Observation, 0, 1+preMeasureMaxObservations)
+	if scan != nil {
+		obs := Observation{
+			ID:   "pre-1",
+			Kind: KindGovulncheck,
+			Args: map[string]any{"modules": advisoryGoPackagePaths(adv)},
+		}
+		text := RenderGovulncheck(adv, scan)
+		obs.Result = text
+		obs.Hash = obsHashText(text)
+		out = append(out, obs)
 	}
 	packages := preMeasurePackages(env, adv)
 	specs := preMeasureSpecs(packages)
+	if limit := preMeasureMaxObservations - len(out); len(specs) > limit {
+		specs = specs[:limit]
+	}
 	if len(specs) == 0 {
-		return nil
+		return out, scan
 	}
 
 	results := make([]preMeasureResult, len(specs))
@@ -106,7 +124,6 @@ func PreMeasure(ctx context.Context, env Env, adv *Advisory, log func(format str
 	}
 	wg.Wait()
 
-	out := make([]Observation, 0, len(specs))
 	for i := range results {
 		if !results[i].done {
 			continue
@@ -118,6 +135,24 @@ func PreMeasure(ctx context.Context, env Env, adv *Advisory, log func(format str
 			log("triage: pre-measure %s %v: %s", obs.Kind, obs.Args, obs.Error)
 		}
 	}
+	return out, scan
+}
+
+// advisoryGoPackagePaths lists the Go package paths the advisory names, sorted
+// and deduplicated: the arguments of the govulncheck observation.
+func advisoryGoPackagePaths(adv *Advisory) []string {
+	set := map[string]bool{}
+	for _, p := range adv.GoPackages() {
+		pkg := strings.TrimSpace(p.Package)
+		if pkg != "" {
+			set[pkg] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for pkg := range set {
+		out = append(out, pkg)
+	}
+	sort.Strings(out)
 	return out
 }
 

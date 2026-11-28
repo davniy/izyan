@@ -100,6 +100,9 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 	case CheckFixedCodePresent:
 		return checkFixedCodePresent(ctx, env, c, subject)
 
+	case CheckGovulncheckReachable, CheckGovulncheckUnreachable:
+		return checkGovulncheckFinding(env, c)
+
 	case CheckModuleVersion:
 		return checkModuleVersion(env, c, subject)
 

@@ -69,6 +69,12 @@ Tools (all measurements are over the pinned snapshot):
            compares the advisory symbols between the installed source and the
            first fixed release the advisory names; status identical|differs|
            unknown, one line per symbol.
+- govulncheck {"modules":["example.com/dep"]}
+           the call-graph reachability scan of the whole snapshot. Its
+           pre-measured block is the authoritative measurement: for every
+           advisory OSV id it reports the deepest finding level and the call
+           trace, entry=first_party|vendor|test|none. Cite the pre-measured
+           observation; do not re-run the scan.
 - fetch    {"url":"https://..."} one advisory reference URL, verbatim text.
 Scopes:
 - first_party = non-test .go outside vendor/ and testdata/
@@ -110,6 +116,13 @@ observations}. role is "decisive" when the category depends on it, otherwise
   the advisory names — a pseudo-version can sit inside an affected semver
   range while already carrying the fix. Scope empty or module:<module path>.
   Cite the fixcheck observation for that module.
+- govulncheck_reachable / govulncheck_unreachable: subject is an OSV id the
+  advisory covers (the requested id, an alias or a related id). reachable is
+  verified by a symbol-level finding whose trace ends in first-party code;
+  unreachable by a module- or package-level finding (the module is loaded and
+  no vulnerable symbol is called). Cite the govulncheck observation. A
+  plugin-only advisory path makes unreachable unverifiable: generated output
+  does not import its generator.
 - quote: subject is a snapshot-relative file path; quote is the exact text.
   Use quote claims only for gates and controls. Keep each quote to one line
   under 200 characters with no double quotes or backslashes: a quote that
@@ -117,6 +130,23 @@ observations}. role is "decisive" when the category depends on it, otherwise
 - other: explanatory only; never decisive.
 Every decisive claim must cite at least one observation that supports it.
 The runtime replays cited observations and re-runs the check itself.
+
+## Reachability (govulncheck)
+The pre-measured govulncheck observation is the authoritative call-graph
+measurement; read it before anything else. When a trace for an advisory OSV id
+ends in first-party code (entry=first_party) and carries a function, cite
+govulncheck_reachable with that OSV id. When the id's level is module or
+package, cite govulncheck_unreachable. When it says unreachable, do not answer
+vulnerable on lexical evidence: the call graph already saw the whole build
+closure. A reachable trace proves that a call path exists, not that the
+product is exploitable: the same path is present when the installed code is
+identical to the fixed release (fixcheck identical), when the path is behind
+a disabled option (requires_configuration), or when the reached symbol is a
+client wrapper of a daemon-side bug. For vulnerable, still cite the lexical
+evidence and still weigh fixcheck, gates and what the vulnerable function
+needs; cite govulncheck_reachable in addition. When status is not ok or the
+id is level=none, fall back to the lexical forms and say in the summary that
+the call graph could not settle it.
 
 ## Method
 1. Name the vulnerable component from the advisory JSON: the affected
@@ -181,8 +211,9 @@ the claim with a reason, so measure exactly the advisory's names.
   whose source imports an advisory import path plus a verified decisive
   first-party occurrence of that dependency. A hit that lives only in vendor
   or a module source is not first-party usage. When the advisory names Go
-  packages, also a verified decisive module_version claim for a present
-  module that is an advisory package or provides one.
+  packages, also a verified decisive module_version claim for a present module
+  that is an advisory package or provides one. A verified decisive
+  govulncheck_reachable claim corroborates these forms and never replaces them.
 - code_not_present: ANY ONE of three forms. (1) A verified decisive absence
   of an advisory import path or package path over all_go, vendor or repo, AND
   a verified decisive module_version with want "absent" for a module that
@@ -191,7 +222,7 @@ the claim with a reason, so measure exactly the advisory's names.
   fixed_code_present for a module that provides an advisory package plus a
   verified decisive module_version for that same module: the installed
   pseudo-version already carries the fixed code.
-- code_not_reachable: ANY ONE of three forms. (1) A verified decisive absence
+- code_not_reachable: ANY ONE of four forms. (1) A verified decisive absence
   of an importable advisory import path (or package path when the advisory
   lists no import paths) over all_go is decisive on its own: nothing in the
   whole build closure, vendor and tests included, imports the package. (2) A
@@ -201,9 +232,11 @@ the claim with a reason, so measure exactly the advisory's names.
   advisory symbol (or its last dot segment) over first_party. (3) A verified
   decisive symbol_not_live of an advisory symbol AND a verified decisive
   absence or symbol_absent of an advisory symbol (or its last dot segment)
-  over first_party. A path with an internal/ or plugin/ segment is not
-  importable, so its absence proves nothing. The vulnerable package must be
-  neither imported nor its symbols named by first-party code.
+  over first_party. (4) A verified decisive govulncheck_unreachable claim for
+  an advisory OSV id, sufficient on its own. A path with an internal/ or
+  plugin/ segment is not importable, so its absence proves nothing. The
+  vulnerable package must be neither imported nor its symbols named by
+  first-party code.
 - requires_configuration, requires_dependency, requires_environment:
   verified decisive quote of the gate from a first-party .go file or another
   non-test file in the snapshot root (never vendor/ or testdata/), plus a
@@ -235,7 +268,11 @@ claim also turns the answer into UNKNOWN. Never force a category: report
   path when first-party code uses that dependency;
   a first-party import absence does not close the case.
 - A version fact alone never clears a product: a version outside the affected
-  ranges is not proof that the code is absent or unreachable.`
+  ranges is not proof that the code is absent or unreachable.
+- A govulncheck line without a trace (level=module or level=package) is not
+  evidence that the vulnerable symbol is called. Do not answer vulnerable on a
+  lexical occurrence when the scan says the symbol is not reached; say why the
+  lexical fact did not survive the call graph.`
 
 // BuildUserPrompt renders the single user message: case facts, product
 // facts, dependency sources, the pre-measured observations, the advisory,
@@ -296,6 +333,7 @@ func BuildUserPrompt(cfg *Config, adv *Advisory, g *ModuleGraph, seed []Observat
 	b.WriteString("- symbols {\"subject\":\"Identifier\",\"scope\":\"first_party|all_go|vendor|repo|module:<module path>\"} — Go declarations of the identifier.\n")
 	b.WriteString("- modules {\"path\":\"example.com/dep\"} or {} — installed versions and advisory-affected status.\n")
 	b.WriteString("- fixcheck {\"module\":\"example.com/dep\"} — advisory symbols compared between the installed version and the first fixed release; status identical|differs|unknown.\n")
+	b.WriteString("- govulncheck {\"modules\":[\"example.com/dep\"]} — call-graph reachability scan; the pre-measured block is authoritative, cite it rather than re-running.\n")
 	b.WriteString("- fetch {\"url\":\"<advisory reference URL>\"} — verbatim reference text, allowlisted by the advisory.\n")
 	b.WriteString("Cite observation ids exactly as the runtime returns them (obs-1, obs-2, ...).\n")
 	return b.String()
@@ -442,18 +480,24 @@ func writePreMeasuredObservations(b *strings.Builder, seed []Observation) {
 }
 
 // preMeasurePromptBlock renders one seed observation and its bounded result.
+// The govulncheck block is the authoritative call graph and may use a larger
+// budget than an ordinary scan, whose facts are short.
 func preMeasurePromptBlock(o Observation) string {
 	args, err := json.Marshal(o.Args)
 	if err != nil {
 		args = []byte("{}")
 	}
+	limit := preMeasureResultPromptLimit
+	if o.Kind == KindGovulncheck {
+		limit = govulncheckPromptLimit
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s | %s | %s\n", o.ID, o.Kind, args)
 	if o.Error != "" {
 		b.WriteString("error: ")
-		b.WriteString(truncateForPrompt(o.Error, preMeasureResultPromptLimit))
+		b.WriteString(truncateForPrompt(o.Error, limit))
 	} else {
-		b.WriteString(truncateForPrompt(o.Result, preMeasureResultPromptLimit))
+		b.WriteString(truncateForPrompt(o.Result, limit))
 	}
 	b.WriteString("\n\n")
 	return b.String()

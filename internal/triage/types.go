@@ -119,6 +119,12 @@ const (
 	KindFixCheck ObservationKind = "fixcheck"
 )
 
+// KindGovulncheck runs govulncheck over the snapshot once (raw stream cached,
+// replayed by re-parsing) and reports, for every OSV id the advisory covers,
+// the deepest finding level and its call trace. It is the mandatory
+// call-graph measurement for Go cases; lexical checks complement it.
+const KindGovulncheck ObservationKind = "govulncheck"
+
 // Scope names the file set a search or symbol lookup runs over. The engine
 // computes the file list; the model only picks a scope.
 type Scope string
@@ -190,6 +196,15 @@ const (
 	// CheckQuote requires Quote to appear verbatim in the file named by
 	// Subject and in a cited read observation.
 	CheckQuote CheckKind = "quote"
+
+	// CheckGovulncheckReachable requires a symbol-level govulncheck finding for
+	// the advisory OSV id named by Subject whose trace reaches a vulnerable
+	// symbol from first-party non-test code.
+	CheckGovulncheckReachable CheckKind = "govulncheck_reachable"
+	// CheckGovulncheckUnreachable requires that govulncheck scanned the
+	// module of the advisory OSV id named by Subject and found no symbol-level
+	// finding: the package is loaded, the vulnerable symbols are not called.
+	CheckGovulncheckUnreachable CheckKind = "govulncheck_unreachable"
 	// CheckOther is supporting only; the policy never accepts it as decisive.
 	CheckOther CheckKind = "other"
 )
@@ -197,7 +212,7 @@ const (
 // Valid reports whether c is a recognized check.
 func (c CheckKind) Valid() bool {
 	switch c {
-	case CheckSymbolPresent, CheckSymbolAbsent, CheckOccurrence, CheckAbsence, CheckModuleVersion, CheckQuote, CheckSymbolLive, CheckSymbolNotLive, CheckTransitiveImport, CheckFixedCodePresent, CheckOther:
+	case CheckSymbolPresent, CheckSymbolAbsent, CheckOccurrence, CheckAbsence, CheckModuleVersion, CheckQuote, CheckSymbolLive, CheckSymbolNotLive, CheckTransitiveImport, CheckFixedCodePresent, CheckGovulncheckReachable, CheckGovulncheckUnreachable, CheckOther:
 		return true
 	}
 	return false
@@ -422,6 +437,10 @@ type PolicyResult struct {
 	DecisiveVerified   int      `json:"decisive_verified"`
 	DecisiveRefuted    int      `json:"decisive_refuted"`
 	DecisiveUnverified int      `json:"decisive_unverified"`
+	// Basis names the verified forms that decided the category (for example
+	// "govulncheck_reachable", "lexical:symbol_live+import",
+	// "govulncheck_unreachable"), so a reader sees what carried the verdict.
+	Basis []string `json:"basis,omitempty"`
 }
 
 // ModelInfo records the provider identity of the run.
@@ -505,6 +524,39 @@ type Config struct {
 	// model's answer is UNKNOWN; each answer passes the same policy. The first
 	// accepted result in list order decides. Empty disables the mechanism.
 	Fallbacks []FallbackSpec
+	// Govulncheck configures the mandatory call-graph measurement.
+	Govulncheck GovulncheckConfig
+}
+
+// Govulncheck is the call-graph measurement configuration; a nil or
+// unavailable binary makes every govulncheck claim UNVERIFIED with the
+// reason recorded, never a silent UNKNOWN.
+type GovulncheckConfig struct {
+	// Bin is the govulncheck executable; empty means "govulncheck" on PATH,
+	// then $HOME/go/bin/govulncheck.
+	Bin string
+	// DB overrides the vulnerability database (-db), for example a local
+	// mirror via file://. Empty keeps the tool default (https://vuln.go.dev).
+	DB string
+	// Tags are -tags build tags for the scan (for example a tag that swaps
+	// a cgo dependency for a pure-Go one).
+	Tags string
+	// Timeout bounds one scan; the full-pattern attempt and the per-root
+	// fallback each get this budget. Zero means five minutes.
+	Timeout time.Duration
+	// MemLimit is GOMEMLIMIT for every govulncheck process (bytes); zero
+	// means 4 GiB. A scan is memory-bound: without a soft limit the type
+	// check of a large snapshot swaps the host.
+	MemLimit int64
+	// MaxConcurrent bounds the govulncheck processes running at once across
+	// all bench workers of this process. Zero derives it from a 16 GiB
+	// budget divided by MemLimit (4 GiB → 4, 6 GiB → 2, 8 GiB → 2); a
+	// negative value removes the bound.
+	MaxConcurrent int
+	// RSSCap is the hard resident-memory cap of one scan's process group in
+	// bytes; the watchdog kills a scan above it. Zero means one and a half
+	// times MemLimit.
+	RSSCap int64
 }
 
 // BenchCase is one VEX-Bench task.
@@ -541,6 +593,8 @@ type BenchConfig struct {
 	Log       func(format string, args ...any)
 	// Fallbacks is passed through to every case's Config.
 	Fallbacks []FallbackSpec
+	// Govulncheck is passed through to every case's Config.
+	Govulncheck GovulncheckConfig
 }
 
 // BenchSummary is the aggregate of one benchmark run.

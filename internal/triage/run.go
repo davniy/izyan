@@ -56,6 +56,8 @@ const commitInstruction = "Your summary states a conclusion but no decisive clai
 	"code_not_present — absence of an advisory import or package path over all_go/vendor/repo plus module_version want=absent " +
 	"or symbol_absent over that scope; " +
 	"code_not_reachable — absence of an importable advisory import path in first_party/all_go plus symbol_absent in first_party; " +
+	"vulnerable also — a verified govulncheck_reachable finding; code_not_reachable also — a verified govulncheck_unreachable finding " +
+	"(cite the pre-measured govulncheck observation); " +
 	"requires_configuration / requires_dependency / requires_environment — quote of the gate from a first-party file " +
 	"plus an occurrence or symbol_present of advisory code. " +
 	"Otherwise keep uncertain. Reply with the complete final answer."
@@ -163,9 +165,24 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	// that cannot be found is logged and left to the first-party measurements.
 	cfg.Sources = MaterializeAdvisoryModules(runCtx, root, cfg.CacheDir, g, adv, cfg.DownloadModules, cfg.Log)
 	MaterializeFixedVersions(runCtx, root, cfg.CacheDir, g, adv, cfg.Sources, cfg.DownloadModules, cfg.Log)
-	env := Env{Repo: root, CacheDir: cfg.CacheDir, Sources: cfg.Sources, Advisory: adv}
+	env := Env{
+		Repo:        root,
+		CacheDir:    cfg.CacheDir,
+		Sources:     cfg.Sources,
+		Advisory:    adv,
+		Govulncheck: cfg.Govulncheck,
+	}
 	preStarted := time.Now()
-	pre := PreMeasure(runCtx, env, adv, cfg.Log)
+	pre, gvScan := PreMeasure(runCtx, env, adv, cfg.Govulncheck, cfg.Log)
+	env.GovulncheckScan = gvScan
+	if gvScan != nil {
+		reason := ""
+		if gvScan.Reason != "" {
+			reason = " reason=" + gvScan.Reason
+		}
+		logf(cfg, "triage: %s govulncheck status=%s findings=%d patterns=%q%s",
+			cve, gvScan.Status, len(gvScan.Findings), gvScan.Patterns, reason)
+	}
 	logf(cfg, "triage: %s pre-measured %d observations in %s",
 		cve, len(pre), time.Since(preStarted).Round(time.Millisecond))
 
@@ -296,6 +313,7 @@ func verifyAnswer(ctx context.Context, env Env, adv *Advisory, final *finalAnswe
 	}
 	claims := VerifyClaims(ctx, env, final.Claims, obs)
 	claims = appendSynthesizedTransitiveClaims(ctx, env, adv, claims, obs)
+	claims = appendSynthesizedGovulncheckClaims(ctx, env, adv, claims, obs)
 	return verifiedAnswer{
 		Category:      category,
 		Confidence:    strings.TrimSpace(final.Confidence),
@@ -357,6 +375,77 @@ func vendoredPath(repo, subject string) bool {
 		return false
 	}
 	return isSourceDir(filepath.Join(repo, "vendor", filepath.FromSlash(subject)))
+}
+
+// appendSynthesizedGovulncheckClaims translates the case's one govulncheck
+// scan into the decisive claims the policy reads. For every OSV id the
+// advisory covers, a reachable call path wins over an unreachable module; only
+// a claim the verifier re-runs to VERIFIED is appended, and it cites the same
+// pre-measured observation. The model need not restate the call graph.
+func appendSynthesizedGovulncheckClaims(ctx context.Context, env Env, adv *Advisory, claims []Claim, obs map[string]Observation) []Claim {
+	if adv == nil || env.GovulncheckScan == nil {
+		return claims
+	}
+	ids := AdvisoryOSVIDs(adv)
+	if len(ids) == 0 {
+		return claims
+	}
+	observationID := govulncheckObservationID(obs)
+	if observationID == "" {
+		return claims
+	}
+	covered := map[string]bool{}
+	for _, c := range claims {
+		if !isDecisive(c) || c.Status != StatusVerified {
+			continue
+		}
+		if c.Check != CheckGovulncheckReachable && c.Check != CheckGovulncheckUnreachable {
+			continue
+		}
+		covered[strings.TrimSpace(c.Subject)] = true
+	}
+	for _, id := range ids {
+		if covered[id] {
+			continue
+		}
+		for _, check := range []CheckKind{CheckGovulncheckReachable, CheckGovulncheckUnreachable} {
+			candidate := Claim{
+				Role:         RoleDecisive,
+				Check:        check,
+				Subject:      id,
+				Observations: []string{observationID},
+			}
+			verified := VerifyClaims(ctx, env, []Claim{candidate}, obs)
+			if len(verified) != 1 || verified[0].Status != StatusVerified {
+				continue
+			}
+			claim := verified[0]
+			claim.ID = fmt.Sprintf("c%d-gvc", len(claims)+1)
+			claim.Statement = claim.Reason
+			claims = append(claims, claim)
+			covered[id] = true
+			break
+		}
+	}
+	return claims
+}
+
+// govulncheckObservationID returns the id of the govulncheck observation the
+// session can cite: the pre-measured one first, then any recorded scan.
+func govulncheckObservationID(obs map[string]Observation) string {
+	best := ""
+	for id, o := range obs {
+		if o.Kind != KindGovulncheck || o.Error != "" {
+			continue
+		}
+		if !strings.Contains(o.Result, "govulncheck status=") {
+			continue
+		}
+		if best == "" || observationIDLess(id, best) {
+			best = id
+		}
+	}
+	return best
 }
 
 // refineAnswer runs at most one evidence repair and, afterwards, at most one

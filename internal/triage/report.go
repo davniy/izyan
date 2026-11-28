@@ -147,6 +147,9 @@ func decisionMarkdown(d *Decision) string {
 		fmt.Fprintf(&b, "**Error:** %s\n\n", markdownInline(d.Error))
 	}
 	fmt.Fprintf(&b, "**Action:** %s\n\n", actionFor(d))
+	if len(d.Policy.Basis) > 0 {
+		fmt.Fprintf(&b, "Basis: %s\n\n", strings.Join(d.Policy.Basis, ", "))
+	}
 
 	b.WriteString("## Evidence\n\n")
 	b.WriteString("| # | claim | check | scope | status | reason |\n")

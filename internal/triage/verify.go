@@ -124,6 +124,9 @@ func observationSupportsAdvisory(env Env, c Claim, o Observation) bool {
 	case CheckFixedCodePresent:
 		return o.Kind == KindFixCheck &&
 			strings.TrimSpace(obsStringArg(o.Args, "module")) == strings.TrimSpace(c.Subject)
+	case CheckGovulncheckReachable, CheckGovulncheckUnreachable:
+		return o.Kind == KindGovulncheck &&
+			govulncheckResultHasLevel(o.Result, strings.TrimSpace(c.Subject))
 	case CheckModuleVersion:
 		return o.Kind == KindModules && obsStringArg(o.Args, "path") == c.Subject
 	case CheckQuote:

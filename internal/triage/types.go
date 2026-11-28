@@ -112,6 +112,11 @@ const (
 	KindModules ObservationKind = "modules"
 	// KindFetch returns the text of an allowlisted advisory reference URL.
 	KindFetch ObservationKind = "fetch"
+	// KindFixCheck compares the advisory symbols of one module between the
+	// installed version and the first fixed release: identical declarations
+	// mean the fix is already present (a pseudo-version pinned at the fix
+	// commit reads as affected by semver while carrying the fixed code).
+	KindFixCheck ObservationKind = "fixcheck"
 )
 
 // Scope names the file set a search or symbol lookup runs over. The engine
@@ -179,6 +184,9 @@ const (
 	// or materialized sources) imports an advisory import path: the product
 	// reaches the vulnerable package through that dependency.
 	CheckTransitiveImport CheckKind = "transitive_import"
+	// CheckFixedCodePresent requires that the advisory symbols of the module
+	// named by Subject are identical in the installed and the fixed release.
+	CheckFixedCodePresent CheckKind = "fixed_code_present"
 	// CheckQuote requires Quote to appear verbatim in the file named by
 	// Subject and in a cited read observation.
 	CheckQuote CheckKind = "quote"
@@ -189,7 +197,7 @@ const (
 // Valid reports whether c is a recognized check.
 func (c CheckKind) Valid() bool {
 	switch c {
-	case CheckSymbolPresent, CheckSymbolAbsent, CheckOccurrence, CheckAbsence, CheckModuleVersion, CheckQuote, CheckSymbolLive, CheckSymbolNotLive, CheckTransitiveImport, CheckOther:
+	case CheckSymbolPresent, CheckSymbolAbsent, CheckOccurrence, CheckAbsence, CheckModuleVersion, CheckQuote, CheckSymbolLive, CheckSymbolNotLive, CheckTransitiveImport, CheckFixedCodePresent, CheckOther:
 		return true
 	}
 	return false
@@ -347,6 +355,10 @@ type ModuleSources struct {
 	Dirs map[string]string `json:"dirs,omitempty"`
 	// Versions maps a module path to the version Dirs holds.
 	Versions map[string]string `json:"versions,omitempty"`
+	// FixedDirs maps a module path to the source directory of the first fixed
+	// release named by the advisory; FixedVersions holds those versions.
+	FixedDirs     map[string]string `json:"fixed_dirs,omitempty"`
+	FixedVersions map[string]string `json:"fixed_versions,omitempty"`
 }
 
 // Lookup returns the selected version of path, if present.

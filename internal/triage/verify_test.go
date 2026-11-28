@@ -517,6 +517,51 @@ func TestVerifyClaimsConcurrent(t *testing.T) {
 	}
 }
 
+func TestVerifyClaimsFixedCodeSupportGate(t *testing.T) {
+	const modPath = "example.com/vulnlib"
+	installedDir := t.TempDir()
+	fixedDir := t.TempDir()
+	writeLeanTriageFile(t, installedDir, "lib.go", "package vulnlib\n\nfunc Gated() {}\n")
+	writeLeanTriageFile(t, fixedDir, "lib.go", "package vulnlib\n\nfunc Gated() {}\n")
+	sources := &ModuleSources{
+		Dirs:          map[string]string{modPath: installedDir},
+		Versions:      map[string]string{modPath: "v1.0.0"},
+		FixedDirs:     map[string]string{modPath: fixedDir},
+		FixedVersions: map[string]string{modPath: "v1.2.0"},
+	}
+	adv := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   modPath,
+		Symbols:   []string{"Gated"},
+	}}}
+	env := Env{Sources: sources, Advisory: adv}
+	ctx := context.Background()
+
+	measure := func(module, id string) Observation {
+		args := map[string]any{"module": module}
+		result, hash, err := ExecuteObservation(ctx, env, KindFixCheck, args)
+		if err != nil {
+			t.Fatalf("ExecuteObservation %s: %v", id, err)
+		}
+		return Observation{ID: id, Kind: KindFixCheck, Args: args, Result: result, Hash: hash}
+	}
+	obs := map[string]Observation{
+		"obs-1": measure(modPath, "obs-1"),
+		"obs-2": measure("example.com/other", "obs-2"),
+	}
+	claims := []Claim{
+		{ID: "c1", Role: RoleDecisive, Check: CheckFixedCodePresent, Subject: modPath, Observations: []string{"obs-1"}},
+		{ID: "c2", Role: RoleDecisive, Check: CheckFixedCodePresent, Subject: modPath, Observations: []string{"obs-2"}},
+	}
+	got := VerifyClaims(ctx, env, claims, obs)
+	if got[0].Status != StatusVerified {
+		t.Fatalf("claim with a matching fixcheck = %s (%q), want VERIFIED", got[0].Status, got[0].Reason)
+	}
+	if got[1].Status != StatusUnverified || got[1].Reason != "no cited observation supports this check" {
+		t.Fatalf("claim with another module's fixcheck = %s (%q), want the support-gate rejection", got[1].Status, got[1].Reason)
+	}
+}
+
 func TestVerifyClaimsSupportGate(t *testing.T) {
 	repo := leanTriageFixtureRepo(t)
 	env := Env{Repo: repo}

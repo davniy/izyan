@@ -162,6 +162,7 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	// Dependency sources are advisory material, not a precondition: a module
 	// that cannot be found is logged and left to the first-party measurements.
 	cfg.Sources = MaterializeAdvisoryModules(runCtx, root, cfg.CacheDir, g, adv, cfg.DownloadModules, cfg.Log)
+	MaterializeFixedVersions(runCtx, root, cfg.CacheDir, g, adv, cfg.Sources, cfg.DownloadModules, cfg.Log)
 	env := Env{Repo: root, CacheDir: cfg.CacheDir, Sources: cfg.Sources, Advisory: adv}
 	preStarted := time.Now()
 	pre := PreMeasure(runCtx, env, adv, cfg.Log)

@@ -65,6 +65,10 @@ Tools (all measurements are over the pinned snapshot):
            Go declarations (func, method, type, var, const) of that identifier.
 - modules  {"path":"example.com/dep"} or {} for the whole module graph;
            installed versions plus the advisory's affected-package status.
+- fixcheck {"module":"example.com/dep"}
+           compares the advisory symbols between the installed source and the
+           first fixed release the advisory names; status identical|differs|
+           unknown, one line per symbol.
 - fetch    {"url":"https://..."} one advisory reference URL, verbatim text.
 Scopes:
 - first_party = non-test .go outside vendor/ and testdata/
@@ -101,6 +105,11 @@ observations}. role is "decisive" when the category depends on it, otherwise
 - transitive_import: subject is a dependency package the product uses;
   verified when that dependency's source imports an advisory import path.
   Pair it with the first-party occurrence of that package.
+- fixed_code_present: subject is a module path; verified when the advisory
+  symbols are identical in the installed version and the first fixed release
+  the advisory names — a pseudo-version can sit inside an affected semver
+  range while already carrying the fix. Scope empty or module:<module path>.
+  Cite the fixcheck observation for that module.
 - quote: subject is a snapshot-relative file path; quote is the exact text.
   Use quote claims only for gates and controls. Keep each quote to one line
   under 200 characters with no double quotes or backslashes: a quote that
@@ -120,6 +129,9 @@ The runtime replays cited observations and re-runs the check itself.
    absence.
 2. Establish presence with "modules" (installed version plus advisory status)
    and with "symbols"/"search" in the dependency source when it is readable.
+   When a module is pinned at a pseudo-version inside an affected range, run
+   fixcheck: the pinned commit may already carry the fix — then the answer is
+   code_not_present with fixed_code_present plus module_version.
 3. Reachable means a first-party call path ends at a vulnerable symbol. An
    import alone is not reachability. (a) search first_party for each listed
    symbol — a direct call is the strongest evidence; (b)
@@ -171,11 +183,14 @@ the claim with a reason, so measure exactly the advisory's names.
   or a module source is not first-party usage. When the advisory names Go
   packages, also a verified decisive module_version claim for a present
   module that is an advisory package or provides one.
-- code_not_present: verified decisive absence whose subject is an advisory
-  import path or package path, over all_go, vendor or repo; AND either a
-  verified decisive module_version with want "absent" for a module that
-  provides an advisory package, or a verified decisive symbol_absent over
-  all_go, vendor or repo.
+- code_not_present: ANY ONE of three forms. (1) A verified decisive absence
+  of an advisory import path or package path over all_go, vendor or repo, AND
+  a verified decisive module_version with want "absent" for a module that
+  provides an advisory package. (2) The same absence AND a verified decisive
+  symbol_absent over all_go, vendor or repo. (3) A verified decisive
+  fixed_code_present for a module that provides an advisory package plus a
+  verified decisive module_version for that same module: the installed
+  pseudo-version already carries the fixed code.
 - code_not_reachable: ANY ONE of three forms. (1) A verified decisive absence
   of an importable advisory import path (or package path when the advisory
   lists no import paths) over all_go is decisive on its own: nothing in the
@@ -280,6 +295,7 @@ func BuildUserPrompt(cfg *Config, adv *Advisory, g *ModuleGraph, seed []Observat
 	b.WriteString("- search {\"subject\":\"literal text\",\"scope\":\"first_party|all_go|vendor|repo|module:<module path>\"} — literal occurrences, one hit per line.\n")
 	b.WriteString("- symbols {\"subject\":\"Identifier\",\"scope\":\"first_party|all_go|vendor|repo|module:<module path>\"} — Go declarations of the identifier.\n")
 	b.WriteString("- modules {\"path\":\"example.com/dep\"} or {} — installed versions and advisory-affected status.\n")
+	b.WriteString("- fixcheck {\"module\":\"example.com/dep\"} — advisory symbols compared between the installed version and the first fixed release; status identical|differs|unknown.\n")
 	b.WriteString("- fetch {\"url\":\"<advisory reference URL>\"} — verbatim reference text, allowlisted by the advisory.\n")
 	b.WriteString("Cite observation ids exactly as the runtime returns them (obs-1, obs-2, ...).\n")
 	return b.String()

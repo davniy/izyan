@@ -70,7 +70,7 @@ func TestPreMeasureBuildsCitableView(t *testing.T) {
 	obs := PreMeasure(context.Background(), env, adv, nil)
 
 	wantKinds := []ObservationKind{
-		KindModules,
+		KindModules, KindFixCheck,
 		KindSearch, KindSearch, KindSearch,
 		KindSymbols, KindSearch, KindSearch, KindSearch, KindSearch,
 		KindSymbols, KindSearch, KindSearch, KindSearch, KindSearch,
@@ -90,47 +90,54 @@ func TestPreMeasureBuildsCitableView(t *testing.T) {
 		}
 	}
 
-	// modules first, then the import-path searches, then the symbols.
+	// modules first, then the fixed-release comparison, then the import-path
+	// searches, then the symbols.
 	if got := obs[0].Args["path"]; got != "example.com/vulnlib" {
 		t.Fatalf("modules path = %v", got)
 	}
-	for _, i := range []int{1, 2, 3} {
+	if got := obs[1].Args["module"]; got != "example.com/vulnlib" {
+		t.Fatalf("fixcheck module = %v", got)
+	}
+	if !strings.Contains(obs[1].Result, "status=unknown") {
+		t.Fatalf("fixcheck without a fixed source should be unknown: %s", obs[1].Result)
+	}
+	for _, i := range []int{2, 3, 4} {
 		if got := obs[i].Args["subject"]; got != "example.com/vulnlib" {
 			t.Fatalf("import search %s subject = %v", obs[i].ID, got)
 		}
 	}
-	if got, want := obs[1].Args["scope"], string(ScopeFirstParty); got != want {
+	if got, want := obs[2].Args["scope"], string(ScopeFirstParty); got != want {
 		t.Fatalf("first import search scope = %v, want %s", got, want)
 	}
-	if got, want := obs[2].Args["scope"], string(ScopeAllGo); got != want {
+	if got, want := obs[3].Args["scope"], string(ScopeAllGo); got != want {
 		t.Fatalf("all_go import search scope = %v, want %s", got, want)
 	}
-	if got, want := obs[3].Args["scope"], string(ScopeVendor); got != want {
+	if got, want := obs[4].Args["scope"], string(ScopeVendor); got != want {
 		t.Fatalf("vendor import search scope = %v, want %s", got, want)
 	}
-	if got := obs[4].Args["subject"]; got != "Run" {
+	if got := obs[5].Args["subject"]; got != "Run" {
 		t.Fatalf("first symbol = %v", got)
 	}
-	if got, want := obs[4].Args["scope"], "module:example.com/vulnlib"; got != want {
+	if got, want := obs[5].Args["scope"], "module:example.com/vulnlib"; got != want {
 		t.Fatalf("first symbol scope = %v, want %s (module source is readable)", got, want)
 	}
-	if !strings.Contains(obs[4].Result, "decls=1") {
-		t.Fatalf("symbols result did not declare Run: %s", obs[4].Result)
+	if !strings.Contains(obs[5].Result, "decls=1") {
+		t.Fatalf("symbols result did not declare Run: %s", obs[5].Result)
 	}
-	if got := obs[5].Args["subject"]; got != "Run(" {
+	if got := obs[6].Args["subject"]; got != "Run(" {
 		t.Fatalf("call-site search subject = %v, want Run(", got)
 	}
-	if got, want := obs[5].Args["scope"], "module:example.com/vulnlib"; got != want {
+	if got, want := obs[6].Args["scope"], "module:example.com/vulnlib"; got != want {
 		t.Fatalf("call-site search scope = %v, want %s", got, want)
 	}
-	if !strings.Contains(obs[5].Result, "mod:example.com/vulnlib@v1.0.0/") {
-		t.Fatalf("call-site search used the wrong prefix: %s", obs[5].Result)
+	if !strings.Contains(obs[6].Result, "mod:example.com/vulnlib@v1.0.0/") {
+		t.Fatalf("call-site search used the wrong prefix: %s", obs[6].Result)
 	}
-	if !strings.Contains(obs[6].Result, "main.go") {
-		t.Fatalf("first-party Run search missed the call site: %s", obs[6].Result)
+	if !strings.Contains(obs[7].Result, "main.go") {
+		t.Fatalf("first-party Run search missed the call site: %s", obs[7].Result)
 	}
-	if !strings.Contains(obs[8].Result, "mod:example.com/vulnlib@v1.0.0/") {
-		t.Fatalf("module Run search used the wrong prefix: %s", obs[8].Result)
+	if !strings.Contains(obs[9].Result, "mod:example.com/vulnlib@v1.0.0/") {
+		t.Fatalf("module Run search used the wrong prefix: %s", obs[9].Result)
 	}
 	if !strings.Contains(obs[0].Result, "affected") {
 		t.Fatalf("modules result lost the advisory status: %s", obs[0].Result)

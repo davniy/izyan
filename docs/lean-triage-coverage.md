@@ -72,3 +72,38 @@ decided exploitable through the related grpc advisory. Class D: k8s-3121 decided
 exploitable by the second investigator (generator path); k8s-41717, trivy-24791,
 minikube-5736 abstain or stay false positives; cilium-43bff35 decided not
 affected.
+
+## The four false positives of run 9
+
+| Case | Why the tool said exploitable | Ground truth | Verdict |
+|---|---|---|---|
+| k8s CVE-2022-41717 | x/net at `v0.3.1-0.20221206200815-1e63c2f08a10`: semver says affected (fixed 0.4.0) | code_not_present — the pinned commit is the fix | **Fixed generically**: `fixcheck` compares the advisory symbols with the fixed release; identical → `fixed_code_present` → code_not_present, and `vulnerable` is rejected |
+| moby CVE-2026-39883 | `New` occurred in files importing any child of `go.opentelemetry.io/otel/sdk` (trace, metric…) | not exploitable | **Fixed generically**: a symbol occurrence counts only in files importing the advisory import path (`…/sdk/resource`), where moby has no `New(` call |
+| k8s CVE-2024-24786 | first-party uses cel-go; `cel-go/common/types/object.go` imports and calls `protojson.Unmarshal` | code_not_reachable | Lexical truth; a call graph would be needed to see that k8s never reaches that conversion. Left as is (same structure as the true positive cilium-1228cbc). The transitive match itself was tightened to exact advisory import paths |
+| podman CVE-2024-37298 | first-party calls `schema.NewDecoder().Decode(&query, r.URL.Query())` | code_not_reachable | Lexical truth: the vulnerable call is there; the label rests on the decoded struct shapes. Left as is |
+
+The two remaining false positives are the price of lexical reachability; removing
+them would also remove true positives of the same shape (cilium-1228cbc,
+rancher-47914).
+
+## Stability runs
+
+Run 10 (first pass with the fix-presence check) caught one more false-safe:
+testify CVE-2022-28948 was closed as code_not_present because the listed entry
+point `Unmarshal` read identical in yaml.v3 (2020) and the fixed release — the
+fix had landed in a callee (`decode.go`). The comparison unit became the whole
+vulnerable package (every non-test Go file byte-identical), pinned by a test;
+testify then reads exploitable and k8s CVE-2022-41717 keeps code_not_present.
+
+| Run | Rules | Decided | Correct | False-safe | False positive | Abstain | Failed | Exploitable recall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 9 | before this round | 25/30 | 21 | 0 | 4 | 5 | 0 | 7/7 |
+| 10 | entry-point fixcheck | 22/30 | 20 | 1 | 1 | 8 | 0 | 5/7 |
+| 11 | package fixcheck | 25/30 | 22 | 0 | 3 | 5 | 0 | 6/7 |
+| 12 | package fixcheck | 24/30 | 22 | 0 | 2 | 6 | 0 | 7/7 |
+
+Residual false positives are the two lexical truths (k8s CVE-2024-24786, podman
+CVE-2024-37298) and, in one run of two, moby CVE-2026-39883 through `symbol_live`
+(the package is imported and calls `New` internally; the bench labels the path
+not exploitable). k8s CVE-2022-41717 is correct in both runs. Abstentions vary
+between five and six cases; each carries the blocking measurement.

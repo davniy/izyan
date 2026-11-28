@@ -2,6 +2,7 @@ package triage
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -85,6 +86,8 @@ func ExecuteObservation(ctx context.Context, env Env, kind ObservationKind, args
 		text, err = executeSymbols(ctx, env, args)
 	case KindModules:
 		text, err = executeModules(env.Repo, env.Advisory, args)
+	case KindFixCheck:
+		text, err = executeFixCheck(ctx, env, args)
 	case KindFetch:
 		text, err = executeFetch(ctx, env, args)
 	default:
@@ -103,7 +106,7 @@ func ExecuteObservation(ctx context.Context, env Env, kind ObservationKind, args
 // cache, so a reference that disappears from the network still verifies.
 func ReplayObservation(ctx context.Context, env Env, o Observation) (string, error) {
 	switch o.Kind {
-	case KindRead, KindSearch, KindSymbols, KindModules, KindFetch:
+	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindFetch:
 		result, _, err := ExecuteObservation(ctx, env, o.Kind, o.Args)
 		return result, err
 	default:
@@ -705,6 +708,471 @@ func executeModules(repo string, adv *Advisory, args map[string]any) (string, er
 		}
 	}
 	return b.String(), nil
+}
+
+const (
+	fixCheckMaxSymbols       = 20
+	fixCheckIdentical        = "identical"
+	fixCheckDiffers          = "differs"
+	fixCheckMissingInstalled = "missing-installed"
+	fixCheckMissingFixed     = "missing-fixed"
+	fixCheckUnknown          = "unknown"
+)
+
+// fixCheckSymbol is one advisory symbol split into the declared name and, for
+// a type-qualified symbol such as T.M, the receiver base type.
+type fixCheckSymbol struct {
+	name string
+	recv string
+}
+
+func newFixCheckSymbol(raw string) fixCheckSymbol {
+	raw = strings.TrimSpace(raw)
+	parts := strings.Split(raw, ".")
+	sym := fixCheckSymbol{name: parts[len(parts)-1]}
+	if len(parts) > 1 {
+		sym.recv = parts[len(parts)-2]
+	}
+	return sym
+}
+
+// fixCheckSymbolResult is one compared symbol and the file it was read from.
+type fixCheckSymbolResult struct {
+	symbol string
+	status string
+	file   string
+}
+
+// fixCheckResult is the comparison of one module's advisory symbols between
+// the installed version and the first fixed release.
+type fixCheckResult struct {
+	module    string
+	installed string
+	fixed     string
+	status    string
+	symbols   []fixCheckSymbolResult
+	note      string
+}
+
+// executeFixCheck compares the advisory symbols of one module between the
+// installed source and the source of the first fixed release the advisory
+// names. A pseudo-version pinned at the fix commit classifies as affected by
+// semver while its declarations are already identical to the fixed release.
+func executeFixCheck(ctx context.Context, env Env, args map[string]any) (string, error) {
+	module, ok := obsArgString(args, "module")
+	module = strings.TrimSpace(module)
+	if !ok || module == "" {
+		return "", fmt.Errorf("fixcheck: module is required")
+	}
+	if !validModulePath(module) {
+		return "", fmt.Errorf("fixcheck: %q is not a module path", module)
+	}
+	res, err := measureFixCheck(ctx, env, module)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "fixcheck %s installed=%s fixed=%s status=%s",
+		res.module, res.installed, res.fixed, res.status)
+	for _, sym := range res.symbols {
+		file := sym.file
+		if file == "" {
+			file = "none"
+		}
+		fmt.Fprintf(&b, "\n%s: %s (%s)", sym.symbol, sym.status, file)
+	}
+	if res.status == fixCheckUnknown && res.note != "" {
+		b.WriteString("\nnote: ")
+		b.WriteString(res.note)
+	}
+	return b.String(), nil
+}
+
+// measureFixCheck locates the declaration of every advisory symbol in the
+// installed and the fixed source and compares its text. A missing source or a
+// missing symbol never fails: it makes the overall status unknown.
+func measureFixCheck(ctx context.Context, env Env, module string) (fixCheckResult, error) {
+	res := fixCheckResult{module: module, installed: "unknown", fixed: "unknown", status: fixCheckUnknown}
+	graph, _ := LoadModuleGraph(env.Repo)
+	installedDir, installedVersion, installedOK := fixCheckInstalledSource(env, graph, module)
+	if installedVersion != "" {
+		res.installed = installedVersion
+	}
+	fixedDir, fixedVersion, fixedOK := fixCheckFixedSource(env, module)
+	if fixedVersion == "" && installedVersion != "" {
+		fixedVersion = fixedReleaseFor(env.Advisory, graph, module, installedVersion)
+	}
+	if fixedVersion != "" {
+		res.fixed = fixedVersion
+	}
+	if !installedOK {
+		res.note = fmt.Sprintf("installed source unavailable for %s@%s", module, res.installed)
+		return res, nil
+	}
+	if !fixedOK {
+		if fixedVersion != "" {
+			res.note = fmt.Sprintf("fixed source unavailable for %s@%s; rerun with --download-modules", module, fixedVersion)
+		} else {
+			res.note = fmt.Sprintf("advisory names no fixed release above %s for %s", res.installed, module)
+		}
+		return res, nil
+	}
+	// The unit of comparison is the vulnerable package, not the advisory
+	// symbol: a fix usually lands in a callee (yaml.v3 fixed CVE-2022-28948 in
+	// decode.go while the listed entry point `Unmarshal` never changed), so
+	// identical entry-point text proves nothing. Identical means every non-test
+	// Go file of the package is byte-identical to the fixed release.
+	packages := fixCheckPackages(ctx, env.Advisory, graph, module, installedDir)
+	if len(packages) == 0 {
+		res.note = fmt.Sprintf("advisory names no import path or declared symbol for %s", module)
+		return res, nil
+	}
+	compared, differing, missing := 0, 0, 0
+	for _, rel := range packages {
+		if err := ctx.Err(); err != nil {
+			return fixCheckResult{}, err
+		}
+		installedFiles, installedOK := fixCheckPackageFiles(installedDir, rel)
+		fixedFiles, fixedOK := fixCheckPackageFiles(fixedDir, rel)
+		line := fixCheckSymbolResult{symbol: fixCheckDisplay(module, rel)}
+		switch {
+		case installedOK && fixedOK:
+			compared++
+			if changed := fixCheckPackageDiff(installedDir, fixedDir, rel, installedFiles, fixedFiles); len(changed) == 0 {
+				line.status = fixCheckIdentical
+				line.file = fmt.Sprintf("%d files", len(installedFiles))
+			} else {
+				line.status = fixCheckDiffers
+				line.file = strings.Join(changed, ", ")
+				differing++
+			}
+		case installedOK:
+			missing++
+			line.status = fixCheckMissingFixed
+			line.file = fmt.Sprintf("%d files", len(installedFiles))
+		case fixedOK:
+			missing++
+			line.status = fixCheckMissingInstalled
+			line.file = fmt.Sprintf("%d files", len(fixedFiles))
+		default:
+			missing++
+			line.status = fixCheckMissingInstalled
+		}
+		res.symbols = append(res.symbols, line)
+	}
+	switch {
+	case differing > 0:
+		res.status = fixCheckDiffers
+	case compared > 0 && missing == 0:
+		res.status = fixCheckIdentical
+	default:
+		if compared == 0 {
+			res.note = "no vulnerable package of the advisory was found in both the installed and the fixed source"
+		} else {
+			res.note = fmt.Sprintf("%d of %d vulnerable packages are missing from one of the two versions", missing, len(packages))
+		}
+	}
+	return res, nil
+}
+
+// fixCheckPackages lists the module-relative directories to compare: the
+// advisory import paths the module provides; when it lists none, the packages
+// that declare the advisory symbols in the installed source.
+func fixCheckPackages(ctx context.Context, adv *Advisory, graph *ModuleGraph, module, installedDir string) []string {
+	if adv == nil {
+		return nil
+	}
+	var pkgs []string
+	for _, p := range adv.GoPackages() {
+		if !affectedPackageProvidedBy(p, graph, module) {
+			continue
+		}
+		for _, ip := range p.ImportPaths {
+			pkgs = append(pkgs, strings.TrimSpace(ip))
+		}
+	}
+	if len(fixCheckRelPaths(module, pkgs)) == 0 {
+		pkgs = nil
+		for _, p := range adv.GoPackages() {
+			if !affectedPackageProvidedBy(p, graph, module) {
+				continue
+			}
+			for _, raw := range p.Symbols {
+				if _, file, found, err := findModuleDeclaration(ctx, installedDir, newFixCheckSymbol(strings.TrimSpace(raw))); err == nil && found {
+					pkgs = append(pkgs, strings.TrimSpace(filepath.ToSlash(filepath.Join(module, filepath.Dir(file)))))
+				}
+				if len(pkgs) == fixCheckMaxSymbols {
+					break
+				}
+			}
+		}
+	}
+	return fixCheckRelPaths(module, pkgs)
+}
+
+// fixCheckRelPaths turns package paths into module-relative directories, the
+// module root included ("."); paths outside the module, duplicates and blanks
+// are dropped and the order is stable.
+func fixCheckRelPaths(module string, pkgs []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range pkgs {
+		p = strings.TrimSpace(p)
+		if p == "" || (p != module && !strings.HasPrefix(p, module+"/")) {
+			continue
+		}
+		rel := "."
+		if p != module {
+			rel = strings.TrimPrefix(p, module+"/")
+		}
+		if seen[rel] {
+			continue
+		}
+		seen[rel] = true
+		out = append(out, rel)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// fixCheckDisplay names a module-relative package directory the way a reader
+// expects: the module path itself for the root.
+func fixCheckDisplay(module, rel string) string {
+	if rel == "." {
+		return module
+	}
+	return module + "/" + rel
+}
+
+// fixCheckPackageFiles lists the non-test Go files directly inside a package
+// directory of a module source; ok is false when the directory is absent or
+// holds no Go file. Sub-directories are other packages and are not included.
+func fixCheckPackageFiles(moduleDir, rel string) ([]string, bool) {
+	entries, err := os.ReadDir(filepath.Join(moduleDir, filepath.FromSlash(rel)))
+	if err != nil {
+		return nil, false
+	}
+	var files []string
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		files = append(files, name)
+	}
+	sort.Strings(files)
+	return files, len(files) > 0
+}
+
+// fixCheckPackageDiff returns the file names that differ between the two
+// package directories (changed content, or present on one side only), at most
+// four; an empty result means the packages are byte-identical.
+func fixCheckPackageDiff(installedDir, fixedDir, rel string, installedFiles, fixedFiles []string) []string {
+	in := func(list []string, name string) bool {
+		for _, n := range list {
+			if n == name {
+				return true
+			}
+		}
+		return false
+	}
+	var changed []string
+	note := func(name string) {
+		if len(changed) < 4 {
+			changed = append(changed, name)
+		}
+	}
+	for _, name := range installedFiles {
+		if !in(fixedFiles, name) {
+			note(name + " (missing in fixed)")
+			continue
+		}
+		a, errA := os.ReadFile(filepath.Join(installedDir, filepath.FromSlash(rel), name))
+		b, errB := os.ReadFile(filepath.Join(fixedDir, filepath.FromSlash(rel), name))
+		if errA != nil || errB != nil || !bytes.Equal(a, b) {
+			note(name)
+		}
+	}
+	for _, name := range fixedFiles {
+		if !in(installedFiles, name) {
+			note(name + " (missing in installed)")
+		}
+	}
+	return changed
+}
+
+// fixCheckInstalledSource resolves the installed source: the materialized or
+// vendored module first, then the snapshot's vendor tree.
+func fixCheckInstalledSource(env Env, graph *ModuleGraph, module string) (dir, version string, ok bool) {
+	version = fixCheckGraphVersion(graph, module)
+	if env.Sources != nil {
+		if d, v, found := env.Sources.Resolve(module); found {
+			if v == "" {
+				v = version
+			}
+			return d, v, true
+		}
+		if version == "" {
+			version = strings.TrimSpace(env.Sources.Versions[module])
+		}
+	}
+	if env.Repo != "" {
+		if d := filepath.Join(env.Repo, "vendor", filepath.FromSlash(module)); isSourceDir(d) {
+			return d, version, true
+		}
+	}
+	return "", version, false
+}
+
+func fixCheckGraphVersion(graph *ModuleGraph, module string) string {
+	if graph == nil {
+		return ""
+	}
+	if m, ok := graph.Lookup(module); ok {
+		return strings.TrimSpace(m.Version)
+	}
+	return ""
+}
+
+// fixCheckFixedSource returns the materialized fixed release, and its version
+// even when the source itself is unavailable.
+func fixCheckFixedSource(env Env, module string) (dir, version string, ok bool) {
+	if env.Sources == nil {
+		return "", "", false
+	}
+	version = strings.TrimSpace(env.Sources.FixedVersions[module])
+	if d, v, found := env.Sources.FixedDir(module); found {
+		return d, v, true
+	}
+	return "", version, false
+}
+
+// findModuleDeclaration locates one symbol's declaration under a module source
+// root and returns its declaration text and module-relative file. A
+// type-qualified symbol is matched as a method on the receiver base type
+// first; when that fails the bare name is accepted, because an advisory may
+// spell a package-level function pkg.Func the same way.
+func findModuleDeclaration(ctx context.Context, dir string, sym fixCheckSymbol) (text, file string, found bool, err error) {
+	if dir == "" {
+		return "", "", false, nil
+	}
+	var files []string
+	seen := 0
+	walkErr := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if path == dir {
+			return nil
+		}
+		if seen%scanCtxCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		seen++
+		if d.Type()&fs.ModeSymlink != 0 || d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		files = append(files, path)
+		return nil
+	})
+	if walkErr != nil {
+		if err := ctx.Err(); err != nil {
+			return "", "", false, err
+		}
+		return "", "", false, fmt.Errorf("fixcheck %s: %w", dir, walkErr)
+	}
+	sort.Strings(files)
+	for pass := range 2 {
+		if pass == 1 && sym.recv == "" {
+			break
+		}
+		strict := pass == 0 && sym.recv != ""
+		for _, path := range files {
+			if err := ctx.Err(); err != nil {
+				return "", "", false, err
+			}
+			info, statErr := os.Stat(path)
+			if statErr != nil || !info.Mode().IsRegular() || info.Size() > scanMaxFileBytes {
+				continue
+			}
+			src, readErr := os.ReadFile(path)
+			if readErr != nil {
+				continue
+			}
+			fset := token.NewFileSet()
+			f, parseErr := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
+			if parseErr != nil || f == nil {
+				continue
+			}
+			if body, ok := findFixCheckDeclaration(src, fset, f, sym, strict); ok {
+				rel, relErr := filepath.Rel(dir, path)
+				if relErr != nil {
+					rel = filepath.Base(path)
+				}
+				return body, filepath.ToSlash(rel), true, nil
+			}
+		}
+	}
+	return "", "", false, nil
+}
+
+// findFixCheckDeclaration extracts the declaration text of one symbol from a
+// parsed file. A method matches only on the receiver base type in strict mode;
+// a bare function, type, var or const matches by name.
+func findFixCheckDeclaration(src []byte, fset *token.FileSet, f *ast.File, sym fixCheckSymbol, strict bool) (string, bool) {
+	textOf := func(n ast.Node) string {
+		start := fset.Position(n.Pos()).Offset
+		end := fset.Position(n.End()).Offset
+		if start < 0 || end <= start || end > len(src) {
+			return ""
+		}
+		return string(src[start:end])
+	}
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Name == nil || d.Name.Name != sym.name {
+				continue
+			}
+			if strict {
+				if d.Recv == nil || len(d.Recv.List) == 0 || receiverBase(d.Recv.List[0].Type) != sym.recv {
+					continue
+				}
+			}
+			if body := textOf(d); body != "" {
+				return body, true
+			}
+		case *ast.GenDecl:
+			if strict {
+				continue
+			}
+			for _, spec := range d.Specs {
+				switch s := spec.(type) {
+				case *ast.TypeSpec:
+					if s.Name != nil && s.Name.Name == sym.name {
+						if body := textOf(s); body != "" {
+							return body, true
+						}
+					}
+				case *ast.ValueSpec:
+					for _, n := range s.Names {
+						if n != nil && n.Name == sym.name {
+							if body := textOf(s); body != "" {
+								return body, true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return "", false
 }
 
 func executeFetch(ctx context.Context, env Env, args map[string]any) (string, error) {

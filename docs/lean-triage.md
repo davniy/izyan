@@ -52,6 +52,9 @@ pinned source of the affected dependency modules), and six claim checks.
 Observations over a dependency use the scope `module:<module path>` or a read
 with `{"module": "<module path>", "path": "..."}`. Their canonical text carries
 `mod:<module>@<version>/...`, so a replay reads the same pinned bytes.
+When an advisory module is installed at an affected version and the advisory
+names a fixed release, that release is materialized too (`FixedDirs`), so the
+vulnerable code can be compared with the fixed code.
 
 ## Observation kinds
 
@@ -62,6 +65,7 @@ with `{"module": "<module path>", "path": "..."}`. Their canonical text carries
 | `symbols` | `subject`, `scope` | `symbols <subject> scope=<scope> decls=<n> files=<n> skipped=<m>` then `path:line: text` |
 | `modules` | `path` (optional) | `modules <path\|all>` then `path version status` lines |
 | `fetch` | `url` | `fetch <url> bytes=<n> sha256=<h>` then body text; only advisory reference URLs; cached |
+| `fixcheck` | `module` | `fixcheck <module> installed=<v> fixed=<F> status=identical\|differs\|unknown` then one line per vulnerable package: `identical (N files)` or `differs (<changed files>)` |
 
 Scopes: `first_party` = `*.go` outside `vendor/` and `testdata/`, no tests;
 `all_go` = every `*.go` in the snapshot, vendor and tests included; `vendor` =
@@ -80,11 +84,12 @@ type `T`. A bare name never matches a qualified subject.
 | Check | Verified when | Refuted when |
 |---|---|---|
 | `symbol_present` / `symbol_absent` | ≥1 / 0 declarations of `subject` in `scope` | the opposite |
-| `occurrence` / `absence` | ≥1 / 0 literal occurrences in `scope`; for an advisory symbol in `first_party` only files importing the vulnerable package count | the opposite |
+| `occurrence` / `absence` | ≥1 / 0 literal occurrences in `scope`; for an advisory symbol in `first_party` only files importing an advisory import path count (the package path and its children only when the advisory lists no import paths) | the opposite |
 | `module_version` | `want == "absent"` and the module is absent, or the selected version equals `want` | otherwise |
+| `fixed_code_present` | every non-test Go file of each advisory package of `subject` (a module) is byte-identical in the installed and the fixed release — the comparison unit is the package because a fix lands in a callee, not in the listed entry point | any file differs; unknown when nothing could be compared |
 | `quote` | `quote` appears verbatim in the current bytes of file `subject` | absent |
 | `symbol_live` / `symbol_not_live` | `symbol_live`: ≥1 call site of `subject` inside the package that declares it (scope `module:<path>` or `vendor`); `symbol_not_live`: 0 call sites anywhere in the whole build closure (scope `all_go`) — declarations and comments excluded | the opposite |
-| `transitive_import` | a dependency the product uses imports an advisory import path, directly or through one more vendored dependency | no such import |
+| `transitive_import` | a dependency the product uses imports an advisory import path (exact; the package path and its children only when the advisory lists no import paths), directly or through one more vendored dependency | no such import |
 | `other` | never | never |
 
 A claim is `VERIFIED` only when **both** gates pass:
@@ -128,8 +133,8 @@ covers more Go modules than the primary record names.
 
 | Category | Required verified decisive claims |
 |---|---|
-| `vulnerable` | `module_version` of an advisory module when the advisory names Go packages; **and** one of: an `occurrence`/`symbol_present` of an advisory symbol in `first_party`; `symbol_live` inside the dependency plus an `occurrence` in `first_party` of an importable advisory import path; `transitive_import` plus the `occurrence` in `first_party` of that same dependency (the runtime synthesizes the `transitive_import` claim for every first-party occurrence of a vendored package) |
-| `code_not_present` | `absence` of an advisory import/package path over `all_go`/`vendor`/`repo`; plus `module_version` absent or `symbol_absent` over the same broad scope |
+| `vulnerable` | `module_version` of an advisory module when the advisory names Go packages, with no verified `fixed_code_present` for that module; **and** one of: an `occurrence`/`symbol_present` of an advisory symbol in `first_party` (counted only in files importing an advisory import path); `symbol_live` inside the dependency plus an `occurrence` in `first_party` of an importable advisory import path; `transitive_import` plus the `occurrence` in `first_party` of that same dependency (the runtime synthesizes the `transitive_import` claim for every first-party occurrence of a vendored package) |
+| `code_not_present` | either `absence` of an advisory import/package path over `all_go`/`vendor`/`repo` plus `module_version` absent or `symbol_absent` over the same broad scope; or `fixed_code_present` plus `module_version` for that module — the installed pseudo-version already carries the fix |
 | `code_not_reachable` | one of: `absence` of an importable advisory import path over `all_go` alone (nothing in the build closure imports it); `absence` of an importable advisory import path over `first_party`/`all_go` plus `absence`/`symbol_absent` of an advisory symbol over `first_party`; `symbol_not_live` over `all_go` plus `absence`/`symbol_absent` of that symbol over `first_party` |
 | `requires_configuration`, `requires_dependency`, `requires_environment` | `quote` from a first-party file plus `occurrence`/`symbol_present` of advisory-named code, or `transitive_import` plus the first-party use of that dependency |
 | `compiler_protected`, `runtime_protected`, `perimeter_protected`, `mitigating_control_protected` | same as above |
@@ -222,21 +227,23 @@ CVE and commit, and have no error.
 
 ## Bench results (VEX-Bench, 30 Go cases: 7 exploitable / 23 not)
 
-Runs with the final rules, one pass each, Qwen/Qwen3.8-27B as the primary:
+Runs with Qwen/Qwen3.8-27B as the primary and two second investigators (a Qwen
+repeat and DeepSeek-V4.1-Flash), one pass each:
 
-| Configuration | Decided | Correct | False-safe | False positive | Abstain | Failed | Exploitable recall | Safe clear | Wall |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| run 7 — primary only | 20/30 | 15 | 0 | 5 | 10 | 0 | 4/7 | 11/23 | 7 min |
-| run 8 — + DeepSeek fallback (rules before the last two fixes) | 23/30 | 19 | 1 | 3 | 7 | 0 | 5/7 | 14/23 | 30 min |
-| **run 9 — + Qwen repeat and DeepSeek fallbacks** | **25/30** | **21** | **0** | 4 | 5 | 0 | **7/7** | 14/23 | 38 min |
+| Run | Rules | Decided | Correct | False-safe | False positive | Abstain | Failed | Exploitable recall | Safe clear | Wall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 7 | primary only, before fix presence | 20/30 | 15 | 0 | 5 | 10 | 0 | 4/7 | 11/23 | 7 min |
+| 9 | + two second investigators | 25/30 | 21 | 0 | 4 | 5 | 0 | 7/7 | 14/23 | 38 min |
+| 11 | + fix presence (package comparison), exact import scoping | 25/30 | 22 | 0 | 3 | 5 | 0 | 6/7 | 16/23 | 24 min |
+| 12 | same rules, repeat | 24/30 | 22 | 0 | 2 | 6 | 0 | 7/7 | 15/23 | 30 min |
 
-Run 9 breakdown: the primary model decided 23 cases (19 correct); the second
-investigators decided the other 2 (podman CVE-2023-48795, k8s CVE-2021-3121 —
-the generated-code case, through a verified `transitive_import` of the
-generator path). The 5 abstentions: trivy CVE-2024-24791 (stdlib trigger),
-minikube CVE-2019-5736 (no Go advisory), go-zero CVE-2022-32149, helm
-CVE-2021-21334, podman CVE-2025-47914 — each with the measurement that blocked
-it in `policy.reasons`.
+Across runs 11 and 12 the primary model decided 22–23 cases and the second
+investigators 2 (DeepSeek: podman CVE-2023-48795 and one of helm CVE-2021-21334
+/ k8s CVE-2021-3121 — the generated-code case, through a verified
+`transitive_import` of the generator path). The abstentions (5–6) are trivy
+CVE-2024-32473, trivy CVE-2024-24791, minikube CVE-2019-5736, go-zero
+CVE-2022-32149 and one of helm CVE-2021-21334 / k8s CVE-2021-3121 — each with
+the measurement that blocked it in `policy.reasons`.
 
 Earlier arms on the same corpus (`eval/baselines/vexbench/`):
 
@@ -248,11 +255,11 @@ Earlier arms on the same corpus (`eval/baselines/vexbench/`):
 | plain Qwen3.8 agent, one run | 28/30 | 26 | 0 | 6/7 | 20/23 |
 | lean triage, first policy (run 3) | 17/30 | 14 | 0 | 4/7 | 10/23 |
 | lean triage, GLM-5.2 primary, first policy | 10/30 | 8 | 0 | 2/7 | 6/23 |
-| **lean triage, final policy (run 9)** | **25/30** | **21** | **0** | **7/7** | 14/23 |
+| **lean triage, final rules (runs 11–12)** | **24–25/30** | **22** | **0** | 6–7/7 | 15–16/23 |
 
-Reading: the lean tool now decides 83% of the corpus with zero false-safes and
-all seven exploitable cases closed as exploitable; its four false positives are
-lexical truths the bench labels non-exploitable (a pseudo-version that already
-contains the fix, a transitive import of `protojson`, a generic method name on
-a package the product really uses). A plain agent still clears more safe
-cases, at the cost of one false-safe per run.
+Reading: with the final rules the lean tool decides 80–83% of the corpus with
+zero false-safes and 22 correct answers in both stability runs; the remaining
+false positives are lexical truths the bench labels non-exploitable (a
+vendored dependency that really calls `protojson.Unmarshal`, a first-party
+`schema.Decoder.Decode` on query parameters). A plain agent still clears more
+safe cases, at the cost of one false-safe per run.

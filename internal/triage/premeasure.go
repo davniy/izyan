@@ -14,6 +14,9 @@ const (
 	preMeasureMaxImports = 6
 	// preMeasureMaxSymbols bounds the symbols measured per package.
 	preMeasureMaxSymbols = 10
+	// preMeasureMaxFixChecks bounds the fixed-release comparisons seeded when
+	// an installed module classifies as affected.
+	preMeasureMaxFixChecks = 4
 	// preMeasureMaxObservations bounds the whole seed list so the prompt and
 	// the verification map stay small.
 	preMeasureMaxObservations = 40
@@ -27,6 +30,8 @@ type preMeasurePackage struct {
 	modulePath string
 	inGraph    bool
 	resolved   bool
+	version    string
+	affected   bool
 	imports    []string
 	symbols    []string
 }
@@ -134,11 +139,15 @@ func preMeasurePackages(env Env, adv *Advisory) []preMeasurePackage {
 			if m, ok := moduleForPackage(graph, pkg); ok && m.Path != "" {
 				plan.modulePath = m.Path
 				plan.inGraph = true
+				plan.version = m.Version
 			}
 		}
 		if plan.modulePath == "" {
 			if mod, ok := sourceModuleForPackage(env.Sources, pkg); ok {
 				plan.modulePath = mod
+				if env.Sources != nil {
+					plan.version = strings.TrimSpace(env.Sources.Versions[mod])
+				}
 			}
 		}
 		if plan.modulePath != "" {
@@ -146,6 +155,7 @@ func preMeasurePackages(env Env, adv *Advisory) []preMeasurePackage {
 				plan.resolved = true
 			}
 		}
+		plan.affected = plan.version != "" && ClassifyVersion(adv, pkg, plan.version) == VersionAffected
 		for _, ip := range p.ImportPaths {
 			if ip = strings.TrimSpace(ip); ip == "" {
 				continue
@@ -173,11 +183,12 @@ func preMeasurePackages(env Env, adv *Advisory) []preMeasurePackage {
 // the most decisive facts survive the observation cap.
 func preMeasureSpecs(packages []preMeasurePackage) []preMeasureSpec {
 	var specs []preMeasureSpec
-	add := func(kind ObservationKind, args map[string]any) {
+	add := func(kind ObservationKind, args map[string]any) bool {
 		if len(specs) >= preMeasureMaxObservations {
-			return
+			return false
 		}
 		specs = append(specs, preMeasureSpec{kind: kind, args: args})
+		return true
 	}
 	scopeFor := func(p preMeasurePackage) Scope {
 		if p.resolved {
@@ -186,11 +197,20 @@ func preMeasureSpecs(packages []preMeasurePackage) []preMeasureSpec {
 		return ScopeVendor
 	}
 
+	fixChecked := map[string]bool{}
+	fixChecks := 0
 	for _, p := range packages {
 		if !p.inGraph {
 			continue
 		}
 		add(KindModules, map[string]any{"path": p.modulePath})
+		if !p.affected || fixChecks >= preMeasureMaxFixChecks || fixChecked[p.modulePath] {
+			continue
+		}
+		if add(KindFixCheck, map[string]any{"module": p.modulePath}) {
+			fixChecked[p.modulePath] = true
+			fixChecks++
+		}
 	}
 	for _, p := range packages {
 		for _, ip := range p.imports {

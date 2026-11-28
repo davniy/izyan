@@ -636,6 +636,108 @@ require (
 	}
 }
 
+func TestExecuteFixCheckIdenticalAndDiffers(t *testing.T) {
+	const modPath = "example.com/demo"
+	installedDir := t.TempDir()
+	fixedDir := t.TempDir()
+	writeLeanTriageFile(t, installedDir, "lib.go", `package demo
+
+func Same() {
+	println("same")
+}
+
+func Changed() {
+	println("old")
+}
+
+type T struct{}
+
+func (T) Run() {
+	println("run")
+}
+`)
+	writeLeanTriageFile(t, fixedDir, "lib.go", `package demo
+
+func Same() {
+	println("same")
+}
+
+func Changed() {
+	println("new")
+}
+
+type T struct{}
+
+func (T) Run() {
+	println("run")
+}
+`)
+	sources := &ModuleSources{
+		Dirs:          map[string]string{modPath: installedDir},
+		Versions:      map[string]string{modPath: "v1.0.0"},
+		FixedDirs:     map[string]string{modPath: fixedDir},
+		FixedVersions: map[string]string{modPath: "v1.1.0"},
+	}
+	env := Env{Sources: sources, Advisory: &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   modPath,
+		Symbols:   []string{"Same", "Changed"},
+	}}}}
+	ctx := context.Background()
+
+	result, hash, err := ExecuteObservation(ctx, env, KindFixCheck, map[string]any{"module": modPath})
+	if err != nil {
+		t.Fatalf("ExecuteObservation: %v", err)
+	}
+	want := "fixcheck example.com/demo installed=v1.0.0 fixed=v1.1.0 status=differs\n" +
+		"example.com/demo: differs (lib.go)"
+	if result != want {
+		t.Fatalf("result = %q, want %q", result, want)
+	}
+	if hash != coreFactsSHA(want) {
+		t.Fatalf("hash = %q", hash)
+	}
+	replayed, err := ReplayObservation(ctx, env, Observation{Kind: KindFixCheck, Args: map[string]any{"module": modPath}})
+	if err != nil || replayed != result {
+		t.Fatalf("replay = %q, %v", replayed, err)
+	}
+
+	// The comparison unit is the package: a fix that lands in a callee of
+	// the listed symbol changes a file, so the package differs even when the
+	// listed symbols' own text did not change. Only a byte-identical package
+	// counts as fixed code.
+	sources.FixedDirs[modPath] = installedDir
+	env.Advisory = &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   modPath,
+		Symbols:   []string{"Same", "T.Run"},
+	}}}
+	result, _, err = ExecuteObservation(ctx, env, KindFixCheck, map[string]any{"module": modPath})
+	if err != nil {
+		t.Fatalf("ExecuteObservation identical: %v", err)
+	}
+	want = "fixcheck example.com/demo installed=v1.0.0 fixed=v1.1.0 status=identical\n" +
+		"example.com/demo: identical (1 files)"
+	if result != want {
+		t.Fatalf("identical result = %q, want %q", result, want)
+	}
+
+	env.Advisory = &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   modPath,
+		Symbols:   []string{"Gone"},
+	}}}
+	result, _, err = ExecuteObservation(ctx, env, KindFixCheck, map[string]any{"module": modPath})
+	if err != nil {
+		t.Fatalf("ExecuteObservation missing symbol: %v", err)
+	}
+	want = "fixcheck example.com/demo installed=v1.0.0 fixed=v1.1.0 status=unknown\n" +
+		"note: advisory names no import path or declared symbol for example.com/demo"
+	if result != want {
+		t.Fatalf("unknown result = %q, want %q", result, want)
+	}
+}
+
 func TestExecuteFetchAllowlistAndReplay(t *testing.T) {
 	var htmlBody atomic.Value
 	htmlBody.Store(`<html><head><style>.x{color:red}</style><script>alert('bad')</script></head><body><b>Hello</b> &amp; <i>world</i></body></html>`)

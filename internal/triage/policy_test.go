@@ -840,6 +840,49 @@ func TestDecideBoundDoesNotBypassImportability(t *testing.T) {
 	}
 }
 
+// A pseudo-version can sit inside an affected semver range while already
+// carrying the fixed code: fixed_code_present plus the module's version is a
+// complete code_not_present form, and the same pair refutes vulnerable.
+func TestDecideCodeNotPresentFixedCodeForm(t *testing.T) {
+	adv := policyAdvisory()
+	fixed := claimOn("f1", RoleDecisive, StatusVerified, CheckFixedCodePresent, Scope("module:example.com/vulnlib"), "example.com/vulnlib")
+	version := claimOn("m1", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
+	version.Want = "v0.3.1-0.20240101000000-abcdefabcdef"
+
+	got := decide(CategoryCodeNotPresent, []Claim{fixed, version}, adv)
+	if !got.Accepted {
+		t.Fatalf("fixed-code form rejected: %+v", got)
+	}
+	if strings.Contains(strings.Join(got.Reasons, " "), "version fact alone") {
+		t.Fatalf("fixed-code form hit the version-only veto: %+v", got)
+	}
+
+	vuln := decide(CategoryVulnerable, []Claim{fixed, version}, adv)
+	if vuln.Accepted {
+		t.Fatalf("vulnerable accepted for a module carrying the fix: %+v", vuln)
+	}
+	if !strings.Contains(strings.Join(vuln.Reasons, " "), "fixed code present in example.com/vulnlib") {
+		t.Fatalf("reasons = %v, want the fixed-code rejection", vuln.Reasons)
+	}
+
+	// A fixed_code_present for a module the advisory does not name cannot
+	// carry the form.
+	unrelated := claimOn("f2", RoleDecisive, StatusVerified, CheckFixedCodePresent, Scope("module:example.org/unrelated"), "example.org/unrelated")
+	got = decide(CategoryCodeNotPresent, []Claim{unrelated, version}, adv)
+	if got.Accepted {
+		t.Fatalf("unrelated module carried the fixed-code form: %+v", got)
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "not a module that provides an advisory package") {
+		t.Fatalf("reasons = %v, want the fixed-code binding rejection", got.Reasons)
+	}
+
+	// The form also composes with the existing absence evidence.
+	absence := claimOn("a1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib/agent")
+	if got := decide(CategoryCodeNotPresent, []Claim{absence, fixed, version}, adv); !got.Accepted {
+		t.Fatalf("absence plus fixed-code form rejected: %+v", got)
+	}
+}
+
 // A dotted symbol bound by advisory text must not double as the import-path
 // absence: the first k8s CVE-2021-3121 close paired a non-importable plugin
 // path with `unmarshal.Generate`, and the symbol satisfied both roles.

@@ -114,6 +114,59 @@ func TestMaterializeAdvisoryModulesOffline(t *testing.T) {
 	}
 }
 
+func TestMaterializeFixedVersions(t *testing.T) {
+	globalRoot := t.TempDir()
+	t.Setenv("GOMODCACHE", globalRoot)
+	resetGoModCache(t)
+
+	const modPath = "example.com/fixedmod"
+	cacheDir := t.TempDir()
+	fixed := "v1.2.0"
+	fixedDir := moduleCacheDir(filepath.Join(cacheDir, "gomod"), modPath, fixed)
+	if fixedDir == "" {
+		t.Fatal("moduleCacheDir returned an empty path")
+	}
+	writeLeanTriageFile(t, fixedDir, "lib.go", "package fixedmod\n\nfunc Gated() {}\n")
+
+	graph := &ModuleGraph{Modules: []Module{{Path: modPath, Version: "v1.0.0"}}}
+	adv := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   modPath,
+		Intervals: []VersionInterval{{Introduced: "0", Fixed: fixed}},
+		Symbols:   []string{"Gated"},
+	}}}
+	sources := &ModuleSources{Dirs: map[string]string{}, Versions: map[string]string{}}
+	MaterializeFixedVersions(context.Background(), t.TempDir(), cacheDir, graph, adv, sources, false, nil)
+	dir, version, ok := sources.FixedDir(modPath)
+	if !ok || dir != fixedDir || version != fixed {
+		t.Fatalf("FixedDir = (%q, %q, %t), want (%q, %q, true)", dir, version, ok, fixedDir, fixed)
+	}
+
+	// A fixed release that is neither in the hermetic cache nor downloadable
+	// offline is logged and left unrecorded; it never fails the run.
+	missingPath := "example.com/nofixmod"
+	missingGraph := &ModuleGraph{Modules: []Module{{Path: missingPath, Version: "v1.0.0"}}}
+	missingAdv := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   missingPath,
+		Intervals: []VersionInterval{{Introduced: "0", Fixed: "v2.0.0"}},
+	}}}
+	missingSources := &ModuleSources{}
+	var logs []string
+	MaterializeFixedVersions(context.Background(), t.TempDir(), cacheDir, missingGraph, missingAdv, missingSources, false, func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	})
+	if _, _, ok := missingSources.FixedDir(missingPath); ok {
+		t.Fatalf("missing fixed source was recorded: %+v", missingSources.FixedDirs)
+	}
+	if len(missingSources.FixedDirs) != 0 {
+		t.Fatalf("missing fixed source populated FixedDirs: %+v", missingSources.FixedDirs)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "fixed module source unavailable") {
+		t.Fatalf("logs = %v, want an unavailable fixed-source skip", logs)
+	}
+}
+
 func TestModuleSourcesNilAndEmpty(t *testing.T) {
 	var nilSources *ModuleSources
 	if _, _, ok := nilSources.Resolve("example.com/dep"); ok {

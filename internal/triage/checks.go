@@ -97,6 +97,9 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 		}
 		return checkTransitiveImport(ctx, env, subject)
 
+	case CheckFixedCodePresent:
+		return checkFixedCodePresent(ctx, env, c, subject)
+
 	case CheckModuleVersion:
 		return checkModuleVersion(env, c, subject)
 
@@ -287,10 +290,10 @@ func occurrenceIsAdvisorySymbol(adv *Advisory, subject string) bool {
 // checkImportScopedOccurrence counts only the occurrences that sit in a file
 // importing the vulnerable package. A generic symbol name such as New or Decode
 // occurs all over a product; only the occurrences inside importers of the
-// advisory package say anything about reachability.
+// package the advisory names for that symbol say anything about reachability.
 func checkImportScopedOccurrence(env Env, subject string, hits []Hit, cov Coverage) (VerifyStatus, string) {
-	exact, prefixes := advisoryImportMatchers(env.Advisory)
-	label := advisoryImportLabel(env.Advisory)
+	exact, prefixes := advisorySymbolImportScope(env.Advisory, subject)
+	label := advisoryImportScopeLabel(exact, prefixes)
 	counts := make(map[string]int, len(hits))
 	for _, h := range hits {
 		counts[h.Path]++
@@ -321,54 +324,163 @@ func checkImportScopedOccurrence(env Env, subject string, hits []Hit, cov Covera
 	return StatusVerified, reason
 }
 
-// advisoryImportMatchers splits the advisory's paths into exact import paths
-// and package prefixes. A file imports vulnerable code when one of its imports
-// equals a path or lives under an advisory package.
+// advisorySymbolImportScope scopes an advisory symbol occurrence to the import
+// paths the advisory lists for the symbol's package. A listed import path is
+// matched exactly: a symbol New in a package whose vulnerable path is
+// sdk/resource must not count in files importing sdk/trace. Only a package
+// with no listed import paths falls back to its path and the packages below
+// it.
+func advisorySymbolImportScope(adv *Advisory, subject string) (exact map[string]bool, prefixes []string) {
+	exact = map[string]bool{}
+	if adv == nil {
+		return exact, nil
+	}
+	subject = strings.TrimSpace(subject)
+	last := lastSegment(subject, ".")
+	// A package path can appear in several merged advisory entries; one entry
+	// listing import paths must narrow the scope for every entry of it.
+	listed := map[string]bool{}
+	for _, p := range adv.GoPackages() {
+		pkg := strings.TrimSpace(p.Package)
+		if pkg == "" {
+			continue
+		}
+		for _, ip := range p.ImportPaths {
+			if strings.TrimSpace(ip) != "" {
+				listed[pkg] = true
+				break
+			}
+		}
+	}
+	matched := map[string]bool{}
+	for _, p := range adv.GoPackages() {
+		if !affectedPackageNamesSymbol(p, subject, last) {
+			continue
+		}
+		if pkg := strings.TrimSpace(p.Package); pkg != "" {
+			matched[pkg] = true
+		}
+		for _, ip := range p.ImportPaths {
+			if ip = strings.TrimSpace(ip); ip != "" {
+				exact[ip] = true
+			}
+		}
+	}
+	for pkg := range matched {
+		if listed[pkg] {
+			for _, p := range adv.GoPackages() {
+				if strings.TrimSpace(p.Package) != pkg {
+					continue
+				}
+				for _, ip := range p.ImportPaths {
+					if ip = strings.TrimSpace(ip); ip != "" {
+						exact[ip] = true
+					}
+				}
+			}
+			continue
+		}
+		exact[pkg] = true
+		prefixes = append(prefixes, pkg)
+	}
+	sort.Strings(prefixes)
+	if len(exact) == 0 {
+		return advisoryImportMatchers(adv)
+	}
+	return exact, prefixes
+}
+
+// affectedPackageNamesSymbol reports whether one advisory entry names subject,
+// either exactly or by its last dot segment.
+func affectedPackageNamesSymbol(p AffectedPackage, subject, last string) bool {
+	for _, sym := range p.Symbols {
+		sym = strings.TrimSpace(sym)
+		if sym == "" {
+			continue
+		}
+		symLast := lastSegment(sym, ".")
+		if sym == subject || symLast == subject || sym == last || symLast == last {
+			return true
+		}
+	}
+	return false
+}
+
+// advisoryImportMatchers splits the advisory's import surface into exact
+// import paths and package prefixes. A package with listed import paths is
+// matched by those paths exactly: a sibling package such as protobuf/proto
+// does not stand in for the vulnerable protobuf/encoding/protojson. A package
+// with no listed import paths falls back to its path and the packages below
+// it.
 func advisoryImportMatchers(adv *Advisory) (exact map[string]bool, prefixes []string) {
 	exact = map[string]bool{}
 	if adv == nil {
 		return exact, nil
 	}
-	for path := range advisoryImportPaths(adv) {
-		exact[path] = true
-	}
-	for path := range advisoryPackagePaths(adv) {
-		exact[path] = true
-	}
-	seen := map[string]bool{}
+	// A package path can appear in several merged advisory entries; one entry
+	// listing import paths must narrow the scope for every entry of it.
+	listed := map[string]bool{}
 	for _, p := range adv.GoPackages() {
 		pkg := strings.TrimSpace(p.Package)
-		if pkg == "" || seen[pkg] {
+		if pkg == "" {
 			continue
 		}
-		seen[pkg] = true
+		for _, ip := range p.ImportPaths {
+			if strings.TrimSpace(ip) != "" {
+				listed[pkg] = true
+				break
+			}
+		}
+	}
+	pkgs := map[string]bool{}
+	for _, p := range adv.GoPackages() {
+		if pkg := strings.TrimSpace(p.Package); pkg != "" {
+			pkgs[pkg] = true
+		}
+		for _, ip := range p.ImportPaths {
+			if ip = strings.TrimSpace(ip); ip != "" {
+				exact[ip] = true
+			}
+		}
+	}
+	for pkg := range pkgs {
+		if listed[pkg] {
+			continue
+		}
+		exact[pkg] = true
 		prefixes = append(prefixes, pkg)
 	}
 	sort.Strings(prefixes)
 	return exact, prefixes
 }
 
-// advisoryImportLabel names the advisory's import surface in a reason.
-func advisoryImportLabel(adv *Advisory) string {
-	exact, prefixes := advisoryImportMatchers(adv)
-	label := make([]string, 0, len(prefixes))
-	seen := map[string]bool{}
+// advisoryImportScopeLabel names the import scope of a reason. A package path
+// that stands for its children is marked as such so a reader sees why a child
+// import counted.
+func advisoryImportScopeLabel(exact map[string]bool, prefixes []string) string {
+	prefixSet := map[string]bool{}
+	parts := make([]string, 0, len(exact)+len(prefixes))
 	for _, p := range prefixes {
-		if !seen[p] {
-			seen[p] = true
-			label = append(label, p)
+		p = strings.TrimSpace(p)
+		if p == "" || prefixSet[p] {
+			continue
 		}
+		prefixSet[p] = true
+		parts = append(parts, p+" and its subpackages")
 	}
-	if len(label) == 0 {
-		for p := range exact {
-			label = append(label, p)
+	var exactPaths []string
+	for p := range exact {
+		if p == "" || prefixSet[p] {
+			continue
 		}
-		sort.Strings(label)
+		exactPaths = append(exactPaths, p)
 	}
-	if len(label) == 0 {
+	sort.Strings(exactPaths)
+	parts = append(parts, exactPaths...)
+	if len(parts) == 0 {
 		return "(no advisory import path)"
 	}
-	return strings.Join(label, ", ")
+	return strings.Join(parts, ", ")
 }
 
 // fileImportsAdvisoryPackage reports whether one snapshot file imports an
@@ -456,6 +568,61 @@ func checkTransitiveImport(ctx context.Context, env Env, subject string) (Verify
 		return StatusUnverified, fmt.Sprintf("scan incomplete: %d files skipped", skipped)
 	}
 	return StatusRefuted, fmt.Sprintf("no file under %s imports an advisory package", subject)
+}
+
+// checkFixedCodePresent compares the vulnerable packages of the module named
+// by subject between the installed version and the first fixed release.
+// Byte-identical packages are a code fact: the installed version already
+// carries the fix, even when its semver lies inside the affected range.
+func checkFixedCodePresent(ctx context.Context, env Env, c *Claim, subject string) (VerifyStatus, string) {
+	if subject == "" {
+		return StatusUnverified, "subject is empty"
+	}
+	if !validModulePath(subject) {
+		return StatusUnverified, fmt.Sprintf("subject %q is not a module path", subject)
+	}
+	if c.Scope != "" && c.Scope != Scope(moduleScopePrefix+subject) {
+		return StatusUnverified, fmt.Sprintf("fixed_code_present scope must be empty or module:%s", subject)
+	}
+	res, err := measureFixCheck(ctx, env, subject)
+	if err != nil {
+		return StatusUnverified, err.Error()
+	}
+	switch res.status {
+	case fixCheckIdentical:
+		return StatusVerified, fmt.Sprintf("installed %s and fixed %s carry byte-identical vulnerable packages (%d): %s",
+			res.installed, res.fixed, len(res.symbols), fixCheckSymbolList(res, func(s fixCheckSymbolResult) bool {
+				return s.status == fixCheckIdentical
+			}))
+	case fixCheckDiffers:
+		differing := 0
+		for _, sym := range res.symbols {
+			if sym.status == fixCheckDiffers {
+				differing++
+			}
+		}
+		return StatusRefuted, fmt.Sprintf("installed %s and fixed %s differ in %d of %d vulnerable packages: %s",
+			res.installed, res.fixed, differing, len(res.symbols), fixCheckSymbolList(res, func(s fixCheckSymbolResult) bool {
+				return s.status == fixCheckDiffers
+			}))
+	default:
+		reason := fmt.Sprintf("fixcheck for %s is unknown", subject)
+		if res.note != "" {
+			reason += ": " + res.note
+		}
+		return StatusUnverified, reason
+	}
+}
+
+// fixCheckSymbolList names the symbols whose comparison status matches keep.
+func fixCheckSymbolList(res fixCheckResult, keep func(fixCheckSymbolResult) bool) string {
+	list := make([]string, 0, len(res.symbols))
+	for _, sym := range res.symbols {
+		if keep(sym) {
+			list = append(list, sym.symbol)
+		}
+	}
+	return strings.Join(list, ", ")
 }
 
 // thirdPartySourceDir finds the readable source of a dependency module or

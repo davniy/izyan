@@ -91,6 +91,12 @@ func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
 				res.Reasons = append(res.Reasons, fmt.Sprintf("%s: subject %s is not named by the advisory",
 					claimLabel(c, i), strings.TrimSpace(c.Subject)))
 			}
+		case CheckFixedCodePresent:
+			if !c.Bound && !moduleVersionBound(strings.TrimSpace(c.Subject), adv) {
+				unbound[i] = true
+				res.Reasons = append(res.Reasons, fmt.Sprintf("%s: subject %s is not a module that provides an advisory package",
+					claimLabel(c, i), strings.TrimSpace(c.Subject)))
+			}
 		}
 	}
 
@@ -148,9 +154,36 @@ func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
 		return s == ScopeFirstParty || s == ScopeAllGo
 	}
 
+	// fixedCodeForm is the third code_not_present form: the advisory symbols of
+	// a module are identical in the installed and the fixed release, and a
+	// module_version claim measures that same module. The fixed_code_present
+	// claim is a code fact, so the version-only veto must not fire.
+	fixedCodeForm := false
+	for _, c := range claims {
+		if !isDecisive(c) || c.Status != StatusVerified || c.Check != CheckFixedCodePresent {
+			continue
+		}
+		subject := strings.TrimSpace(c.Subject)
+		if subject == "" || !moduleVersionBound(subject, adv) {
+			continue
+		}
+		for _, v := range claims {
+			if isDecisive(v) && v.Status == StatusVerified && v.Check == CheckModuleVersion && strings.TrimSpace(v.Subject) == subject {
+				fixedCodeForm = true
+				break
+			}
+		}
+		if fixedCodeForm {
+			break
+		}
+	}
+
 	// A negative category may not rest on a version fact alone: that is the
-	// known false-safe trap.
-	if category.Negative() && res.DecisiveVerified > 0 && !verified(func(c Claim) bool { return !module(c) }) {
+	// known false-safe trap. fixed_code_present is a code fact, not a version
+	// fact, so it lifts the veto for the fixed-code form.
+	if category.Negative() && res.DecisiveVerified > 0 && !verified(func(c Claim) bool {
+		return !module(c) || c.Check == CheckFixedCodePresent
+	}) {
 		res.Reasons = append(res.Reasons, "negative rests on a version fact alone")
 		return res
 	}
@@ -176,19 +209,37 @@ func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
 			res.Reasons = append(res.Reasons,
 				"advisory names Go affected packages; vulnerable requires a verified decisive module_version claim for a present module")
 		}
+		// A module whose advisory symbols are identical to the first fixed
+		// release carries the fix: no vulnerable reading of that module holds.
+		seenFixed := map[string]bool{}
+		for _, c := range claims {
+			if !isDecisive(c) || c.Status != StatusVerified || c.Check != CheckFixedCodePresent {
+				continue
+			}
+			subject := strings.TrimSpace(c.Subject)
+			if subject == "" || seenFixed[subject] || !moduleVersionBound(subject, adv) {
+				continue
+			}
+			for _, v := range claims {
+				if isDecisive(v) && v.Status == StatusVerified && v.Check == CheckModuleVersion && strings.TrimSpace(v.Subject) == subject {
+					seenFixed[subject] = true
+					res.Reasons = append(res.Reasons, "fixed code present in "+subject)
+					break
+				}
+			}
+		}
 
 	case CategoryCodeNotPresent:
-		if !verifiedBound(func(c Claim) bool {
+		absenceOK := verifiedBound(func(c Claim) bool {
 			return c.Check == CheckAbsence && packageScope(c.Scope) && pkgPaths[strings.TrimSpace(c.Subject)]
-		}) {
-			res.Reasons = append(res.Reasons,
-				"code_not_present requires a verified decisive absence of an advisory import path or package path over all_go, vendor or repo")
-		}
-		if !verifiedModule(moduleAbsent) && !verifiedBound(func(c Claim) bool {
+		})
+		moduleGone := verifiedModule(moduleAbsent)
+		symbolGone := verifiedBound(func(c Claim) bool {
 			return c.Check == CheckSymbolAbsent && packageScope(c.Scope)
-		}) {
+		})
+		if !(absenceOK && (moduleGone || symbolGone)) && !fixedCodeForm {
 			res.Reasons = append(res.Reasons,
-				"code_not_present requires a verified decisive module_version with want absent or a symbol_absent over all_go, vendor or repo")
+				"code_not_present requires an absence of an advisory import path or package path over all_go, vendor or repo together with an absent module or symbol, or a fixed_code_present plus a module_version for that same module")
 		}
 
 	case CategoryCodeNotReachable:

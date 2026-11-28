@@ -8,11 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
 )
 
 const (
@@ -84,6 +86,23 @@ func (s *ModuleSources) Resolve(modPath string) (dir, version string, ok bool) {
 	return "", "", false
 }
 
+// FixedDir returns the readable source directory and version of the first
+// fixed release recorded for modPath.
+func (s *ModuleSources) FixedDir(modPath string) (dir, version string, ok bool) {
+	if s == nil {
+		return "", "", false
+	}
+	modPath = strings.TrimSpace(modPath)
+	if modPath == "" {
+		return "", "", false
+	}
+	recorded := strings.TrimSpace(s.FixedDirs[modPath])
+	if recorded == "" || !isSourceDir(recorded) {
+		return "", "", false
+	}
+	return recorded, strings.TrimSpace(s.FixedVersions[modPath]), true
+}
+
 // MaterializeAdvisoryModules finds the source of every advisory Go package
 // that maps to a module in the product graph. It tries the snapshot's vendor
 // tree, the hermetic cache under <cacheDir>/gomod, and the global Go module
@@ -151,6 +170,170 @@ func MaterializeAdvisoryModules(ctx context.Context, repo, cacheDir string, g *M
 		logf("triage: module source unavailable for %s@%s; rerun with --download-modules", m.Path, m.Version)
 	}
 	return sources
+}
+
+// MaterializeFixedVersions finds the source of the first fixed release the
+// advisory names for every affected advisory module in the product graph. The
+// target is the smallest `fixed` semver above the installed version. It uses
+// the hermetic cache first, then the global module cache; with download it may
+// fetch into <cacheDir>/gomod. It never fails: an unavailable fixed release is
+// logged and left unrecorded.
+func MaterializeFixedVersions(ctx context.Context, repo, cacheDir string, g *ModuleGraph, adv *Advisory, src *ModuleSources, download bool, log func(format string, args ...any)) {
+	if g == nil || adv == nil || src == nil {
+		return
+	}
+	logf := func(format string, args ...any) {
+		if log != nil {
+			log(format, args...)
+		}
+	}
+	targets := map[string]string{}
+	for _, p := range adv.GoPackages() {
+		pkg := strings.TrimSpace(p.Package)
+		if pkg == "" {
+			continue
+		}
+		m, ok := advisoryModuleFor(g, pkg)
+		if !ok || m.Path == "" {
+			continue
+		}
+		if ClassifyVersion(adv, pkg, m.Version) != VersionAffected {
+			continue
+		}
+		fixed := fixedReleaseFor(adv, g, m.Path, m.Version)
+		if fixed == "" {
+			continue
+		}
+		if prev, found := targets[m.Path]; !found || semver.Compare(fixed, prev) < 0 {
+			targets[m.Path] = fixed
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	modules := make([]string, 0, len(targets))
+	for module := range targets {
+		modules = append(modules, module)
+	}
+	sort.Strings(modules)
+	for _, module := range modules {
+		fixed := targets[module]
+		if _, _, ok := src.FixedDir(module); ok {
+			continue
+		}
+		var dir string
+		if cacheDir != "" {
+			if candidate := moduleCacheDir(filepath.Join(cacheDir, "gomod"), module, fixed); candidate != "" && isSourceDir(candidate) {
+				dir = candidate
+			}
+		}
+		if dir == "" {
+			if candidate := moduleCacheDir(GoModCache(), module, fixed); candidate != "" && isSourceDir(candidate) {
+				dir = candidate
+			}
+		}
+		if dir == "" && download && cacheDir != "" {
+			downloaded, err := downloadModule(ctx, cacheDir, module, fixed)
+			if err != nil {
+				logf("triage: fixed module source unavailable for %s@%s: %v", module, fixed, err)
+				continue
+			}
+			dir = downloaded
+		}
+		if dir == "" {
+			logf("triage: fixed module source unavailable for %s@%s; rerun with --download-modules", module, fixed)
+			continue
+		}
+		if src.FixedDirs == nil {
+			src.FixedDirs = map[string]string{}
+		}
+		if src.FixedVersions == nil {
+			src.FixedVersions = map[string]string{}
+		}
+		src.FixedDirs[module] = dir
+		src.FixedVersions[module] = fixed
+	}
+}
+
+// fixedReleaseFor returns the smallest `fixed` semver above installed across
+// the advisory entries provided by module. Only an entry that classifies the
+// installed version as affected contributes: without that fact there is no
+// "first fixed release after this version".
+func fixedReleaseFor(adv *Advisory, g *ModuleGraph, module, installed string) string {
+	installedV := semverVersion(installed)
+	if adv == nil || installedV == "" {
+		return ""
+	}
+	best := ""
+	for _, p := range adv.GoPackages() {
+		if !affectedPackageProvidedBy(p, g, module) {
+			continue
+		}
+		pkg := strings.TrimSpace(p.Package)
+		if pkg == "" {
+			continue
+		}
+		if ClassifyVersion(adv, pkg, installed) != VersionAffected {
+			continue
+		}
+		for _, iv := range p.Intervals {
+			fixed := semverVersion(iv.Fixed)
+			if fixed == "" || semver.Compare(fixed, installedV) <= 0 {
+				continue
+			}
+			if best == "" || semver.Compare(fixed, best) < 0 {
+				best = fixed
+			}
+		}
+	}
+	return best
+}
+
+// affectedPackageProvidedBy reports whether an advisory Go entry names module
+// itself or a package inside it.
+func affectedPackageProvidedBy(p AffectedPackage, g *ModuleGraph, module string) bool {
+	if module == "" {
+		return false
+	}
+	keys := make([]string, 0, 1+len(p.ImportPaths))
+	keys = append(keys, strings.TrimSpace(p.Package))
+	for _, ip := range p.ImportPaths {
+		keys = append(keys, strings.TrimSpace(ip))
+	}
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		// The module graph resolves a package path to the longest module that
+		// provides it, which keeps a nested module distinct from its parent.
+		if m, ok := advisoryModuleFor(g, key); ok {
+			if m.Path == module {
+				return true
+			}
+			continue
+		}
+		if key == module || strings.HasPrefix(key, module+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// semverVersion returns v with a leading "v" when it is valid semantic-version
+// syntax. Build metadata such as +incompatible is preserved: the module cache
+// and go mod download need the exact Go version spelling.
+func semverVersion(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	if !strings.HasPrefix(v, "v") {
+		v = "v" + v
+	}
+	if !semver.IsValid(v) {
+		return ""
+	}
+	return v
 }
 
 // advisoryModuleFor resolves an advisory package (possibly a subpackage) to

@@ -121,6 +121,9 @@ func observationSupportsAdvisory(env Env, c Claim, o Observation) bool {
 		}
 		return obsStringArg(o.Args, "scope") == string(ScopeVendor) &&
 			advisoryImportPaths(env.Advisory)[subject]
+	case CheckFixedCodePresent:
+		return o.Kind == KindFixCheck &&
+			strings.TrimSpace(obsStringArg(o.Args, "module")) == strings.TrimSpace(c.Subject)
 	case CheckModuleVersion:
 		return o.Kind == KindModules && obsStringArg(o.Args, "path") == c.Subject
 	case CheckQuote:

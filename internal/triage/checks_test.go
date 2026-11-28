@@ -476,6 +476,201 @@ func Use() {
 	}
 }
 
+func TestOccurrenceScopedByAdvisoryImportPaths(t *testing.T) {
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "child.go", `package product
+
+import "example.com/vulnlib/agent/trace"
+
+func Trace() {
+	New()
+}
+`)
+	writeLeanTriageFile(t, repo, "direct.go", `package product
+
+import "example.com/vulnlib/agent"
+
+func Agent() {
+	New()
+}
+`)
+	adv := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     "example.com/vulnlib",
+		ImportPaths: []string{"example.com/vulnlib/agent"},
+		Symbols:     []string{"New"},
+	}}}
+	env := Env{Repo: repo, Advisory: adv}
+	ctx := context.Background()
+
+	status, reason := CheckClaim(ctx, env, &Claim{Check: CheckOccurrence, Subject: "New", Scope: ScopeFirstParty})
+	if status != StatusVerified {
+		t.Fatalf("scoped occurrence = %s (%q), want VERIFIED", status, reason)
+	}
+	if !strings.Contains(reason, "1 of 2 occurrences are in files importing example.com/vulnlib/agent") {
+		t.Fatalf("reason = %q, want only the exact-import-path file counted", reason)
+	}
+
+	// A file importing only a child of the advisory package does not count
+	// when the advisory lists exact import paths.
+	writeLeanTriageFile(t, repo, "direct.go", `package product
+
+func Agent() {
+	New()
+}
+`)
+	status, reason = CheckClaim(ctx, env, &Claim{Check: CheckOccurrence, Subject: "New", Scope: ScopeFirstParty})
+	if status != StatusRefuted {
+		t.Fatalf("child-import occurrence = %s (%q), want REFUTED", status, reason)
+	}
+
+	// Without import paths the advisory package path stands for its children.
+	env.Advisory = &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   "example.com/vulnlib",
+		Symbols:   []string{"New"},
+	}}}
+	status, reason = CheckClaim(ctx, env, &Claim{Check: CheckOccurrence, Subject: "New", Scope: ScopeFirstParty})
+	if status != StatusVerified {
+		t.Fatalf("package-scoped occurrence = %s (%q), want VERIFIED", status, reason)
+	}
+	if !strings.Contains(reason, "example.com/vulnlib and its subpackages") {
+		t.Fatalf("reason = %q, want the package-path scope named", reason)
+	}
+}
+
+func TestCheckTransitiveImportExactImportPathOnly(t *testing.T) {
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+
+require example.com/tool v1.0.0
+`)
+	writeLeanTriageFile(t, repo, "vendor/modules.txt", `# example.com/tool v1.0.0
+## explicit; go 1.22
+example.com/tool
+`)
+	writeLeanTriageFile(t, repo, "vendor/example.com/tool/tool.go", `package tool
+
+import "example.com/vulnlib/proto"
+
+func Use() {
+	proto.Encode()
+}
+`)
+	env := Env{Repo: repo, Advisory: &Advisory{Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     "example.com/vulnlib",
+		ImportPaths: []string{"example.com/vulnlib/encoding/protojson"},
+	}}}}
+	ctx := context.Background()
+
+	status, reason := CheckClaim(ctx, env, &Claim{Check: CheckTransitiveImport, Subject: "example.com/tool"})
+	if status != StatusRefuted {
+		t.Fatalf("sibling-package import = %s (%q), want REFUTED when import paths are listed", status, reason)
+	}
+
+	// An advisory without import paths falls back to the package path and its
+	// children, so the same import now verifies.
+	env.Advisory = &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   "example.com/vulnlib",
+	}}}
+	status, reason = CheckClaim(ctx, env, &Claim{Check: CheckTransitiveImport, Subject: "example.com/tool"})
+	if status != StatusVerified {
+		t.Fatalf("child-package import = %s (%q), want VERIFIED without import paths", status, reason)
+	}
+	if !strings.Contains(reason, "imports example.com/vulnlib/proto") {
+		t.Fatalf("reason = %q, want the imported package named", reason)
+	}
+}
+
+func TestCheckFixedCodePresent(t *testing.T) {
+	const modPath = "example.com/vulnlib"
+	installedDir := t.TempDir()
+	fixedDir := t.TempDir()
+	writeLeanTriageFile(t, installedDir, "lib.go", `package vulnlib
+
+func Gated() {
+	old()
+}
+
+func Old() {}
+`)
+	writeLeanTriageFile(t, fixedDir, "lib.go", `package vulnlib
+
+func Gated() {
+	old()
+}
+
+func Old() {}
+`)
+	sources := &ModuleSources{
+		Dirs:          map[string]string{modPath: installedDir},
+		Versions:      map[string]string{modPath: "v1.0.0"},
+		FixedDirs:     map[string]string{modPath: fixedDir},
+		FixedVersions: map[string]string{modPath: "v1.2.0"},
+	}
+	adv := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   modPath,
+		Intervals: []VersionInterval{{Introduced: "0", Fixed: "v1.2.0"}},
+		Symbols:   []string{"Gated"},
+	}}}
+	env := Env{Repo: t.TempDir(), Sources: sources, Advisory: adv}
+	ctx := context.Background()
+
+	claim := Claim{Check: CheckFixedCodePresent, Subject: modPath}
+	status, reason := CheckClaim(ctx, env, &claim)
+	if status != StatusVerified {
+		t.Fatalf("identical fixed code = %s (%q), want VERIFIED", status, reason)
+	}
+	for _, want := range []string{"identical", "example.com/vulnlib", "v1.0.0", "v1.2.0"} {
+		if !strings.Contains(reason, want) {
+			t.Fatalf("reason = %q, want %q", reason, want)
+		}
+	}
+
+	claim.Scope = Scope("module:" + modPath)
+	if status, reason = CheckClaim(ctx, env, &claim); status != StatusVerified {
+		t.Fatalf("module-scoped fixed code = %s (%q), want VERIFIED", status, reason)
+	}
+
+	writeLeanTriageFile(t, fixedDir, "lib.go", `package vulnlib
+
+func Gated() {
+	next()
+}
+`)
+	claim.Scope = ""
+	status, reason = CheckClaim(ctx, env, &claim)
+	if status != StatusRefuted {
+		t.Fatalf("changed fixed code = %s (%q), want REFUTED", status, reason)
+	}
+	if !strings.Contains(reason, "differ") || !strings.Contains(reason, "example.com/vulnlib") {
+		t.Fatalf("reason = %q, want the differing package named", reason)
+	}
+
+	writeLeanTriageFile(t, fixedDir, "lib.go", `package vulnlib
+
+func New() {}
+`)
+	status, reason = CheckClaim(ctx, env, &claim)
+	// A fixed release whose package lost the installed files is not the same
+	// code: the package differs, which refutes fixed presence rather than
+	// leaving it unknown.
+	if status != StatusRefuted || !strings.Contains(reason, "differ") {
+		t.Fatalf("package missing from the fixed release = %s (%q), want REFUTED with the differing package", status, reason)
+	}
+
+	claim.Scope = ScopeVendor
+	status, reason = CheckClaim(ctx, env, &claim)
+	if status != StatusUnverified || !strings.Contains(reason, "scope must be empty or module:") {
+		t.Fatalf("wrong scope = %s (%q), want UNVERIFIED with the scope rule", status, reason)
+	}
+}
+
 func TestCheckSymbolLiveAndNotLive(t *testing.T) {
 	repo := t.TempDir()
 	modDir := t.TempDir()

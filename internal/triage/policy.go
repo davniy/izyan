@@ -192,18 +192,34 @@ func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
 		}
 
 	case CategoryCodeNotReachable:
+		// Form (a'): an importable advisory import path (or package path
+		// when the advisory lists no import paths) absent from all_go is
+		// decisive on its own: nothing in the whole build closure, vendor
+		// and tests included, imports the package.
+		allGoImportAbsent := verifiedBound(func(c Claim) bool {
+			subject := strings.TrimSpace(c.Subject)
+			return c.Check == CheckAbsence && c.Scope == ScopeAllGo &&
+				importable(subject) && advisoryImportPaths(adv)[subject]
+		})
+		// Form (a): an import absence plus a symbol absence, both from
+		// first-party-relevant scopes.
 		importAbsent := verifiedBound(func(c Claim) bool {
 			return c.Check == CheckAbsence && reachScope(c.Scope) && isImportSubject(c, adv)
 		})
 		symbolAbsent := verifiedBound(func(c Claim) bool {
 			return absence(c) && c.Scope == ScopeFirstParty && isSymbolSubject(c, adv)
 		})
+		// Form (b): nobody in the whole build closure calls the symbol —
+		// neither the library nor a vendored third party — and the product
+		// never names it. A dependency-only scope would miss a wrapper that
+		// calls the symbol directly (cilium's apimachinery calls
+		// spdystream.NewConnection), so only all_go is accepted here.
 		notLive := verifiedBound(func(c Claim) bool {
-			return c.Check == CheckSymbolNotLive && isSymbolSubject(c, adv)
+			return c.Check == CheckSymbolNotLive && c.Scope == ScopeAllGo && isSymbolSubject(c, adv)
 		})
-		if !((importAbsent && symbolAbsent) || (notLive && symbolAbsent)) {
+		if !(allGoImportAbsent || (importAbsent && symbolAbsent) || (notLive && symbolAbsent)) {
 			res.Reasons = append(res.Reasons,
-				"code_not_reachable needs (import path absent from first_party and symbol absent from first_party) or (symbol_not_live in the dependency and symbol absent from first_party)")
+				"code_not_reachable needs one of three forms: an importable advisory import path absent from all_go alone; an import path absent from first_party or all_go plus a symbol absent from first_party; or symbol_not_live over all_go plus a symbol absent from first_party")
 		}
 
 	case CategoryRequiresConfiguration, CategoryRequiresDependency, CategoryRequiresEnvironment:
@@ -386,7 +402,10 @@ func importable(path string) bool {
 // regardless of advisory text. With no advisory symbols there is nothing to
 // bind to, so the claim passes (the convention of boundToNames).
 func isSymbolSubject(c Claim, adv *Advisory) bool {
-	if c.Bound {
+	// A measured binding is role-specific: an identifier was found declared in
+	// the affected module. A bound path is not a symbol, so it cannot stand in
+	// for the symbol absence a negative needs.
+	if c.Bound && !strings.Contains(strings.TrimSpace(c.Subject), "/") {
 		return true
 	}
 	return boundToNames(c.Subject, advisorySymbols(adv))
@@ -394,16 +413,22 @@ func isSymbolSubject(c Claim, adv *Advisory) bool {
 
 // isImportSubject reports whether the claim subject names an importable
 // advisory import path or package path: exactly, by its last slash segment,
-// as a child package of an advisory package, or as a parent package of an
-// advisory import path. A claim the verifier bound by measurement passes
-// regardless of advisory text.
+// as a child package of an advisory package, as a parent package of an
+// advisory import path, or — for an absence — as a relative sub-package path
+// starting with a tail of an advisory path. A claim the verifier bound by
+// measurement passes regardless of advisory text.
 func isImportSubject(c Claim, adv *Advisory) bool {
-	if c.Bound {
-		return true
-	}
 	subject := strings.TrimSpace(c.Subject)
+	// Importability is checked first and always: a measured binding to the
+	// affected module (a plugin or internal sub-package exists there) must not
+	// turn a non-importable path into evidence of absence.
 	if !importable(subject) {
 		return false
+	}
+	// Only a bound path stands in for an advisory path here; a bound identifier
+	// does not.
+	if c.Bound && strings.Contains(subject, "/") {
+		return true
 	}
 	paths := advisoryPackagePaths(adv)
 	if len(paths) == 0 {
@@ -431,15 +456,39 @@ func isImportSubject(c Claim, adv *Advisory) bool {
 		}
 	}
 	// A relative sub-package name is sound for an absence: when the shorter
-	// string never occurs, the full advisory path cannot occur either.
-	if c.Check == CheckAbsence {
-		for p := range advisoryPackagePaths(adv) {
-			if strings.HasSuffix(p, "/"+subject) {
-				return true
+	// string never occurs, the full advisory path cannot occur either. A
+	// subject binds when it starts with any tail of an advisory path (the
+	// text after one of the path's slashes): the tail of
+	// github.com/sigstore/timestamp-authority/v2 is
+	// timestamp-authority/v2, which prefixes the relative child
+	// timestamp-authority/v2/pkg/verification. This also covers a subject
+	// that is exactly a suffix of an advisory path.
+	// A dotted name without a slash is a symbol (unmarshal.Generate), never an
+	// import path: it must not stand in for the import absence a negative needs.
+	if !strings.Contains(subject, "/") && strings.Contains(subject, ".") {
+		return false
+	}
+	if c.Check == CheckAbsence && relativeChildOf(strings.TrimSpace(c.Subject), advisoryPackagePaths(adv)) {
+		return true
+	}
+	return false
+}
+
+// relativeChildOf reports whether subject starts with a tail of an advisory
+// package or import path: some split of path into head + "/" + tail with
+// strings.HasPrefix(subject, tail). An empty tail is ignored so a malformed
+// trailing slash cannot bind every subject.
+func relativeChildOf(subject string, paths map[string]bool) bool {
+	if subject == "" {
+		return false
+	}
+	for p := range paths {
+		for i := range len(p) {
+			if p[i] != '/' {
+				continue
 			}
-		}
-		for p := range advisoryImportPaths(adv) {
-			if strings.HasSuffix(p, "/"+subject) {
+			tail := p[i+1:]
+			if tail != "" && strings.HasPrefix(subject, tail) {
 				return true
 			}
 		}

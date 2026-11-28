@@ -22,11 +22,13 @@ const (
 	advisoryMaxRefs     = 50
 	advisoryMaxAffected = 50
 	advisoryMaxAliases  = 2
+	advisoryMaxRelated  = 8
 	advisoryMaxBody     = 8 << 20
 
-	// advisoryCacheSuffix invalidates caches written with the old flat
-	// introduced/fixed slices: intervals travel together now.
-	advisoryCacheSuffix = ".v2.json"
+	// advisoryCacheSuffix invalidates caches written before related
+	// advisories were merged: a v3 cache records Advisory.Related and the
+	// source id of every affected entry.
+	advisoryCacheSuffix = ".v3.json"
 )
 
 // goAliasPattern is the Go vulnerability database identifier form.
@@ -36,6 +38,7 @@ var goAliasPattern = regexp.MustCompile(`^GO-\d{4}-\d+$`)
 type osvDocument struct {
 	ID         string         `json:"id"`
 	Aliases    []string       `json:"aliases"`
+	Related    []string       `json:"related"`
 	Summary    string         `json:"summary"`
 	Details    string         `json:"details"`
 	Affected   []osvAffected  `json:"affected"`
@@ -79,11 +82,19 @@ type osvReference struct {
 	URL  string `json:"url"`
 }
 
+// advisoryDocument pairs a fetched OSV record with the id that contributed
+// it, so every affected entry can name its source.
+type advisoryDocument struct {
+	source string
+	doc    *osvDocument
+}
+
 // LoadAdvisory resolves a CVE, GHSA or GO identifier through the OSV API and
-// merges the aliases that carry Go-ecosystem facts. The normalized document is
-// cached at <cacheDir>/advisory/<id>.v2.json; an empty cacheDir disables
-// caching. The v2 suffix invalidates caches written with the old flat
-// introduced/fixed slices.
+// merges the aliases and related advisories that carry Go-ecosystem facts.
+// The normalized document is cached at <cacheDir>/advisory/<id>.v3.json; an
+// empty cacheDir disables caching. The v3 suffix invalidates caches written
+// before related advisories were merged and affected entries carried their
+// source id.
 func LoadAdvisory(ctx context.Context, hc *http.Client, id, cacheDir string) (*Advisory, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -113,7 +124,8 @@ func LoadAdvisory(ctx context.Context, hc *http.Client, id, cacheDir string) (*A
 	if err != nil {
 		return nil, err
 	}
-	docs := []*osvDocument{primary}
+	docs := []advisoryDocument{{source: id, doc: primary}}
+	merged := map[string]bool{id: true, primary.ID: true}
 	seen := map[string]bool{id: true, primary.ID: true}
 	attempts := 0
 	for _, alias := range aliasCandidates(primary) {
@@ -129,10 +141,38 @@ func LoadAdvisory(ctx context.Context, hc *http.Client, id, cacheDir string) (*A
 		if err != nil {
 			continue
 		}
-		docs = append(docs, doc)
+		docs = append(docs, advisoryDocument{source: alias, doc: doc})
+		merged[alias] = true
+		if doc.ID != "" {
+			merged[doc.ID] = true
+		}
 	}
 
-	adv := mergeAdvisories(id, docs)
+	// The requested record may only name a Go advisory as related: merge the
+	// Go facts of those records so a CVE that lists one ecosystem still binds
+	// its Go modules.
+	relatedDocs := make([]advisoryDocument, 0, advisoryMaxRelated)
+	attempts = 0
+	for _, relatedID := range relatedCandidates(primary) {
+		if attempts >= advisoryMaxRelated {
+			break
+		}
+		if merged[relatedID] {
+			continue
+		}
+		merged[relatedID] = true
+		attempts++
+		doc, err := fetchOSVDocument(ctx, hc, relatedID)
+		if err != nil {
+			continue
+		}
+		relatedDocs = append(relatedDocs, advisoryDocument{source: relatedID, doc: doc})
+		if doc.ID != "" {
+			merged[doc.ID] = true
+		}
+	}
+
+	adv := mergeAdvisories(id, docs, relatedDocs)
 	if adv.ID != id {
 		adv.Aliases = appendUniqueString(adv.Aliases, id)
 	}
@@ -201,12 +241,59 @@ func aliasCandidates(doc *osvDocument) []string {
 	return append(goAliases, ghsaAliases...)
 }
 
-func mergeAdvisories(requested string, docs []*osvDocument) *Advisory {
+// relatedCandidates lists the related ids that can contribute Go facts, Go
+// vulnerability ids first, deduplicated.
+func relatedCandidates(doc *osvDocument) []string {
+	var goIDs, ghsaIDs []string
+	seen := map[string]bool{}
+	for _, id := range doc.Related {
+		id = strings.TrimSpace(id)
+		if id == "" || id == doc.ID || seen[id] {
+			continue
+		}
+		seen[id] = true
+		switch {
+		case goAliasPattern.MatchString(id):
+			goIDs = append(goIDs, id)
+		case strings.HasPrefix(id, "GHSA-"):
+			ghsaIDs = append(ghsaIDs, id)
+		}
+	}
+	return append(goIDs, ghsaIDs...)
+}
+
+func mergeAdvisories(requested string, docs, related []advisoryDocument) *Advisory {
 	adv := &Advisory{ID: requested}
 	aliasSeen := map[string]bool{}
 	refSeen := map[string]bool{}
 	affectedIndex := map[string]int{}
-	for i, doc := range docs {
+	mergeAffected := func(d advisoryDocument) {
+		if d.doc == nil {
+			return
+		}
+		source := d.source
+		if source == "" {
+			source = d.doc.ID
+		}
+		for _, a := range d.doc.Affected {
+			p, ok := affectedFromOSV(a)
+			if !ok {
+				continue
+			}
+			key := affectedKey(p)
+			if idx, dup := affectedIndex[key]; dup {
+				adv.Affected[idx].Versions = appendUniqueString(adv.Affected[idx].Versions, p.Versions...)
+				adv.Affected[idx].Symbols = appendUniqueString(adv.Affected[idx].Symbols, p.Symbols...)
+				adv.Affected[idx].ImportPaths = appendUniqueString(adv.Affected[idx].ImportPaths, p.ImportPaths...)
+				continue
+			}
+			p.Source = source
+			affectedIndex[key] = len(adv.Affected)
+			adv.Affected = append(adv.Affected, p)
+		}
+	}
+	for i, d := range docs {
+		doc := d.doc
 		if doc == nil {
 			continue
 		}
@@ -231,21 +318,7 @@ func mergeAdvisories(requested string, docs []*osvDocument) *Advisory {
 			aliasSeen[doc.ID] = true
 			adv.Aliases = append(adv.Aliases, doc.ID)
 		}
-		for _, a := range doc.Affected {
-			p, ok := affectedFromOSV(a)
-			if !ok {
-				continue
-			}
-			key := affectedKey(p)
-			if idx, dup := affectedIndex[key]; dup {
-				adv.Affected[idx].Versions = appendUniqueString(adv.Affected[idx].Versions, p.Versions...)
-				adv.Affected[idx].Symbols = appendUniqueString(adv.Affected[idx].Symbols, p.Symbols...)
-				adv.Affected[idx].ImportPaths = appendUniqueString(adv.Affected[idx].ImportPaths, p.ImportPaths...)
-				continue
-			}
-			affectedIndex[key] = len(adv.Affected)
-			adv.Affected = append(adv.Affected, p)
-		}
+		mergeAffected(d)
 		for _, ref := range doc.References {
 			ref.URL = strings.TrimSpace(ref.URL)
 			if ref.URL == "" || refSeen[ref.URL] || len(adv.References) >= advisoryMaxRefs {
@@ -253,6 +326,12 @@ func mergeAdvisories(requested string, docs []*osvDocument) *Advisory {
 			}
 			refSeen[ref.URL] = true
 			adv.References = append(adv.References, AdvisoryReference{Type: ref.Type, URL: ref.URL})
+		}
+	}
+	for _, d := range related {
+		mergeAffected(d)
+		if d.source != "" {
+			adv.Related = appendUniqueString(adv.Related, d.source)
 		}
 	}
 	if len(adv.Affected) > advisoryMaxAffected {

@@ -3,6 +3,7 @@ package triage
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,8 +14,13 @@ import (
 // CheckClaim; a failed replay makes it UNVERIFIED, never REFUTED. A claim also
 // needs at least one cited observation that actually measured its subject:
 // evidence for some other fact never supports this claim.
+//
+// It is safe for concurrent use: every call builds its own declaration binder
+// and memo maps, CheckClaim keeps no package-level cache, and the shared Env,
+// Advisory and ModuleSources values are read-only. Callers must not mutate the
+// observations map while a verification reads it.
 func VerifyClaims(ctx context.Context, env Env, claims []Claim, obs map[string]Observation) []Claim {
-	binder := &declarationBinder{env: env, memo: map[string]bool{}}
+	binder := &declarationBinder{env: env, memo: map[string]bool{}, pkgMemo: map[string]bool{}}
 	out := make([]Claim, 0, len(claims))
 	for _, claim := range claims {
 		c := claim
@@ -144,6 +150,11 @@ type declarationBinder struct {
 	scopes []Scope
 	loaded bool
 	memo   map[string]bool
+	// pkgMemo caches the source-layout binding of relative sub-package
+	// names; moduleDirs holds the readable source roots it measures.
+	pkgMemo    map[string]bool
+	moduleDirs []string
+	dirsLoaded bool
 }
 
 func (b *declarationBinder) bind(ctx context.Context, c *Claim) {
@@ -192,8 +203,125 @@ func (b *declarationBinder) bind(ctx context.Context, c *Claim) {
 			break
 		}
 	}
+	if !bound && c.Check == CheckAbsence {
+		bound = b.bindPackageSource(ctx, subject)
+	}
 	b.memo[subject] = bound
 	c.Bound = bound
+}
+
+// bindPackageSource ties a relative sub-package subject to the advisory by
+// source layout: a directory with that path under an affected module's own
+// source names a real sub-package of the affected code even when the advisory
+// text stops at the module root. Absence claims only, and only for path-like
+// subjects: when the shorter string never occurs, the full path cannot occur
+// either, so the absence still measures the advisory's component.
+func (b *declarationBinder) bindPackageSource(ctx context.Context, subject string) bool {
+	if !strings.Contains(subject, "/") || !importable(subject) || !validModulePath(subject) {
+		return false
+	}
+	if bound, ok := b.pkgMemo[subject]; ok {
+		return bound
+	}
+	if !b.dirsLoaded {
+		b.moduleDirs = advisorySourceDirs(b.env)
+		b.dirsLoaded = true
+	}
+	bound := false
+	for _, dir := range b.moduleDirs {
+		if ctx.Err() != nil {
+			break
+		}
+		if isSourceDir(filepath.Join(dir, filepath.FromSlash(subject))) {
+			bound = true
+			break
+		}
+		if dirHasSuffixPath(ctx, dir, subject) {
+			bound = true
+			break
+		}
+	}
+	b.pkgMemo[subject] = bound
+	return bound
+}
+
+// advisorySourceDirs lists the readable source roots of the modules the
+// advisory names, either by an affected package or by an import path.
+func advisorySourceDirs(env Env) []string {
+	adv := env.Advisory
+	if adv == nil || env.Sources == nil {
+		return nil
+	}
+	graph, _ := LoadModuleGraph(env.Repo)
+	seen := map[string]bool{}
+	var dirs []string
+	add := func(modPath string) {
+		if modPath == "" || seen[modPath] {
+			return
+		}
+		seen[modPath] = true
+		if dir, _, ok := env.Sources.Resolve(modPath); ok {
+			dirs = append(dirs, dir)
+		}
+	}
+	for _, p := range adv.GoPackages() {
+		keys := []string{strings.TrimSpace(p.Package)}
+		for _, ip := range p.ImportPaths {
+			keys = append(keys, strings.TrimSpace(ip))
+		}
+		for _, key := range keys {
+			if key == "" {
+				continue
+			}
+			if mod, ok := advisoryModuleFor(graph, key); ok {
+				add(mod.Path)
+				continue
+			}
+			add(sourceModulePath(env.Sources, key))
+		}
+	}
+	return dirs
+}
+
+// maxSourceBindWalk bounds the suffix walk: binding must never turn one claim
+// into an unbounded scan of a large dependency tree.
+const maxSourceBindWalk = 20000
+
+// dirHasSuffixPath reports whether root holds a directory whose relative path
+// ends with /subject, at a path-segment boundary, and stops the walk as soon
+// as one is found or the walk budget is spent.
+func dirHasSuffixPath(ctx context.Context, root, subject string) bool {
+	suffix := "/" + subject
+	seen := 0
+	found := false
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if seen%64 == 0 {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+		}
+		seen++
+		if seen > maxSourceBindWalk {
+			return filepath.SkipAll
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if rel != "." && strings.HasSuffix("/"+rel, suffix) {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
 }
 
 // advisoryDeclarationScopes lists the dependency source scopes binding may

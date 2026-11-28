@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/davniy/izyan/internal/triage"
@@ -23,6 +24,8 @@ func runTriage(args []string) error {
 	ticket := fs.String("ticket", "", "ticket text file (optional context)")
 	out := fs.String("out", "", "output directory (decision.json, decision.md, vex.json)")
 	model := fs.String("model", "", "model override (default LLM_BUILD_MODEL)")
+	var fallbackModels fallbackModelList
+	fs.Var(&fallbackModels, "fallback-model", "second investigator model used when the primary abstains (repeatable)")
 	llmEnv := fs.String("llm-env", "", "dotenv file with LLM_* variables")
 	maxTools := fs.Int("max-tool-calls", 24, "tool-call budget")
 	timeout := fs.Duration("timeout", 10*time.Minute, "per-case deadline")
@@ -38,6 +41,10 @@ func runTriage(args []string) error {
 		*cacheDir = filepath.Join(*out, "cache")
 	}
 	completer, usedModel, err := triageCompleter(*llmEnv, *model)
+	if err != nil {
+		return err
+	}
+	fallbacks, err := triageFallbackSpecs(fallbackModels)
 	if err != nil {
 		return err
 	}
@@ -65,6 +72,7 @@ func runTriage(args []string) error {
 		MaxToolCalls:    *maxTools,
 		Timeout:         *timeout,
 		DownloadModules: *downloadModules,
+		Fallbacks:       fallbacks,
 		Log:             func(format string, a ...any) { fmt.Fprintf(os.Stderr, format+"\n", a...) },
 	})
 	if err != nil {
@@ -90,6 +98,8 @@ func runTriageBench(args []string) error {
 	caseGlob := fs.String("case", "", "task id filter (glob or substring)")
 	workers := fs.Int("workers", 4, "parallel cases")
 	model := fs.String("model", "", "model override (default LLM_BUILD_MODEL)")
+	var fallbackModels fallbackModelList
+	fs.Var(&fallbackModels, "fallback-model", "second investigator model used when the primary abstains (repeatable)")
 	llmEnv := fs.String("llm-env", "", "dotenv file with LLM_* variables")
 	timeout := fs.Duration("timeout", 15*time.Minute, "per-case deadline")
 	cacheDir := fs.String("cache-dir", "", "advisory and fetch cache (default <out>/cache)")
@@ -107,6 +117,10 @@ func runTriageBench(args []string) error {
 	if err != nil {
 		return err
 	}
+	fallbacks, err := triageFallbackSpecs(fallbackModels)
+	if err != nil {
+		return err
+	}
 	summary, err := triage.RunBench(context.Background(), triage.BenchConfig{
 		TasksPath:       *tasks,
 		ReposDir:        *repos,
@@ -119,6 +133,7 @@ func runTriageBench(args []string) error {
 		DownloadModules: *downloadModules,
 		HTTP:            &http.Client{Timeout: 30 * time.Second},
 		Completer:       completer,
+		Fallbacks:       fallbacks,
 		Log:             func(format string, a ...any) { fmt.Fprintf(os.Stderr, format+"\n", a...) },
 	})
 	if err != nil {
@@ -145,4 +160,33 @@ func triageCompleter(llmEnv, model string) (triage.Completer, string, error) {
 		return nil, "", fmt.Errorf("%w (set LLM_BASE_URL and LLM_BUILD_MODEL or LLM_ANALYZE_MODEL, or pass --llm-env)", err)
 	}
 	return triage.NewLLMCompleter(cfg), cfg.Model, nil
+}
+
+// fallbackModelList collects repeated --fallback-model values in flag order.
+type fallbackModelList []string
+
+func (m *fallbackModelList) String() string { return strings.Join(*m, ",") }
+
+func (m *fallbackModelList) Set(value string) error {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return fmt.Errorf("fallback model is empty")
+	}
+	*m = append(*m, value)
+	return nil
+}
+
+// triageFallbackSpecs builds one second investigator per --fallback-model
+// occurrence from the same LLM_* environment, with the model overriding the
+// primary.
+func triageFallbackSpecs(models []string) ([]triage.FallbackSpec, error) {
+	specs := make([]triage.FallbackSpec, 0, len(models))
+	for _, model := range models {
+		cfg, err := triage.LLMConfigFromEnv(model)
+		if err != nil {
+			return nil, fmt.Errorf("fallback model %s: %w", model, err)
+		}
+		specs = append(specs, triage.FallbackSpec{Model: cfg.Model, Completer: triage.NewLLMCompleter(cfg)})
+	}
+	return specs, nil
 }

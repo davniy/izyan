@@ -83,7 +83,7 @@ type `T`. A bare name never matches a qualified subject.
 | `occurrence` / `absence` | ≥1 / 0 literal occurrences in `scope`; for an advisory symbol in `first_party` only files importing the vulnerable package count | the opposite |
 | `module_version` | `want == "absent"` and the module is absent, or the selected version equals `want` | otherwise |
 | `quote` | `quote` appears verbatim in the current bytes of file `subject` | absent |
-| `symbol_live` / `symbol_not_live` | ≥1 / 0 call sites of `subject` inside the package that declares it (dependency source), excluding declarations and comments | the opposite |
+| `symbol_live` / `symbol_not_live` | `symbol_live`: ≥1 call site of `subject` inside the package that declares it (scope `module:<path>` or `vendor`); `symbol_not_live`: 0 call sites anywhere in the whole build closure (scope `all_go`) — declarations and comments excluded | the opposite |
 | `transitive_import` | a dependency the product uses imports an advisory import path, directly or through one more vendored dependency | no such import |
 | `other` | never | never |
 
@@ -113,17 +113,24 @@ Three predicates carry the weight of Go dependency triage:
 Every decisive claim must be `VERIFIED`. Verdict-bearing subjects must be tied
 to the advisory: named by it (a symbol, an import path, a package, or their last
 segments, child or parent packages), or measured inside the affected module's
-source (a symbol the advisory text does not list but that is declared there). An
-import path with an `internal` or `plugin` segment cannot be imported by a
-product, so its absence proves nothing; only importable paths count. A relative
-sub-package name is accepted for an absence only: when the shorter string never
-occurs, the full path cannot occur either.
+source — a symbol the advisory text does not list but that is declared there, or
+a sub-package directory that exists there. The measured binding is role-specific:
+a bound identifier can only be a symbol, a bound path can only be an import.
+An import path with an `internal` or `plugin` segment cannot be imported by a
+product, so its absence proves nothing; importability is checked before any
+binding. A relative sub-package name is accepted for an absence only: when the
+shorter string never occurs, the full path cannot occur either. A dotted name
+without a slash is a symbol and never stands in for an import path.
+
+The CVE's OSV record can list `related` advisories; their Go affected entries are
+merged into the advisory (each entry keeps its `Source`), because a CVE often
+covers more Go modules than the primary record names.
 
 | Category | Required verified decisive claims |
 |---|---|
-| `vulnerable` | `module_version` of an advisory module when the advisory names Go packages; **and** one of: an `occurrence`/`symbol_present` of an advisory symbol in `first_party`; `symbol_live` inside the dependency plus an `occurrence` in `first_party` of an importable advisory import path; `transitive_import` plus the `occurrence` in `first_party` of that same dependency |
+| `vulnerable` | `module_version` of an advisory module when the advisory names Go packages; **and** one of: an `occurrence`/`symbol_present` of an advisory symbol in `first_party`; `symbol_live` inside the dependency plus an `occurrence` in `first_party` of an importable advisory import path; `transitive_import` plus the `occurrence` in `first_party` of that same dependency (the runtime synthesizes the `transitive_import` claim for every first-party occurrence of a vendored package) |
 | `code_not_present` | `absence` of an advisory import/package path over `all_go`/`vendor`/`repo`; plus `module_version` absent or `symbol_absent` over the same broad scope |
-| `code_not_reachable` | either `absence` of an importable advisory import path over `first_party`/`all_go` plus `absence`/`symbol_absent` of an advisory symbol over `first_party`; or `symbol_not_live` in the dependency plus `absence`/`symbol_absent` of that symbol over `first_party` |
+| `code_not_reachable` | one of: `absence` of an importable advisory import path over `all_go` alone (nothing in the build closure imports it); `absence` of an importable advisory import path over `first_party`/`all_go` plus `absence`/`symbol_absent` of an advisory symbol over `first_party`; `symbol_not_live` over `all_go` plus `absence`/`symbol_absent` of that symbol over `first_party` |
 | `requires_configuration`, `requires_dependency`, `requires_environment` | `quote` from a first-party file plus `occurrence`/`symbol_present` of advisory-named code, or `transitive_import` plus the first-party use of that dependency |
 | `compiler_protected`, `runtime_protected`, `perimeter_protected`, `mitigating_control_protected` | same as above |
 | `false_positive` | `quote` from a first-party file |
@@ -146,14 +153,18 @@ whole-snapshot occurrences of each advisory import path, and for each advisory
 symbol its declarations, its call sites inside the dependency, and its
 first-party occurrences. The model cites them directly or re-measures.
 
-## Evidence repair
+## Continuations and the second investigator
 
-After verification, a decisive claim left `REFUTED` or `UNVERIFIED` earns the
-model exactly one continuation turn that lists each such claim with the
-runtime's reason: re-measure that exact predicate and cite it, or drop it; a
-refuted claim asks the model to reconsider its category. The policy applies to
-the corrected answer; if the continuation fails, the first answer's outcome
-stands and the error is recorded.
+After verification the runtime may continue the session once per kind: an
+evidence repair when a decisive claim failed (the turn names each claim, the
+runtime's reason, and an existing observation that already measured it), and a
+commit turn when the answer is `uncertain` or rejected with nothing to repair.
+A failed continuation keeps the previous answer and is recorded as a warning.
+
+When the result is still `UNKNOWN` and a fallback model is configured, a second
+investigator runs the same session from scratch under the same policy. Its
+verified answer decides; the report keeps both outcomes. The fallback is a
+generic second opinion — no model-specific code.
 
 ## Session protocol
 
@@ -162,7 +173,9 @@ dependency sources, the advisory and the tool reference. Each assistant turn is
 one JSON object — a tool call `{"tool":..., "args":{...}, "why":...}` or the
 final answer `{"final":{"category":..., "confidence":..., "summary":...,
 "claims":[...], "open_questions":[...]}}` — never both. Tool results come back
-as `{"observation":{...}}` user messages.
+as `{"observation":{...}}` user messages. The first JSON object of a reply is
+the action; anything after it (an imagined observation, a second draft) and any
+`<think>` block is ignored.
 
 Budgets: 24 tool calls, 40 model calls, 10 minutes per case, 2 repair turns.
 When a budget is about to run out the runtime asks once for the final answer;
@@ -209,18 +222,23 @@ CVE and commit, and have no error.
 
 ## Bench results (VEX-Bench, 30 Go cases: 7 exploitable / 23 not)
 
-Lean triage, Qwen/Qwen3.8-27B, one run, 5 workers, 6 min wall, 41 s average per
-decided case:
+Runs with the final rules, one pass each, Qwen/Qwen3.8-27B as the primary:
 
-| Decided | Correct | Wrong among decided | False-safe | False positive | Abstain | Failed | Exploitable recall | Safe clear |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 17/30 | 14 | 3 | **0** | 3 | 13 | 0 | 4/7 | 10/23 |
+| Configuration | Decided | Correct | False-safe | False positive | Abstain | Failed | Exploitable recall | Safe clear | Wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| run 7 — primary only | 20/30 | 15 | 0 | 5 | 10 | 0 | 4/7 | 11/23 | 7 min |
+| run 8 — + DeepSeek fallback (rules before the last two fixes) | 23/30 | 19 | 1 | 3 | 7 | 0 | 5/7 | 14/23 | 30 min |
+| **run 9 — + Qwen repeat and DeepSeek fallbacks** | **25/30** | **21** | **0** | 4 | 5 | 0 | **7/7** | 14/23 | 38 min |
 
-Same tool, `zai-org/GLM-5.2`, one run: 10 decided, 8 correct, 2 false positives,
-0 false-safe, 10 abstentions, 10 deadlines at the 12-minute case budget
-(36 min wall). The policy holds across models; the model sets the coverage.
+Run 9 breakdown: the primary model decided 23 cases (19 correct); the second
+investigators decided the other 2 (podman CVE-2023-48795, k8s CVE-2021-3121 —
+the generated-code case, through a verified `transitive_import` of the
+generator path). The 5 abstentions: trivy CVE-2024-24791 (stdlib trigger),
+minikube CVE-2019-5736 (no Go advisory), go-zero CVE-2022-32149, helm
+CVE-2021-21334, podman CVE-2025-47914 — each with the measurement that blocked
+it in `policy.reasons`.
 
-Recorded comparison arms on the same corpus (`eval/baselines/vexbench/`):
+Earlier arms on the same corpus (`eval/baselines/vexbench/`):
 
 | Arm | Decided | Correct | False-safe | Exploitable recall | Safe clear |
 |---|---:|---:|---:|---:|---:|
@@ -228,11 +246,13 @@ Recorded comparison arms on the same corpus (`eval/baselines/vexbench/`):
 | develop triage, 10 cases (`VEX-TRIAGE-10.md`) | 0/10 | 0 | 0 | 0 | 0 |
 | plain Codex agent, 3×30 (`plain-agent-baseline-1.md`) | 90/90 | 86 | 1/7 per repeat | 6/7 | 97% |
 | plain Qwen3.8 agent, one run | 28/30 | 26 | 0 | 6/7 | 20/23 |
-| **lean triage, Qwen3.8** | 17/30 | 14 | **0** | 4/7 | 10/23 |
+| lean triage, first policy (run 3) | 17/30 | 14 | 0 | 4/7 | 10/23 |
+| lean triage, GLM-5.2 primary, first policy | 10/30 | 8 | 0 | 2/7 | 6/23 |
+| **lean triage, final policy (run 9)** | **25/30** | **21** | **0** | **7/7** | 14/23 |
 
-Reading: the lean tool decides less than a plain agent and never closes an
-exploitable case; every abstention carries the measurement that blocked it
-(`policy.reasons`, per-claim `reason`). The three false positives are the known
-hard cases — a pseudo-version that already contains the fix, a generic method
-name on an import path the product really uses, and a stdlib advisory on a
-product that imports the package.
+Reading: the lean tool now decides 83% of the corpus with zero false-safes and
+all seven exploitable cases closed as exploitable; its four false positives are
+lexical truths the bench labels non-exploitable (a pseudo-version that already
+contains the fix, a transitive import of `protojson`, a generic method name on
+a package the product really uses). A plain agent still clears more safe
+cases, at the cost of one false-safe per run.

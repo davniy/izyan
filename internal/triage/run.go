@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -44,6 +45,24 @@ type evidenceFeedbackEnvelope struct {
 	EvidenceFeedback []evidenceFeedbackItem `json:"evidence_feedback"`
 	Instruction      string                 `json:"instruction"`
 }
+
+// commitInstruction asks for a decisive answer when the model's summary states
+// a conclusion but its claims do not carry it. It names the accepted forms
+// once, briefly, so the model can restate what it already measured.
+const commitInstruction = "Your summary states a conclusion but no decisive claim. " +
+	"If your measurements support one category, answer with that category and the decisive claims in the forms the policy accepts: " +
+	"vulnerable — module_version of a present advisory module plus a first-party occurrence of an advisory symbol or import path " +
+	"(or symbol_live with the first-party import, or transitive_import with the first-party use); " +
+	"code_not_present — absence of an advisory import or package path over all_go/vendor/repo plus module_version want=absent " +
+	"or symbol_absent over that scope; " +
+	"code_not_reachable — absence of an importable advisory import path in first_party/all_go plus symbol_absent in first_party; " +
+	"requires_configuration / requires_dependency / requires_environment — quote of the gate from a first-party file " +
+	"plus an occurrence or symbol_present of advisory code. " +
+	"Otherwise keep uncertain. Reply with the complete final answer."
+
+// fallbackMinTime is how much of the case deadline must remain before the
+// second investigator runs.
+const fallbackMinTime = 60 * time.Second
 
 // verifiedAnswer is one final answer after replay: exactly the decision fields
 // the policy and the report consume.
@@ -149,7 +168,11 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	logf(cfg, "triage: %s pre-measured %d observations in %s",
 		cve, len(pre), time.Since(preStarted).Round(time.Millisecond))
 
-	res, err := runSession(runCtx, cfg, adv, g, pre)
+	// One evidence-repair round and one commit round run inside investigate:
+	// each re-measures what the model already measured. A failed continuation
+	// never discards the previous answer; its verified claims and policy
+	// outcome stay published.
+	res, answer, warn, err := investigate(runCtx, cfg, env, adv, g, pre)
 	if err != nil {
 		if res != nil {
 			d.Usage = res.Usage
@@ -159,30 +182,10 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		writeTranscript(cfg, res)
 		return fail(err)
 	}
-
-	final := res.Final
-	if final == nil {
-		return fail(fmt.Errorf("triage: session finished without a final answer"))
+	if warn != "" {
+		d.Warning = appendDecisionError(d.Warning, warn)
 	}
-	d.setAnswer(verifyAnswer(runCtx, env, adv, final, res.Observations))
-
-	// One evidence-repair round: a decisive claim the verifier could not
-	// confirm earns the model a single turn to re-measure and cite it or drop
-	// it. A failed continuation never discards the first answer: its verified
-	// claims and policy outcome stay published, and the failure is recorded.
-	if feedback, ok := evidenceRepairFeedback(d.Claims, res.Observations); ok {
-		firstCategory := d.Category
-		if cerr := res.Continue(runCtx, feedback); cerr != nil {
-			d.Error = appendDecisionError(d.Error, "evidence repair failed: "+cerr.Error())
-			logf(cfg, "triage: %s: evidence repair failed, keeping the first answer: %v", cve, cerr)
-		} else if res.Final == nil {
-			d.Error = appendDecisionError(d.Error, "evidence repair failed: session finished without a final answer")
-		} else {
-			d.setAnswer(verifyAnswer(runCtx, env, adv, res.Final, res.Observations))
-			logf(cfg, "triage: %s: evidence repair replaced the %s answer with %s",
-				cve, firstCategory, d.Category)
-		}
-	}
+	d.setAnswer(answer)
 	d.Usage = res.Usage
 	d.Model.Requested = firstNonEmpty(res.Model.Requested, d.Model.Requested)
 	d.Model.Returned = res.Model.Returned
@@ -199,6 +202,11 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		d.Error = "deadline exceeded"
 		logf(cfg, "triage: %s: %v before the verdict; publishing UNKNOWN", cve, err)
 	}
+	// When the primary model could not decide and no technical error blocks
+	// the run, every second investigator measures the same case independently.
+	if d.Verdict == VerdictUnknown && d.Error == "" && len(cfg.Fallbacks) > 0 {
+		runFallbackInvestigators(runCtx, cfg, env, adv, g, pre, d)
+	}
 	logf(cfg, "triage: %s verdict=%s category=%s accepted=%t claims=%d",
 		cve, d.Verdict, d.Category, d.Policy.Accepted, len(d.Claims))
 
@@ -210,6 +218,23 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		}
 	}
 	return d, nil
+}
+
+// investigate runs one model session and the post-session path every
+// investigator shares: verify the final answer, spend at most one evidence
+// repair and one commit turn, then verify again. A continuation failure is
+// returned as a warning; the answer the policy judged stays published.
+func investigate(ctx context.Context, cfg Config, env Env, adv *Advisory, g *ModuleGraph, seed []Observation) (*sessionResult, verifiedAnswer, string, error) {
+	res, err := runSession(ctx, cfg, adv, g, seed)
+	if err != nil {
+		return res, verifiedAnswer{}, "", err
+	}
+	if res.Final == nil {
+		return res, verifiedAnswer{}, "", fmt.Errorf("triage: session finished without a final answer")
+	}
+	answer := verifyAnswer(ctx, env, adv, res.Final, res.Observations)
+	warn := refineAnswer(ctx, cfg, env, adv, res, &answer)
+	return res, answer, warn, nil
 }
 
 // writeTranscript persists the session turns next to the decision. A failed
@@ -269,6 +294,7 @@ func verifyAnswer(ctx context.Context, env Env, adv *Advisory, final *finalAnswe
 		category = CategoryUncertain
 	}
 	claims := VerifyClaims(ctx, env, final.Claims, obs)
+	claims = appendSynthesizedTransitiveClaims(ctx, env, adv, claims, obs)
 	return verifiedAnswer{
 		Category:      category,
 		Confidence:    strings.TrimSpace(final.Confidence),
@@ -276,6 +302,258 @@ func verifyAnswer(ctx context.Context, env Env, adv *Advisory, final *finalAnswe
 		Claims:        claims,
 		OpenQuestions: cleanStrings(final.OpenQuestions),
 		Policy:        decide(category, claims, adv),
+	}
+}
+
+// appendSynthesizedTransitiveClaims turns a verified first-party occurrence of
+// a vendored dependency path into the third evidence form the policy accepts:
+// when that dependency's own source imports an advisory package, the product
+// reaches the vulnerable code through it. The synthesized claim cites the same
+// observations and must verify on its own; a failed synthesis is dropped.
+func appendSynthesizedTransitiveClaims(ctx context.Context, env Env, adv *Advisory, claims []Claim, obs map[string]Observation) []Claim {
+	seen := map[string]bool{}
+	for _, c := range claims {
+		if isDecisive(c) && c.Check == CheckTransitiveImport {
+			if subject := strings.TrimSpace(c.Subject); subject != "" {
+				seen[subject] = true
+			}
+		}
+	}
+	names := advisoryNames(adv)
+	var candidates []Claim
+	for i, c := range claims {
+		if !isDecisive(c) || c.Status != StatusVerified || c.Check != CheckOccurrence || c.Scope != ScopeFirstParty {
+			continue
+		}
+		subject := strings.TrimSpace(c.Subject)
+		if subject == "" || seen[subject] || boundToNames(subject, names) || !vendoredPath(env.Repo, subject) {
+			continue
+		}
+		candidates = append(candidates, Claim{
+			ID:           claimLabel(c, i) + "-transitive",
+			Statement:    fmt.Sprintf("%s is a vendored dependency used by first-party code and its source imports the affected package", subject),
+			Role:         RoleDecisive,
+			Check:        CheckTransitiveImport,
+			Subject:      subject,
+			Scope:        ScopeVendor,
+			Observations: append([]string(nil), c.Observations...),
+		})
+		seen[subject] = true
+	}
+	for _, candidate := range candidates {
+		verified := VerifyClaims(ctx, env, []Claim{candidate}, obs)
+		if len(verified) == 1 && verified[0].Status == StatusVerified {
+			claims = append(claims, verified[0])
+		}
+	}
+	return claims
+}
+
+// vendoredPath reports whether subject names a directory in the snapshot's
+// vendor tree.
+func vendoredPath(repo, subject string) bool {
+	if repo == "" || !validModulePath(subject) {
+		return false
+	}
+	return isSourceDir(filepath.Join(repo, "vendor", filepath.FromSlash(subject)))
+}
+
+// refineAnswer runs at most one evidence repair and, afterwards, at most one
+// commit continuation. Evidence repair fires only when a decisive claim failed;
+// commit fires only when no decisive claim failed but the answer still does not
+// decide. Each may replace the answer on success; failures are returned for the
+// decision's error field and never discard the previous answer.
+func refineAnswer(ctx context.Context, cfg Config, env Env, adv *Advisory, res *sessionResult, answer *verifiedAnswer) string {
+	var problems []string
+	if feedback, ok := evidenceRepairFeedback(answer.Claims, res.Observations); ok {
+		firstCategory := answer.Category
+		if cerr := res.Continue(ctx, feedback); cerr != nil {
+			problems = append(problems, "evidence repair failed: "+cerr.Error())
+			logf(cfg, "triage: evidence repair failed, keeping the first answer: %v", cerr)
+		} else if res.Final == nil {
+			problems = append(problems, "evidence repair failed: session finished without a final answer")
+		} else {
+			*answer = verifyAnswer(ctx, env, adv, res.Final, res.Observations)
+			logf(cfg, "triage: evidence repair replaced the %s answer with %s",
+				firstCategory, answer.Category)
+		}
+	}
+	if hasFailedDecisive(answer.Claims) {
+		return strings.Join(problems, "; ")
+	}
+	if answer.Category != CategoryUncertain && answer.Policy.Accepted {
+		return strings.Join(problems, "; ")
+	}
+	if cerr := res.Continue(ctx, commitFeedback()); cerr != nil {
+		problems = append(problems, "commit continuation failed: "+cerr.Error())
+		logf(cfg, "triage: commit continuation failed, keeping the previous answer: %v", cerr)
+	} else if res.Final == nil {
+		problems = append(problems, "commit continuation failed: session finished without a final answer")
+	} else {
+		*answer = verifyAnswer(ctx, env, adv, res.Final, res.Observations)
+	}
+	return strings.Join(problems, "; ")
+}
+
+// commitFeedback renders the one continuation turn that asks a model whose
+// summary states a conclusion to restate it as decisive claims.
+func commitFeedback() string {
+	raw, err := json.Marshal(map[string]any{
+		"commit": map[string]string{"instruction": commitInstruction},
+	})
+	if err != nil {
+		return `{"commit":{"instruction":"Your summary states a conclusion but no decisive claim. Reply with the complete final answer."}}`
+	}
+	return string(raw)
+}
+
+// hasFailedDecisive reports whether any decisive claim is REFUTED or
+// UNVERIFIED: such a claim needs an evidence repair, not a commit turn.
+func hasFailedDecisive(claims []Claim) bool {
+	for _, c := range claims {
+		if isDecisive(c) && (c.Status == StatusRefuted || c.Status == StatusUnverified) {
+			return true
+		}
+	}
+	return false
+}
+
+// fallbackOutcome is one second investigator's result plus the verified
+// answer the decision needs when that result is the first accepted one.
+type fallbackOutcome struct {
+	result FallbackResult
+	answer verifiedAnswer
+}
+
+// runFallbackInvestigators runs every configured second investigator in
+// parallel on the primary's abstention, records each outcome in list order and
+// publishes the first accepted answer. Usage is added for every investigator;
+// a per-investigator failure is recorded and never fails the run.
+func runFallbackInvestigators(ctx context.Context, cfg Config, env Env, adv *Advisory, g *ModuleGraph, seed []Observation, d *Decision) {
+	outcomes := make([]fallbackOutcome, len(cfg.Fallbacks))
+	for i, spec := range cfg.Fallbacks {
+		outcomes[i].result.Model.Requested = strings.TrimSpace(spec.Model)
+		outcomes[i].result.Verdict = VerdictUnknown
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) < fallbackMinTime {
+		for i := range cfg.Fallbacks {
+			outcomes[i].result.Error = "no time left"
+			logf(cfg, "triage: fallback %d (%s) skipped: no time left", i, cfg.Fallbacks[i].Model)
+		}
+	} else {
+		var wg sync.WaitGroup
+		for i, spec := range cfg.Fallbacks {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				outcomes[i] = investigateFallback(ctx, cfg, env, adv, g, seed, i, spec)
+			}()
+		}
+		wg.Wait()
+	}
+
+	d.Fallbacks = make([]FallbackResult, 0, len(outcomes))
+	for i := range outcomes {
+		d.Fallbacks = append(d.Fallbacks, outcomes[i].result)
+		addUsage(&d.Usage, outcomes[i].result.Usage)
+	}
+	for i := range outcomes {
+		out := outcomes[i]
+		if !out.result.Accepted {
+			continue
+		}
+		model := firstNonEmpty(out.result.Model.Requested, cfg.Fallbacks[i].Model, "unknown")
+		d.setAnswer(out.answer)
+		d.Summary = "[fallback " + model + "] " + out.answer.Summary
+		d.Model = out.result.Model
+		d.Verdict = out.result.Verdict
+		logf(cfg, "triage: fallback %s decided %s", model, out.result.Category)
+		return
+	}
+	logf(cfg, "triage: none of %d fallbacks decided", len(outcomes))
+}
+
+// investigateFallback runs one second investigator through the same session,
+// verification, repair and policy path as the primary. It never returns an
+// error: every failure is recorded in the result so the other investigators
+// keep their chance to decide.
+func investigateFallback(ctx context.Context, cfg Config, env Env, adv *Advisory, g *ModuleGraph, seed []Observation, index int, spec FallbackSpec) fallbackOutcome {
+	out := fallbackOutcome{result: FallbackResult{
+		Model:   ModelInfo{Requested: strings.TrimSpace(spec.Model)},
+		Verdict: VerdictUnknown,
+	}}
+	fbCfg := cfg
+	fbCfg.Completer = spec.Completer
+	fbCfg.Model = spec.Model
+	fbCfg.Fallbacks = nil
+	fbCtx, cancel := context.WithTimeout(ctx, time.Until(deadlineOf(ctx)))
+	defer cancel()
+
+	res, answer, warn, err := investigate(fbCtx, fbCfg, env, adv, g, seed)
+	if res != nil {
+		out.result.Model.Requested = firstNonEmpty(res.Model.Requested, out.result.Model.Requested)
+		out.result.Model.Returned = res.Model.Returned
+		out.result.Usage = res.Usage
+		writeFallbackTranscript(cfg, index, firstNonEmpty(out.result.Model.Requested, spec.Model), res)
+	}
+	if err != nil {
+		out.result.Error = err.Error()
+		logf(cfg, "triage: fallback %d (%s) failed: %v", index, spec.Model, err)
+		return out
+	}
+	if warn != "" {
+		out.result.Error = appendDecisionError(out.result.Error, warn)
+	}
+	if fbCtx.Err() != nil {
+		answer.Policy = PolicyResult{Reasons: []string{"deadline exceeded"}}
+		out.result.Error = appendDecisionError(out.result.Error, "deadline exceeded")
+	}
+	out.answer = answer
+	out.result.Category = answer.Category
+	out.result.Accepted = answer.Policy.Accepted
+	out.result.Reasons = answer.Policy.Reasons
+	out.result.Summary = answer.Summary
+	if answer.Policy.Accepted {
+		out.result.Verdict = answer.Category.Verdict()
+	}
+	logf(cfg, "triage: fallback %d (%s) verdict=%s category=%s accepted=%t",
+		index, spec.Model, out.result.Verdict, out.result.Category, out.result.Accepted)
+	return out
+}
+
+// deadlineOf returns the context deadline, or now when the context carries
+// none: the fallback path is only entered with time left, so the zero
+// duration is a safety net rather than a policy decision.
+func deadlineOf(ctx context.Context) time.Time {
+	if deadline, ok := ctx.Deadline(); ok {
+		return deadline
+	}
+	return time.Now()
+}
+
+// addUsage folds one investigator's accounting into another.
+func addUsage(dst *Usage, src Usage) {
+	dst.PromptTokens += src.PromptTokens
+	dst.CompletionTokens += src.CompletionTokens
+	dst.TotalTokens += src.TotalTokens
+	dst.LLMCalls += src.LLMCalls
+	dst.ToolCalls += src.ToolCalls
+}
+
+// writeFallbackTranscript persists one investigator's turns next to the
+// decision under a name unique to its list position and model. A failed write
+// is logged and never fails the run.
+func writeFallbackTranscript(cfg Config, index int, model string, res *sessionResult) {
+	if cfg.Case.OutDir == "" || res == nil {
+		return
+	}
+	msgs := res.Transcript()
+	if len(msgs) == 0 {
+		return
+	}
+	if err := WriteFallbackTranscript(cfg.Case.OutDir, index, model, msgs); err != nil {
+		logf(cfg, "triage: fallback transcript: %v", err)
 	}
 }
 

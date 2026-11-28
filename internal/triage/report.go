@@ -53,6 +53,29 @@ func WriteReport(dir string, d *Decision) error {
 // the decision, so a reader can see what the model was shown and what it
 // replied. The first line is the user prompt; system text is not stored.
 func WriteTranscript(dir string, messages []Message) error {
+	return writeTranscriptFile(dir, transcriptName, messages)
+}
+
+// WriteFallbackTranscript writes one second investigator's turns next to the
+// decision. The name carries the investigator's list position and model, so
+// parallel investigators never overwrite each other.
+func WriteFallbackTranscript(dir string, index int, model string, messages []Message) error {
+	return writeTranscriptFile(dir, fallbackTranscriptFileName(index, model), messages)
+}
+
+// fallbackTranscriptFileName names one investigator's transcript. Path
+// separators and spaces in the model name become underscores, so a model
+// identifier never escapes the report directory.
+func fallbackTranscriptFileName(index int, model string) string {
+	name := strings.TrimSpace(model)
+	name = strings.NewReplacer("/", "_", `\`, "_", " ", "_").Replace(name)
+	if name == "" {
+		name = "unknown"
+	}
+	return fmt.Sprintf("transcript-fallback-%d-%s.jsonl", index, name)
+}
+
+func writeTranscriptFile(dir, name string, messages []Message) error {
 	if strings.TrimSpace(dir) == "" {
 		return fmt.Errorf("triage: report directory is empty")
 	}
@@ -64,11 +87,11 @@ func WriteTranscript(dir string, messages []Message) error {
 	enc.SetEscapeHTML(false)
 	for _, m := range messages {
 		if err := enc.Encode(m); err != nil {
-			return fmt.Errorf("triage: encode %s: %w", transcriptName, err)
+			return fmt.Errorf("triage: encode %s: %w", name, err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(dir, transcriptName), []byte(b.String()), 0o644); err != nil {
-		return fmt.Errorf("triage: write %s: %w", transcriptName, err)
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(b.String()), 0o644); err != nil {
+		return fmt.Errorf("triage: write %s: %w", name, err)
 	}
 	return nil
 }
@@ -149,6 +172,31 @@ func decisionMarkdown(d *Decision) string {
 			if q = strings.TrimSpace(q); q != "" {
 				fmt.Fprintf(&b, "- %s\n", markdownInline(q))
 			}
+		}
+	}
+
+	if len(d.Fallbacks) > 0 {
+		b.WriteString("\n## Second investigators\n\n")
+		b.WriteString("| model | category | accepted | reasons / error |\n")
+		b.WriteString("|---|---|---|---|\n")
+		for _, fb := range d.Fallbacks {
+			var detail []string
+			for _, r := range fb.Reasons {
+				if r = strings.TrimSpace(r); r != "" {
+					detail = append(detail, r)
+				}
+			}
+			if fb.Error != "" {
+				detail = append(detail, fb.Error)
+			}
+			if len(detail) == 0 {
+				detail = append(detail, "_none_")
+			}
+			fmt.Fprintf(&b, "| %s | %s | %t | %s |\n",
+				markdownCell(nonEmpty(fb.Model.Requested, "(unknown)")),
+				markdownCell(nonEmpty(string(fb.Category), "(none)")),
+				fb.Accepted,
+				markdownCell(strings.Join(detail, "; ")))
 		}
 	}
 

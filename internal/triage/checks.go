@@ -112,9 +112,10 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 }
 
 // dependencySourceScope reports whether scope names dependency source code:
-// the vendored tree or one module's source.
+// the vendored tree, one module's source, or the whole build closure (all_go,
+// where vendored third-party callers of a symbol are visible).
 func dependencySourceScope(scope Scope) bool {
-	if scope == ScopeVendor {
+	if scope == ScopeVendor || scope == ScopeAllGo {
 		return true
 	}
 	_, ok := moduleScopePath(scope)
@@ -146,8 +147,28 @@ func checkSymbolCallSites(ctx context.Context, env Env, c *Claim, subject string
 	if skipped > 0 {
 		return StatusUnverified, fmt.Sprintf("scan incomplete: %d files skipped", skipped)
 	}
+	wholeTree := c.Scope == ScopeAllGo
+	if wholeTree && c.Check == CheckSymbolLive {
+		return StatusUnverified, "symbol_live needs a dependency source scope (module:<path> or vendor)"
+	}
+	declaredIn := ""
 	if len(decls) == 0 {
-		return StatusUnverified, fmt.Sprintf("symbol not declared in %s: %s", c.Scope, name)
+		// Over the whole closure the declaring source may live outside the
+		// snapshot (a materialized module): the symbol must still be a real
+		// declaration of the affected module.
+		if !wholeTree {
+			return StatusUnverified, fmt.Sprintf("symbol not declared in %s: %s", c.Scope, name)
+		}
+		found := false
+		for _, mod := range sourceModuleKeys(env) {
+			if d, _, err := DeclarationHits(ctx, env, Scope("module:"+mod), name); err == nil && len(d) > 0 {
+				declaredIn, found = mod, true
+				break
+			}
+		}
+		if !found {
+			return StatusUnverified, fmt.Sprintf("symbol not declared in %s nor in an affected module source: %s", c.Scope, name)
+		}
 	}
 	declared := make(map[string]struct{}, len(decls))
 	dirs := make(map[string]bool, len(decls))
@@ -155,9 +176,15 @@ func checkSymbolCallSites(ctx context.Context, env Env, c *Claim, subject string
 		declared[fmt.Sprintf("%s:%d", h.Path, h.Line)] = struct{}{}
 		dirs[hitDir(h.Path)] = true
 	}
+	if declaredIn != "" {
+		dirs["mod:"+declaredIn] = true
+	}
 	callSites := make([]Hit, 0, len(hits))
 	for _, h := range hits {
-		if !dirs[hitDir(h.Path)] {
+		// Inside one dependency source only the declaring package counts:
+		// a same-named call elsewhere in the module proves nothing. Over the
+		// whole closure every caller counts, including vendored third parties.
+		if !wholeTree && !dirs[hitDir(h.Path)] {
 			continue
 		}
 		if strings.HasPrefix(strings.TrimSpace(h.Text), "//") {
@@ -1015,4 +1042,20 @@ func versionEqual(a, b string) bool {
 func isOpenStart(introduced string) bool {
 	s := strings.TrimSpace(introduced)
 	return s == "" || s == "0" || s == "0.0.0"
+}
+
+// sourceModuleKeys lists the modules whose source is readable for this run,
+// sorted so a lookup order is stable across runs.
+func sourceModuleKeys(env Env) []string {
+	if env.Sources == nil {
+		return nil
+	}
+	keys := make([]string, 0, len(env.Sources.Dirs))
+	for k := range env.Sources.Dirs {
+		if _, _, ok := env.Sources.Resolve(k); ok {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	return keys
 }

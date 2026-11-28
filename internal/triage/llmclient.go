@@ -20,6 +20,7 @@ const (
 	llmDefaultMaxTokens = 8000
 	llmMaxResponseBytes = 16 << 20
 	llmRetryDelay       = time.Second
+	llmMaxAttempts      = 3
 	llmMaxRetryDelay    = 10 * time.Second
 )
 
@@ -188,17 +189,26 @@ func (c *llmCompleter) Complete(ctx context.Context, system string, messages []M
 	if err != nil {
 		return Reply{}, fmt.Errorf("triage: encode llm request: %w", err)
 	}
+	// Three attempts with growing delay: a shared gateway under load answers
+	// late or with 503 far more often than it answers wrongly.
 	reply, err = c.do(ctx, body)
-	if err == nil {
-		return reply, nil
+	for attempt := 1; err != nil && attempt < llmMaxAttempts; attempt++ {
+		if ctx.Err() != nil || !llmRetryable(err) {
+			return Reply{}, err
+		}
+		delay := llmRetryDelayFor(err)
+		if d := time.Duration(attempt*attempt) * llmRetryDelay; d > delay {
+			delay = d
+		}
+		if delay > llmMaxRetryDelay {
+			delay = llmMaxRetryDelay
+		}
+		if serr := llmSleep(ctx, delay); serr != nil {
+			return Reply{}, serr
+		}
+		reply, err = c.do(ctx, body)
 	}
-	if ctx.Err() != nil || !llmRetryable(err) {
-		return Reply{}, err
-	}
-	if err := llmSleep(ctx, llmRetryDelayFor(err)); err != nil {
-		return Reply{}, err
-	}
-	return c.do(ctx, body)
+	return reply, err
 }
 
 func (c *llmCompleter) do(ctx context.Context, body []byte) (Reply, error) {

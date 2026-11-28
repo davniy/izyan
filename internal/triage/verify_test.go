@@ -3,6 +3,7 @@ package triage
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -219,6 +220,72 @@ func Safe() {}
 	}
 }
 
+func TestVerifyClaimsBindsRelativePackageBySource(t *testing.T) {
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+
+require example.com/upstream v1.0.0
+`)
+	writeLeanTriageFile(t, repo, "main.go", "package product\n")
+	modDir := t.TempDir()
+	writeLeanTriageFile(t, modDir, "dep.go", `package upstream
+
+func Check() {}
+`)
+	writeLeanTriageFile(t, modDir, "pkg/verification/verify.go", `package verification
+
+func Verify() {}
+`)
+	sources := &ModuleSources{
+		Dirs:     map[string]string{"example.com/upstream": modDir},
+		Versions: map[string]string{"example.com/upstream": "v1.0.0"},
+	}
+	adv := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     "example.com/upstream",
+		ImportPaths: []string{"example.com/upstream"},
+	}}}
+	env := Env{Repo: repo, Sources: sources, Advisory: adv}
+	ctx := context.Background()
+	record := func(kind ObservationKind, args map[string]any) Observation {
+		t.Helper()
+		result, hash, err := ExecuteObservation(ctx, env, kind, args)
+		if err != nil {
+			t.Fatalf("ExecuteObservation(%s): %v", kind, err)
+		}
+		return Observation{Kind: kind, Args: args, Result: result, Hash: hash}
+	}
+	obs := map[string]Observation{
+		"obs-present": record(KindSearch, map[string]any{"subject": "pkg/verification", "scope": string(ScopeFirstParty)}),
+		"obs-missing": record(KindSearch, map[string]any{"subject": "pkg/absent", "scope": string(ScopeFirstParty)}),
+	}
+	claims := []Claim{
+		{ID: "relative child package", Role: RoleDecisive, Check: CheckAbsence,
+			Subject: "pkg/verification", Scope: ScopeFirstParty, Observations: []string{"obs-present"}},
+		{ID: "unknown sub-package", Role: RoleDecisive, Check: CheckAbsence,
+			Subject: "pkg/absent", Scope: ScopeFirstParty, Observations: []string{"obs-missing"}},
+	}
+
+	got := VerifyClaims(ctx, env, claims, obs)
+	if len(got) != len(claims) {
+		t.Fatalf("claims = %d, want %d", len(got), len(claims))
+	}
+	if !got[0].Bound {
+		t.Fatalf("relative sub-package was not bound by its source directory: %+v", got[0])
+	}
+	if got[0].Status != StatusVerified {
+		t.Fatalf("relative absence = %s (%q), want VERIFIED", got[0].Status, got[0].Reason)
+	}
+	if got[1].Bound {
+		t.Fatalf("absent sub-package was bound: %+v", got[1])
+	}
+	if got[1].Status != StatusVerified {
+		t.Fatalf("unknown sub-package absence = %s (%q), want the measured absence", got[1].Status, got[1].Reason)
+	}
+}
+
 func TestVerifyClaimsThirdPartyGuard(t *testing.T) {
 	newRepo := func(t *testing.T, firstPartyUsesTool bool) string {
 		t.Helper()
@@ -380,6 +447,73 @@ var _ = spdystream.NewStream
 		if got[i].Status != StatusUnverified || got[i].Reason != "no cited observation supports this check" {
 			t.Fatalf("%s = %s (%q), want unsupported", got[i].ID, got[i].Status, got[i].Reason)
 		}
+	}
+}
+
+func TestVerifyClaimsConcurrent(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	modDir := t.TempDir()
+	writeLeanTriageFile(t, modDir, "dep.go", "package vulnlib\n\nfunc Run() {}\n")
+	env := Env{Repo: repo, Advisory: &Advisory{
+		ID: "CVE-2024-0001",
+		Affected: []AffectedPackage{{
+			Ecosystem:   "Go",
+			Package:     "example.com/vulnlib",
+			Symbols:     []string{"Run"},
+			ImportPaths: []string{"example.com/vulnlib"},
+		}},
+	}, Sources: &ModuleSources{
+		Dirs:     map[string]string{"example.com/vulnlib": modDir},
+		Versions: map[string]string{"example.com/vulnlib": "v1.0.0"},
+	}}
+	ctx := context.Background()
+	record := func(kind ObservationKind, args map[string]any) Observation {
+		t.Helper()
+		result, hash, err := ExecuteObservation(ctx, env, kind, args)
+		if err != nil {
+			t.Fatalf("ExecuteObservation(%s): %v", kind, err)
+		}
+		return Observation{Kind: kind, Args: args, Result: result, Hash: hash}
+	}
+	moduleScope := Scope(moduleScopePrefix + "example.com/vulnlib")
+	obs := map[string]Observation{
+		"obs-1": record(KindSearch, map[string]any{"subject": "Run", "scope": string(ScopeFirstParty)}),
+		"obs-2": record(KindSymbols, map[string]any{"subject": "ServeAgent", "scope": string(ScopeFirstParty)}),
+		"obs-3": record(KindModules, map[string]any{"path": "example.com/vulnlib"}),
+		"obs-4": record(KindRead, map[string]any{"path": "main.go", "start": 1, "end": 20}),
+		"obs-5": record(KindSymbols, map[string]any{"subject": "Run", "scope": string(moduleScope)}),
+	}
+	claims := []Claim{
+		{ID: "c1", Role: RoleDecisive, Check: CheckOccurrence, Subject: "Run", Scope: ScopeFirstParty, Observations: []string{"obs-1"}},
+		{ID: "c2", Role: RoleDecisive, Check: CheckSymbolPresent, Subject: "ServeAgent", Scope: ScopeFirstParty, Observations: []string{"obs-2"}},
+		{ID: "c3", Role: RoleDecisive, Check: CheckModuleVersion, Subject: "example.com/vulnlib", Want: "v1.0.0", Observations: []string{"obs-3"}},
+		{ID: "c4", Role: RoleDecisive, Check: CheckQuote, Subject: "main.go", Quote: "func ServeAgent", Observations: []string{"obs-4"}},
+		{ID: "c5", Role: RoleDecisive, Check: CheckSymbolPresent, Subject: "Run", Scope: moduleScope, Observations: []string{"obs-5"}},
+	}
+
+	const workers = 4
+	var wg sync.WaitGroup
+	problems := make(chan string, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got := VerifyClaims(context.Background(), env, claims, obs)
+			if len(got) != len(claims) {
+				problems <- "claim count changed"
+				return
+			}
+			for _, c := range got {
+				if c.Status != StatusVerified {
+					problems <- c.ID + ": " + string(c.Status) + " (" + c.Reason + ")"
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(problems)
+	for problem := range problems {
+		t.Errorf("concurrent VerifyClaims: %s", problem)
 	}
 }
 

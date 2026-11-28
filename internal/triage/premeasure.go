@@ -207,6 +207,7 @@ func preMeasureSpecs(packages []preMeasurePackage) []preMeasureSpec {
 			add(KindSymbols, map[string]any{"subject": sym, "scope": string(scope)})
 			name := lastSegment(sym, ".")
 			add(KindSearch, map[string]any{"subject": name + "(", "scope": string(scope)})
+			add(KindSearch, map[string]any{"subject": name + "(", "scope": string(ScopeAllGo)})
 			add(KindSearch, map[string]any{"subject": name, "scope": string(ScopeFirstParty)})
 			add(KindSearch, map[string]any{"subject": name, "scope": string(scope)})
 		}

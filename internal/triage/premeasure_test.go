@@ -72,8 +72,8 @@ func TestPreMeasureBuildsCitableView(t *testing.T) {
 	wantKinds := []ObservationKind{
 		KindModules,
 		KindSearch, KindSearch, KindSearch,
-		KindSymbols, KindSearch, KindSearch, KindSearch,
-		KindSymbols, KindSearch, KindSearch, KindSearch,
+		KindSymbols, KindSearch, KindSearch, KindSearch, KindSearch,
+		KindSymbols, KindSearch, KindSearch, KindSearch, KindSearch,
 	}
 	if len(obs) != len(wantKinds) {
 		t.Fatalf("observations = %d, want %d: %+v", len(obs), len(wantKinds), obs)
@@ -129,8 +129,8 @@ func TestPreMeasureBuildsCitableView(t *testing.T) {
 	if !strings.Contains(obs[6].Result, "main.go") {
 		t.Fatalf("first-party Run search missed the call site: %s", obs[6].Result)
 	}
-	if !strings.Contains(obs[7].Result, "mod:example.com/vulnlib@v1.0.0/") {
-		t.Fatalf("module Run search used the wrong prefix: %s", obs[7].Result)
+	if !strings.Contains(obs[8].Result, "mod:example.com/vulnlib@v1.0.0/") {
+		t.Fatalf("module Run search used the wrong prefix: %s", obs[8].Result)
 	}
 	if !strings.Contains(obs[0].Result, "affected") {
 		t.Fatalf("modules result lost the advisory status: %s", obs[0].Result)
@@ -183,7 +183,12 @@ func TestPreMeasureIncludesCallSiteSearches(t *testing.T) {
 		callSite.Args["scope"] != "module:example.com/vulnlib" {
 		t.Fatalf("call-site search = %s %v, want search Run( in the module scope", callSite.Kind, callSite.Args)
 	}
-	firstParty := obs[symbolIndex+2]
+	allGo := obs[symbolIndex+2]
+	if allGo.Kind != KindSearch || allGo.Args["subject"] != "Run(" ||
+		allGo.Args["scope"] != string(ScopeAllGo) {
+		t.Fatalf("whole-closure call-site search = %s %v, want search Run( in all_go", allGo.Kind, allGo.Args)
+	}
+	firstParty := obs[symbolIndex+3]
 	if firstParty.Kind != KindSearch || firstParty.Args["subject"] != "Run" ||
 		firstParty.Args["scope"] != string(ScopeFirstParty) {
 		t.Fatalf("first-party search = %s %v, want search Run in first_party", firstParty.Kind, firstParty.Args)
@@ -238,8 +243,8 @@ go 1.22
 	}
 	// A newline makes every scan of this symbol a measured error, which must
 	// be returned to the model rather than aborting the pass. It sits at the
-	// ninth symbol so all four of its scans fit inside the seed cap.
-	symbols[8] = "Bad\nSubject"
+	// seventh symbol so all five of its scans fit inside the seed cap.
+	symbols[6] = "Bad\nSubject"
 	adv := &Advisory{Affected: []AffectedPackage{{
 		Ecosystem: "Go",
 		Package:   "example.com/missing",
@@ -267,8 +272,8 @@ go 1.22
 		if strings.HasPrefix(scope, moduleScopePrefix) {
 			t.Fatalf("%s scope = %v, want vendor when the module cannot be resolved", o.ID, scope)
 		}
-		if scope != string(ScopeVendor) && scope != string(ScopeFirstParty) {
-			t.Fatalf("%s scope = %v, want vendor or first_party", o.ID, scope)
+		if scope != string(ScopeVendor) && scope != string(ScopeFirstParty) && scope != string(ScopeAllGo) {
+			t.Fatalf("%s scope = %v, want vendor, first_party or all_go", o.ID, scope)
 		}
 		if o.Error != "" {
 			errs++
@@ -277,8 +282,8 @@ go 1.22
 			}
 		}
 	}
-	if errs != 4 {
-		t.Fatalf("errored observations = %d, want 4 (one symbol and its three searches)", errs)
+	if errs != 5 {
+		t.Fatalf("errored observations = %d, want 5 (one symbol and its four searches)", errs)
 	}
 	if len(logs) != errs {
 		t.Fatalf("logs = %d, want one per errored scan (%d): %v", len(logs), errs, logs)

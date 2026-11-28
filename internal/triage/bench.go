@@ -33,14 +33,17 @@ type benchTaskJSON struct {
 
 // benchCaseRow is one line of cases.jsonl.
 type benchCaseRow struct {
-	TaskID      string   `json:"task_id"`
-	GroundTruth string   `json:"gt"`
-	Verdict     Verdict  `json:"verdict"`
-	Category    Category `json:"category"`
-	Accepted    bool     `json:"accepted"`
-	ElapsedMS   int64    `json:"elapsed_ms"`
-	ToolCalls   int      `json:"tool_calls"`
-	Error       string   `json:"error"`
+	TaskID             string   `json:"task_id"`
+	GroundTruth        string   `json:"gt"`
+	Verdict            Verdict  `json:"verdict"`
+	Category           Category `json:"category"`
+	Accepted           bool     `json:"accepted"`
+	FallbackModels     string   `json:"fallback_models,omitempty"`
+	FallbackCategories string   `json:"fallback_categories,omitempty"`
+	FallbackAccepted   bool     `json:"fallback_accepted"`
+	ElapsedMS          int64    `json:"elapsed_ms"`
+	ToolCalls          int      `json:"tool_calls"`
+	Error              string   `json:"error"`
 }
 
 // LoadBenchCases reads a VEX-Bench JSONL file and keeps the Go tasks. Tasks
@@ -342,6 +345,7 @@ func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*De
 		CacheDir:        cfg.CacheDir,
 		DownloadModules: cfg.DownloadModules,
 		Timeout:         timeout,
+		Fallbacks:       cfg.Fallbacks,
 		Log:             cfg.Log,
 	}
 
@@ -480,6 +484,17 @@ func writeBenchOutputs(outDir string, cases []BenchCase, results map[string]*Dec
 			row.Verdict = d.Verdict
 			row.Category = d.Category
 			row.Accepted = d.Policy.Accepted
+			if len(d.Fallbacks) > 0 {
+				models := make([]string, len(d.Fallbacks))
+				categories := make([]string, len(d.Fallbacks))
+				for i, fb := range d.Fallbacks {
+					models[i] = firstNonEmpty(fb.Model.Requested, "(unknown)")
+					categories[i] = string(fb.Category)
+					row.FallbackAccepted = row.FallbackAccepted || fb.Accepted
+				}
+				row.FallbackModels = strings.Join(models, ",")
+				row.FallbackCategories = strings.Join(categories, ",")
+			}
 			row.ElapsedMS = d.ElapsedMS
 			row.ToolCalls = d.Usage.ToolCalls
 			row.Error = d.Error

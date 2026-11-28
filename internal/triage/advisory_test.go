@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -38,6 +41,87 @@ func coreFactsAdvisoryID(req *http.Request) string {
 		return path[idx+len(prefix):]
 	}
 	return filepath.Base(path)
+}
+
+type coreFactsRequestLog struct {
+	mu  sync.Mutex
+	ids []string
+}
+
+func (l *coreFactsRequestLog) add(id string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ids = append(l.ids, id)
+}
+
+func (l *coreFactsRequestLog) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.ids...)
+}
+
+// coreFactsRewriteTransport sends the hard-coded api.osv.dev requests to an
+// httptest server so the loader can be tested over a real HTTP round trip.
+type coreFactsRewriteTransport struct {
+	base *url.URL
+}
+
+func (t coreFactsRewriteTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.URL.Scheme = t.base.Scheme
+	clone.URL.Host = t.base.Host
+	clone.Host = t.base.Host
+	return http.DefaultTransport.RoundTrip(clone)
+}
+
+func coreFactsServerClient(t *testing.T, docs map[string]string, status map[string]int, log *coreFactsRequestLog) *http.Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := coreFactsAdvisoryID(r)
+		if log != nil {
+			log.add(id)
+		}
+		body, ok := docs[id]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if code := status[id]; code != 0 && code != http.StatusOK {
+			w.WriteHeader(code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	base, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse httptest URL: %v", err)
+	}
+	return &http.Client{Transport: coreFactsRewriteTransport{base: base}}
+}
+
+func coreFactsPackageByName(t *testing.T, pkgs []AffectedPackage, name string) AffectedPackage {
+	t.Helper()
+	for _, p := range pkgs {
+		if p.Package == name {
+			return p
+		}
+	}
+	t.Fatalf("affected package %q not found in %+v", name, pkgs)
+	return AffectedPackage{}
+}
+
+func coreFactsGoRecord(id, pkg string, symbols ...string) string {
+	syms, _ := json.Marshal(symbols)
+	return fmt.Sprintf(`{
+  "id": %q,
+  "affected": [
+    {"package": {"ecosystem": "Go", "name": %q},
+     "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.0.0"}]}],
+     "ecosystem_specific": {"imports": [{"path": %q, "symbols": %s}]}}
+  ]
+}`, id, pkg, pkg, syms)
 }
 
 func TestLoadAdvisoryAliasMerge(t *testing.T) {
@@ -177,7 +261,7 @@ func TestLoadAdvisoryAliasMerge(t *testing.T) {
 func TestLoadAdvisoryCache(t *testing.T) {
 	t.Run("seeded cache avoids network", func(t *testing.T) {
 		dir := t.TempDir()
-		cachePath := filepath.Join(dir, "advisory", "GO-2020-0001.v2.json")
+		cachePath := filepath.Join(dir, "advisory", "GO-2020-0001.v3.json")
 		if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -249,7 +333,7 @@ func TestLoadAdvisoryCache(t *testing.T) {
 		if got := len(adv.Affected); got != advisoryMaxAffected {
 			t.Fatalf("affected = %d, want %d", got, advisoryMaxAffected)
 		}
-		cachePath := filepath.Join(cacheDir, "advisory", "CVE-2024-9999.v2.json")
+		cachePath := filepath.Join(cacheDir, "advisory", "CVE-2024-9999.v3.json")
 		if _, err := os.Stat(cachePath); err != nil {
 			t.Fatalf("cache file: %v", err)
 		}
@@ -368,11 +452,11 @@ func TestLoadAdvisoryGITRangesUnknown(t *testing.T) {
 
 func TestLoadAdvisoryOldCacheIgnored(t *testing.T) {
 	dir := t.TempDir()
-	oldPath := filepath.Join(dir, "advisory", "CVE-2020-1111.json")
+	oldPath := filepath.Join(dir, "advisory", "CVE-2020-1111.v2.json")
 	if err := os.MkdirAll(filepath.Dir(oldPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(oldPath, []byte(`{"id":"CVE-2020-1111","summary":"stale flat-slice cache"}`), 0o644); err != nil {
+	if err := os.WriteFile(oldPath, []byte(`{"schema_version":"advisory.v1","id":"CVE-2020-1111","summary":"stale pre-related cache"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	calls := 0
@@ -390,8 +474,208 @@ func TestLoadAdvisoryOldCacheIgnored(t *testing.T) {
 	if adv.Summary != "fresh" {
 		t.Fatalf("summary = %q, want fresh", adv.Summary)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "advisory", "CVE-2020-1111.v2.json")); err != nil {
-		t.Fatalf("v2 cache file: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, "advisory", "CVE-2020-1111.v3.json")); err != nil {
+		t.Fatalf("v3 cache file: %v", err)
+	}
+}
+
+func TestLoadAdvisoryRelatedMerge(t *testing.T) {
+	docs := map[string]string{
+		"CVE-2023-44487": `{
+  "id": "CVE-2023-44487",
+  "summary": "HTTP/2 rapid reset",
+  "related": ["RUSTSEC-2023-0001", "CVE-2023-44487", "GO-2023-2102", "GO-2023-2153"],
+  "references": [{"type": "ADVISORY", "url": "https://example.test/rapid-reset"}]
+}`,
+		"GO-2023-2102": `{
+  "id": "GO-2023-2102",
+  "summary": "HTTP/2 rapid reset in x/net",
+  "affected": [
+    {"package": {"ecosystem": "Go", "name": "golang.org/x/net"},
+     "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "0.17.0"}]}],
+     "ecosystem_specific": {"imports": [{"path": "golang.org/x/net/http2", "symbols": ["Server.ServeConn"]}]}}
+  ]
+}`,
+		"GO-2023-2153": `{
+  "id": "GO-2023-2153",
+  "summary": "HTTP/2 rapid reset in grpc",
+  "affected": [
+    {"package": {"ecosystem": "Go", "name": "google.golang.org/grpc"},
+     "ranges": [{"type": "SEMVER", "events": [{"introduced": "1.0.0"}, {"fixed": "1.56.3"}]}],
+     "ecosystem_specific": {"imports": [{"path": "google.golang.org/grpc", "symbols": ["NewServer", "Server.Serve", "Server.initServerWorkers"]}]}}
+  ]
+}`,
+	}
+	log := &coreFactsRequestLog{}
+	client := coreFactsServerClient(t, docs, nil, log)
+	adv, err := LoadAdvisory(context.Background(), client, "CVE-2023-44487", "")
+	if err != nil {
+		t.Fatalf("LoadAdvisory: %v", err)
+	}
+	wantRequests := []string{"CVE-2023-44487", "GO-2023-2102", "GO-2023-2153"}
+	if got := log.snapshot(); strings.Join(got, ",") != strings.Join(wantRequests, ",") {
+		t.Fatalf("requests = %v, want %v", got, wantRequests)
+	}
+	wantRelated := []string{"GO-2023-2102", "GO-2023-2153"}
+	if strings.Join(adv.Related, ",") != strings.Join(wantRelated, ",") {
+		t.Fatalf("related = %v, want %v", adv.Related, wantRelated)
+	}
+	if len(adv.Affected) != 2 {
+		t.Fatalf("affected = %+v, want both related Go packages", adv.Affected)
+	}
+
+	xnet := coreFactsPackageByName(t, adv.Affected, "golang.org/x/net")
+	if xnet.Source != "GO-2023-2102" {
+		t.Errorf("x/net source = %q, want GO-2023-2102", xnet.Source)
+	}
+	if !coreFactsContains(xnet.ImportPaths, "golang.org/x/net/http2") {
+		t.Errorf("x/net import paths = %v", xnet.ImportPaths)
+	}
+	if !coreFactsContains(xnet.Symbols, "Server.ServeConn") {
+		t.Errorf("x/net symbols = %v", xnet.Symbols)
+	}
+
+	grpc := coreFactsPackageByName(t, adv.Affected, "google.golang.org/grpc")
+	if grpc.Source != "GO-2023-2153" {
+		t.Errorf("grpc source = %q, want GO-2023-2153", grpc.Source)
+	}
+	if !coreFactsContains(grpc.ImportPaths, "google.golang.org/grpc") {
+		t.Errorf("grpc import paths = %v", grpc.ImportPaths)
+	}
+	wantSymbols := []string{"NewServer", "Server.Serve", "Server.initServerWorkers"}
+	if strings.Join(grpc.Symbols, ",") != strings.Join(wantSymbols, ",") {
+		t.Errorf("grpc symbols = %v, want %v", grpc.Symbols, wantSymbols)
+	}
+}
+
+func TestLoadAdvisoryRelatedBoundedAndResilient(t *testing.T) {
+	t.Run("at most eight related records fetched, Go first", func(t *testing.T) {
+		related := []string{"GHSA-aaaa-bbbb-cccc"}
+		docs := map[string]string{}
+		for i := 1; i <= advisoryMaxRelated+1; i++ {
+			id := fmt.Sprintf("GO-2024-90%02d", i)
+			related = append(related, id)
+			docs[id] = coreFactsGoRecord(id, fmt.Sprintf("example.com/related%02d", i), "Vuln")
+		}
+		quoted, err := json.Marshal(related)
+		if err != nil {
+			t.Fatal(err)
+		}
+		docs["CVE-2024-8000"] = fmt.Sprintf(`{"id":"CVE-2024-8000","related":%s}`, quoted)
+
+		log := &coreFactsRequestLog{}
+		client := coreFactsServerClient(t, docs, nil, log)
+		adv, err := LoadAdvisory(context.Background(), client, "CVE-2024-8000", "")
+		if err != nil {
+			t.Fatalf("LoadAdvisory: %v", err)
+		}
+		wantRequests := []string{"CVE-2024-8000"}
+		for i := 1; i <= advisoryMaxRelated; i++ {
+			wantRequests = append(wantRequests, fmt.Sprintf("GO-2024-90%02d", i))
+		}
+		if got := log.snapshot(); strings.Join(got, ",") != strings.Join(wantRequests, ",") {
+			t.Fatalf("requests = %v, want %v", got, wantRequests)
+		}
+		if len(adv.Related) != advisoryMaxRelated {
+			t.Fatalf("related = %v, want %d ids", adv.Related, advisoryMaxRelated)
+		}
+		if coreFactsContains(log.snapshot(), "GHSA-aaaa-bbbb-cccc") {
+			t.Errorf("GHSA was fetched before the Go ids: %v", log.snapshot())
+		}
+		if coreFactsPackageNamed(adv.Affected, "example.com/related09") {
+			t.Errorf("ninth related record was merged: %+v", adv.Affected)
+		}
+	})
+
+	t.Run("failed related record is skipped", func(t *testing.T) {
+		docs := map[string]string{
+			"CVE-2024-8100":       `{"id":"CVE-2024-8100","related":["GO-2024-9101","GO-2024-9102","GHSA-dddd-eeee-ffff"]}`,
+			"GO-2024-9101":        coreFactsGoRecord("GO-2024-9101", "example.com/ok", "Vuln"),
+			"GO-2024-9102":        coreFactsGoRecord("GO-2024-9102", "example.com/failing", "Vuln"),
+			"GHSA-dddd-eeee-ffff": coreFactsGoRecord("GHSA-dddd-eeee-ffff", "example.com/ghsa", "Vuln"),
+		}
+		status := map[string]int{"GO-2024-9102": http.StatusInternalServerError}
+		log := &coreFactsRequestLog{}
+		client := coreFactsServerClient(t, docs, status, log)
+		adv, err := LoadAdvisory(context.Background(), client, "CVE-2024-8100", "")
+		if err != nil {
+			t.Fatalf("a failed related fetch must not fail the advisory: %v", err)
+		}
+		wantRequests := []string{"CVE-2024-8100", "GO-2024-9101", "GO-2024-9102", "GHSA-dddd-eeee-ffff"}
+		if got := log.snapshot(); strings.Join(got, ",") != strings.Join(wantRequests, ",") {
+			t.Fatalf("requests = %v, want %v", got, wantRequests)
+		}
+		if !coreFactsContains(adv.Related, "GO-2024-9101") || !coreFactsContains(adv.Related, "GHSA-dddd-eeee-ffff") {
+			t.Errorf("related = %v, want both successful records", adv.Related)
+		}
+		if coreFactsContains(adv.Related, "GO-2024-9102") {
+			t.Errorf("failed related record recorded: %v", adv.Related)
+		}
+		if coreFactsPackageNamed(adv.Affected, "example.com/failing") {
+			t.Errorf("failed related record merged: %+v", adv.Affected)
+		}
+		if !coreFactsPackageNamed(adv.Affected, "example.com/ok") || !coreFactsPackageNamed(adv.Affected, "example.com/ghsa") {
+			t.Errorf("successful related packages missing: %+v", adv.Affected)
+		}
+	})
+}
+
+func TestAdvisorySourceFields(t *testing.T) {
+	const primaryAffected = `{
+     "package": {"ecosystem": "Go", "name": "example.com/primary"},
+     "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.0.0"}]}],
+     "ecosystem_specific": {"imports": [{"path": "example.com/primary", "symbols": ["PrimaryVuln"]}]}
+    }`
+	const aliasAffected = `{
+     "package": {"ecosystem": "Go", "name": "example.com/alias"},
+     "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.0.0"}]}],
+     "ecosystem_specific": {"imports": [{"path": "example.com/alias", "symbols": ["AliasVuln"]}]}
+    }`
+	const relatedAffected = `{
+     "package": {"ecosystem": "Go", "name": "example.com/related"},
+     "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.0.0"}]}],
+     "ecosystem_specific": {"imports": [{"path": "example.com/related", "symbols": ["RelatedVuln"]}]}
+    }`
+	docs := map[string]string{
+		"CVE-2024-1000": `{
+  "id": "CVE-2024-1000",
+  "aliases": ["GO-2024-2000"],
+  "related": ["GO-2024-3000"],
+  "affected": [` + primaryAffected + `]
+}`,
+		"GO-2024-2000": `{
+  "id": "GO-2024-2000",
+  "affected": [` + primaryAffected + `,
+    ` + aliasAffected + `]
+}`,
+		"GO-2024-3000": `{
+  "id": "GO-2024-3000",
+  "affected": [` + aliasAffected + `,
+    ` + relatedAffected + `]
+}`,
+	}
+	client := coreFactsServerClient(t, docs, nil, nil)
+	adv, err := LoadAdvisory(context.Background(), client, "CVE-2024-1000", "")
+	if err != nil {
+		t.Fatalf("LoadAdvisory: %v", err)
+	}
+	if len(adv.Affected) != 3 {
+		t.Fatalf("affected = %+v, want three deduplicated entries", adv.Affected)
+	}
+	wantSources := map[string]string{
+		"example.com/primary": "CVE-2024-1000",
+		"example.com/alias":   "GO-2024-2000",
+		"example.com/related": "GO-2024-3000",
+	}
+	for pkg, want := range wantSources {
+		if got := coreFactsPackageByName(t, adv.Affected, pkg).Source; got != want {
+			t.Errorf("%s source = %q, want %q", pkg, got, want)
+		}
+	}
+	for _, p := range adv.Affected {
+		if p.Source == "" {
+			t.Errorf("entry %q has no source", p.Package)
+		}
 	}
 }
 

@@ -65,7 +65,7 @@ func TestPolicyTable(t *testing.T) {
 	presenceAllGo := claimOn("a1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeAllGo, "ServeAgent")
 	unverifiedClaim := claimOn("v1", RoleDecisive, StatusUnverified, CheckOccurrence, ScopeFirstParty, "ServeAgent")
 	symbolLive := claimOn("l1", RoleDecisive, StatusVerified, CheckSymbolLive, Scope("module:example.com/vulnlib"), "ServeAgent")
-	symbolNotLive := claimOn("n1", RoleDecisive, StatusVerified, CheckSymbolNotLive, Scope("module:example.com/vulnlib"), "ServeAgent")
+	symbolNotLive := claimOn("n1", RoleDecisive, StatusVerified, CheckSymbolNotLive, ScopeAllGo, "ServeAgent")
 	importedFirstParty := claimOn("p1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "example.com/vulnlib/agent")
 	transitiveImport := claimOn("t1", RoleDecisive, StatusVerified, CheckTransitiveImport, Scope("module:example.org/wrapper"), "example.org/wrapper/spdy")
 	transitiveUse := claimOn("t2", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "example.org/wrapper/spdy")
@@ -226,6 +226,20 @@ func TestPolicyTable(t *testing.T) {
 			claims:   []Claim{importAbsenceFirstParty, symbolAbsenceFirstParty},
 			adv:      adv,
 			accepted: true,
+		},
+		{
+			name:     "code not reachable import absent from all_go alone",
+			category: CategoryCodeNotReachable,
+			claims:   []Claim{claimOn("i5", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib/agent")},
+			adv:      adv,
+			accepted: true,
+		},
+		{
+			name:     "code not reachable import absent from first_party alone",
+			category: CategoryCodeNotReachable,
+			claims:   []Claim{importAbsenceFirstParty},
+			adv:      adv,
+			reason:   "all_go",
 		},
 		{
 			name:     "code not reachable symbol absent",
@@ -561,7 +575,7 @@ func TestDecideVulnerableImportPathAloneIsNotEnough(t *testing.T) {
 
 func TestDecideCodeNotReachableNotLiveForm(t *testing.T) {
 	adv := policyAdvisory()
-	notLive := claimOn("c1", RoleDecisive, StatusVerified, CheckSymbolNotLive, Scope(moduleScopePrefix+"example.com/vulnlib"), "ServeAgent")
+	notLive := claimOn("c1", RoleDecisive, StatusVerified, CheckSymbolNotLive, ScopeAllGo, "ServeAgent")
 	symbolAbsent := claimOn("c2", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, "ServeAgent")
 
 	if got := decide(CategoryCodeNotReachable, []Claim{notLive, symbolAbsent}, adv); !got.Accepted {
@@ -708,5 +722,138 @@ func TestDecideImportBindingChildAndParent(t *testing.T) {
 	nearMiss := claimOn("n1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnli")
 	if isImportSubject(nearMiss, adv) {
 		t.Fatal("a path that is not a slash-prefix of an advisory path must not bind")
+	}
+}
+
+func TestDecideCodeNotReachableAllGoImportAbsenceAlone(t *testing.T) {
+	adv := importPathAdvisory()
+	allGo := claimOn("c1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib/agent")
+	if got := decide(CategoryCodeNotReachable, []Claim{allGo}, adv); !got.Accepted {
+		t.Fatalf("an import absence over all_go must be decisive on its own: %+v", got)
+	}
+
+	firstParty := claimOn("c2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib/agent")
+	got := decide(CategoryCodeNotReachable, []Claim{firstParty}, adv)
+	if got.Accepted {
+		t.Fatal("a first_party import absence with no symbol absence must not be accepted")
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "code_not_reachable needs") {
+		t.Fatalf("missing code_not_reachable reason: %v", got.Reasons)
+	}
+
+	internal := claimOn("c3", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib/internal/agent")
+	if got := decide(CategoryCodeNotReachable, []Claim{internal}, adv); got.Accepted {
+		t.Fatal("absence of a non-importable path over all_go must not be decisive")
+	}
+
+	packageAdv := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   "example.com/vulnlib",
+	}}}
+	pkgAbsence := claimOn("c4", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib")
+	if got := decide(CategoryCodeNotReachable, []Claim{pkgAbsence}, packageAdv); !got.Accepted {
+		t.Fatalf("a package path absence over all_go must be decisive when no import paths are listed: %+v", got)
+	}
+
+	unrelated := claimOn("c5", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.org/unrelated")
+	if got := decide(CategoryCodeNotReachable, []Claim{unrelated}, packageAdv); got.Accepted {
+		t.Fatal("an absence of an unnamed package must not be decisive")
+	}
+}
+
+func TestDecideRelativeChildPathAbsenceBinding(t *testing.T) {
+	// moby shape: the advisory names the module, the model quotes a
+	// sub-package path relative to it.
+	moby := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   "github.com/sigstore/timestamp-authority/v2",
+		Symbols:   []string{"Verify"},
+	}}}
+	relativeChild := claimOn("m1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "timestamp-authority/v2/pkg/verification")
+	if !isImportSubject(relativeChild, moby) {
+		t.Fatal("a relative child path of an advisory package must bind an absence")
+	}
+	symbolAbsent := claimOn("m2", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, "Verify")
+	if got := decide(CategoryCodeNotReachable, []Claim{relativeChild, symbolAbsent}, moby); !got.Accepted {
+		t.Fatalf("a relative child absence plus a symbol absence should be accepted: %+v", got)
+	}
+	firstPartyChild := claimOn("m3", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "timestamp-authority/v2/pkg/verification")
+	if got := decide(CategoryCodeNotReachable, []Claim{firstPartyChild}, moby); got.Accepted {
+		t.Fatal("a relative child absence over first_party alone is not decisive")
+	}
+
+	// docker shape: the subject is a suffix of an advisory import path.
+	docker := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     "github.com/docker/docker",
+		ImportPaths: []string{"github.com/docker/docker/libnetwork/osl"},
+		Symbols:     []string{"OSL"},
+	}}}
+	suffix := claimOn("d1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "libnetwork/osl")
+	if !isImportSubject(suffix, docker) {
+		t.Fatal("a subject that is a suffix of an advisory import path must bind an absence")
+	}
+	dockerSymbolAbsent := claimOn("d2", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, "OSL")
+	if got := decide(CategoryCodeNotReachable, []Claim{suffix, dockerSymbolAbsent}, docker); !got.Accepted {
+		t.Fatalf("a suffix-of-import-path absence plus a symbol absence should be accepted: %+v", got)
+	}
+
+	// A relative child that starts with a tail of the package path also
+	// binds even when the advisory lists no import paths.
+	packageOnly := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   "github.com/docker/docker",
+	}}}
+	tailChild := claimOn("d3", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "docker/libnetwork/osl")
+	if !isImportSubject(tailChild, packageOnly) {
+		t.Fatal("a relative child starting with an advisory path tail must bind")
+	}
+
+	unrelated := claimOn("u1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "libnetwork/other")
+	if isImportSubject(unrelated, docker) {
+		t.Fatal("an unrelated relative path must not bind")
+	}
+}
+
+// A measured binding to the affected module must never turn a non-importable
+// path (plugin/ or internal/) into evidence of absence: k8s CVE-2021-3121 was
+// closed this way by a first-party absence of gogo's plugin/unmarshal while
+// the vulnerable generator's output was compiled into the product.
+func TestDecideBoundDoesNotBypassImportability(t *testing.T) {
+	adv := &Advisory{ID: "CVE-X", Affected: []AffectedPackage{{
+		Ecosystem: "Go", Package: "github.com/x/y",
+		ImportPaths: []string{"github.com/x/y/plugin/gen"}, Symbols: []string{"gen.Generate"},
+	}}}
+	claims := []Claim{
+		{ID: "c1", Role: RoleDecisive, Check: CheckAbsence, Subject: "github.com/x/y/plugin/gen", Scope: ScopeFirstParty, Status: StatusVerified, Bound: true},
+		{ID: "c2", Role: RoleDecisive, Check: CheckAbsence, Subject: "Generate", Scope: ScopeFirstParty, Status: StatusVerified, Bound: true},
+	}
+	if res := decide(CategoryCodeNotReachable, claims, adv); res.Accepted {
+		t.Fatalf("non-importable path closed the case: %+v", res)
+	}
+	// The same shape with an importable path stays decidable.
+	claims[0].Subject = "github.com/x/y/api"
+	claims[0].Bound = false
+	adv.Affected[0].ImportPaths = []string{"github.com/x/y/api"}
+	if res := decide(CategoryCodeNotReachable, claims, adv); !res.Accepted {
+		t.Fatalf("importable path with symbol absence rejected: %+v", res)
+	}
+}
+
+// A dotted symbol bound by advisory text must not double as the import-path
+// absence: the first k8s CVE-2021-3121 close paired a non-importable plugin
+// path with `unmarshal.Generate`, and the symbol satisfied both roles.
+func TestDecideSymbolAbsenceIsNotImportAbsence(t *testing.T) {
+	adv := &Advisory{ID: "CVE-X", Affected: []AffectedPackage{{
+		Ecosystem: "Go", Package: "github.com/gogo/protobuf",
+		ImportPaths: []string{"github.com/gogo/protobuf/plugin/unmarshal"},
+		Symbols:     []string{"unmarshal.Generate", "unmarshal.field"},
+	}}}
+	claims := []Claim{
+		{ID: "c1", Role: RoleDecisive, Check: CheckAbsence, Subject: "github.com/gogo/protobuf/plugin/unmarshal", Scope: ScopeFirstParty, Status: StatusVerified},
+		{ID: "c2", Role: RoleDecisive, Check: CheckAbsence, Subject: "unmarshal.Generate", Scope: ScopeFirstParty, Status: StatusVerified},
+	}
+	if res := decide(CategoryCodeNotReachable, claims, adv); res.Accepted {
+		t.Fatalf("symbol absence stood in for the import absence: %+v", res)
 	}
 }

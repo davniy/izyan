@@ -113,6 +113,9 @@ func TestBuildUserPromptContainsFacts(t *testing.T) {
 		"module:<module path>",
 		"Never assume what library internals",
 		"Generated files",
+		"decisive on its own",
+		"package-level record",
+		"cannot prove absence",
 	} {
 		if !strings.Contains(system, want) {
 			t.Fatalf("system prompt missing %q", want)
@@ -213,5 +216,59 @@ func TestModuleForPackageFallback(t *testing.T) {
 	}
 	if _, ok := moduleForPackage(g, "example.com/other"); ok {
 		t.Fatal("unrelated package resolved to a module")
+	}
+}
+
+func TestUserPromptListsRelatedAdvisories(t *testing.T) {
+	adv := &Advisory{
+		ID:      "CVE-2023-44487",
+		Summary: "HTTP/2 rapid reset",
+		Related: []string{"GO-2023-2153", "GHSA-unused-related"},
+		Affected: []AffectedPackage{
+			{
+				Ecosystem: "Go",
+				Package:   "golang.org/x/net",
+				Source:    "CVE-2023-44487",
+			},
+			{
+				Ecosystem:   "Go",
+				Package:     "google.golang.org/grpc",
+				ImportPaths: []string{"google.golang.org/grpc/internal/transport"},
+				Symbols:     []string{"http2Server.NewServer"},
+				Source:      "GO-2023-2153",
+			},
+		},
+	}
+	got := BuildUserPrompt(&Config{Case: Case{CVE: adv.ID}}, adv, nil, nil)
+	if !strings.Contains(got, "## Related advisories") {
+		t.Fatalf("related advisories section missing:\n%s", got)
+	}
+	for _, want := range []string{
+		"GO-2023-2153",
+		"google.golang.org/grpc",
+		"google.golang.org/grpc/internal/transport",
+		"http2Server.NewServer",
+		"GHSA-unused-related: no Go affected entries merged",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("user prompt missing %q\n--- prompt ---\n%s", want, got)
+		}
+	}
+	start := strings.Index(got, "## Related advisories")
+	if start < 0 {
+		t.Fatalf("related advisories section missing:\n%s", got)
+	}
+	end := strings.Index(got[start:], "## Tool reference")
+	if end < 0 {
+		t.Fatalf("cannot delimit related advisories section:\n%s", got)
+	}
+	section := got[start : start+end]
+	if strings.Contains(section, "golang.org/x/net") {
+		t.Fatalf("primary advisory entry listed as related:\n%s", section)
+	}
+
+	noRelated := &Advisory{ID: "CVE-2023-44487", Affected: adv.Affected[:1]}
+	if strings.Contains(BuildUserPrompt(nil, noRelated, nil, nil), "## Related advisories") {
+		t.Fatal("related advisories section must be absent when nothing is related")
 	}
 }

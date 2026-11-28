@@ -91,10 +91,13 @@ observations}. role is "decisive" when the category depends on it, otherwise
 - symbol_present / symbol_absent: subject is a Go identifier; scope as above.
 - occurrence / absence: subject is the literal text to count; scope as above.
 - module_version: subject is a module path; want is a version or "absent".
-- symbol_live / symbol_not_live: subject is an advisory symbol; scope must be
-  module:<path> or vendor; the runtime counts call sites of the symbol inside
-  the dependency, excluding declarations and comments. Cite the pre-measured
-  call-site search (subject "<Name>(") for it.
+- symbol_live / symbol_not_live: subject is an advisory symbol; the runtime
+  counts call sites of the symbol, excluding declarations and comments.
+  symbol_live needs scope module:<path> or vendor (the library's declaring
+  package calls it). symbol_not_live needs scope all_go: nobody in the whole
+  build closure — the library, vendored third parties, first-party code —
+  calls it. Cite the pre-measured call-site search (subject "<Name>(") with
+  the same scope.
 - transitive_import: subject is a dependency package the product uses;
   verified when that dependency's source imports an advisory import path.
   Pair it with the first-party occurrence of that package.
@@ -109,7 +112,12 @@ The runtime replays cited observations and re-runs the check itself.
 ## Method
 1. Name the vulnerable component from the advisory JSON: the affected
    package paths, import_paths, symbols and intervals. Write those names down
-   before measuring anything.
+   before measuring anything. When the advisory lists no symbols or import
+   paths (a package-level record), derive the vulnerable package path and
+   function names from "details" and "summary": quote the sub-package path and
+   the function name the text names, then measure their absence in
+   first_party and all_go. A relative sub-package path is accepted for an
+   absence.
 2. Establish presence with "modules" (installed version plus advisory status)
    and with "symbols"/"search" in the dependency source when it is readable.
 3. Reachable means a first-party call path ends at a vulnerable symbol. An
@@ -168,10 +176,14 @@ the claim with a reason, so measure exactly the advisory's names.
   verified decisive module_version with want "absent" for a module that
   provides an advisory package, or a verified decisive symbol_absent over
   all_go, vendor or repo.
-- code_not_reachable: EITHER a verified decisive absence of an importable
-  advisory import path or package path (or its last slash segment) over
+- code_not_reachable: ANY ONE of three forms. (1) A verified decisive absence
+  of an importable advisory import path (or package path when the advisory
+  lists no import paths) over all_go is decisive on its own: nothing in the
+  whole build closure, vendor and tests included, imports the package. (2) A
+  verified decisive absence of an importable advisory import path or package
+  path (or its last slash segment, or a relative sub-package path) over
   first_party or all_go, AND a verified decisive absence or symbol_absent of an
-  advisory symbol (or its last dot segment) over first_party; OR a verified
+  advisory symbol (or its last dot segment) over first_party. (3) A verified
   decisive symbol_not_live of an advisory symbol AND a verified decisive
   absence or symbol_absent of an advisory symbol (or its last dot segment)
   over first_party. A path with an internal/ or plugin/ segment is not
@@ -194,6 +206,8 @@ claim also turns the answer into UNKNOWN. Never force a category: report
 "uncertain" and list what a human should check.
 
 ## Pitfalls
+- A generic symbol name (New, Get, Decode) cannot prove absence; use the
+  import-path absence over all_go instead.
 - The advisory's affected list can be narrower than the CVE. Read "details"
   and the fix reference, and check whether another component carries the same
   vulnerable code (another implementation of the same protocol or format).
@@ -257,6 +271,8 @@ func BuildUserPrompt(cfg *Config, adv *Advisory, g *ModuleGraph, seed []Observat
 	b.WriteString("## Advisory (JSON)\n")
 	writeAdvisoryJSON(&b, adv)
 	b.WriteString("\n\n")
+
+	writeRelatedAdvisories(&b, adv)
 
 	b.WriteString("## Tool reference\n")
 	b.WriteString("- read {\"path\":\"relative/path.go\",\"start\":1,\"end\":120} — numbered lines of one snapshot file.\n")
@@ -440,6 +456,50 @@ func writeAdvisoryJSON(b *strings.Builder, adv *Advisory) {
 		return
 	}
 	b.Write(raw)
+}
+
+// writeRelatedAdvisories lists the Go affected entries contributed by the
+// advisory's related records. The primary record can be narrower than the CVE,
+// so the model must check every module the CVE covers, not only the affected
+// list of the requested id.
+func writeRelatedAdvisories(b *strings.Builder, adv *Advisory) {
+	if adv == nil || len(adv.Related) == 0 {
+		return
+	}
+	bySource := map[string][]AffectedPackage{}
+	for _, p := range adv.GoPackages() {
+		src := strings.TrimSpace(p.Source)
+		if src == "" || src == strings.TrimSpace(adv.ID) {
+			continue
+		}
+		bySource[src] = append(bySource[src], p)
+	}
+	b.WriteString("## Related advisories\n")
+	b.WriteString("The primary record can be narrower than the CVE. These related records\n")
+	b.WriteString("contributed Go affected entries; check every module they name.\n\n")
+	for _, id := range adv.Related {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		entries := bySource[id]
+		if len(entries) == 0 {
+			fmt.Fprintf(b, "- %s: no Go affected entries merged\n", id)
+			continue
+		}
+		fmt.Fprintf(b, "- %s:\n", id)
+		for _, p := range entries {
+			fmt.Fprintf(b, "  - package %s", nonEmpty(strings.TrimSpace(p.Package), "(unnamed)"))
+			if len(p.ImportPaths) > 0 {
+				fmt.Fprintf(b, "; import_paths: %s", strings.Join(p.ImportPaths, ", "))
+			}
+			if len(p.Symbols) > 0 {
+				fmt.Fprintf(b, "; symbols: %s", strings.Join(p.Symbols, ", "))
+			}
+			b.WriteString("\n")
+		}
+	}
+	b.WriteString("\n")
 }
 
 // moduleForPackage resolves an advisory package/import path to the module

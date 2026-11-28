@@ -12,7 +12,10 @@ const (
 	defaultMaxToolCalls         = 24
 	defaultMaxLLMCalls          = 40
 	defaultMaxObservationPrompt = 24 << 10
-	maxSessionRepairs           = 2
+	// keepRecentObservations bounds the context: older observation results are
+	// replaced by a stub so a long tool loop cannot overflow the model window.
+	keepRecentObservations = 6
+	maxSessionRepairs      = 2
 	// maxRepairReasonBytes bounds each repair reason in the log and the
 	// terminal error.
 	maxRepairReasonBytes = 300
@@ -207,7 +210,7 @@ func (s *session) continueToFinal(ctx context.Context, feedback string) error {
 			s.forceFinal(forcedFinalTime)
 		}
 
-		reply, err := s.cfg.Completer.Complete(ctx, s.system, s.messages)
+		reply, err := s.cfg.Completer.Complete(ctx, s.system, elideObservations(s.messages, keepRecentObservations))
 		if err != nil {
 			return fmt.Errorf("triage session: model call %d: %w", s.usage.LLMCalls+1, err)
 		}
@@ -223,12 +226,13 @@ func (s *session) continueToFinal(ctx context.Context, feedback string) error {
 		}
 
 		s.messages = append(s.messages, Message{Role: "assistant", Content: reply.Content})
-		raw := extractJSONObject(reply.Content)
+		content := stripReasoningBlocks(reply.Content)
+		raw := extractJSONObject(content)
 		if raw == "" {
 			// A quote with unescaped double quotes breaks the string-aware
 			// scanner. The whole reply is still one object from the first to
 			// the last brace; try that span before asking for a repair.
-			if span := braceSpan(reply.Content); span != "" {
+			if span := braceSpan(content); span != "" {
 				var probe turnEnvelope
 				if err := unmarshalLenient(span, &probe); err == nil {
 					raw = span
@@ -245,6 +249,9 @@ func (s *session) continueToFinal(ctx context.Context, feedback string) error {
 			}
 			continue
 		}
+		// Keep only the action as the assistant turn: a model that appends an
+		// imagined observation or a second draft must not be fed its own text back.
+		s.messages[len(s.messages)-1].Content = raw
 		var turn turnEnvelope
 		if err := unmarshalLenient(raw, &turn); err != nil {
 			if rerr := s.repair("turn is not valid JSON: "+err.Error()+"; keep every quote a single-line fragment without double quotes or backslashes", reply.Content); rerr != nil {
@@ -269,7 +276,7 @@ func (s *session) continueToFinal(ctx context.Context, feedback string) error {
 				}
 				continue
 			}
-			if problem := finalAnswerProblem(&final); problem != "" {
+			if problem := finalAnswerProblem(&final, s.lastResort); problem != "" {
 				if err := s.repair(problem, reply.Content); err != nil {
 					return err
 				}
@@ -355,14 +362,17 @@ func deadlineWithin(ctx context.Context, window time.Duration) bool {
 // as a decision proposal. An empty string means the answer is well formed.
 // An uncertain answer may carry no claims: the policy maps it to UNKNOWN
 // without needing evidence, so demanding a claim would only burn repairs.
-func finalAnswerProblem(final *finalAnswer) string {
+// finalAnswerProblem reports why a final answer cannot be read. A category-only
+// answer is accepted only after the last-resort turn: the policy then yields
+// UNKNOWN with the model's category instead of a failed run.
+func finalAnswerProblem(final *finalAnswer, categoryOnly bool) string {
 	if !final.Category.Valid() {
 		if strings.TrimSpace(string(final.Category)) == "" {
 			return "final answer needs a category; use one of " + categoryNames()
 		}
 		return fmt.Sprintf("final answer category %q is not valid; use one of %s", final.Category, categoryNames())
 	}
-	if len(final.Claims) == 0 && final.Category != CategoryUncertain {
+	if len(final.Claims) == 0 && final.Category != CategoryUncertain && !categoryOnly {
 		return "final answer needs at least one claim"
 	}
 	return ""
@@ -529,6 +539,53 @@ func isJSONSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
+// stripReasoningBlocks removes inline chain-of-thought before JSON extraction.
+// A closed <think...>...</think...> span is dropped anywhere in the reply, tags
+// matched case-insensitively. An unclosed block is dropped to the end of its
+// paragraph (the first blank line) or to the end of the reply, so a JSON
+// answer that follows a malformed block stays readable.
+func stripReasoningBlocks(s string) string {
+	for {
+		start := indexFold(s, "<think")
+		if start < 0 {
+			return s
+		}
+		openEnd := strings.IndexByte(s[start:], '>')
+		if openEnd < 0 {
+			return s[:start]
+		}
+		rest := s[start+openEnd+1:]
+		end := indexFold(rest, "</think")
+		if end < 0 {
+			tail := rest
+			if i := strings.Index(tail, "\n\n"); i >= 0 {
+				tail = tail[i+2:]
+			} else {
+				tail = ""
+			}
+			return s[:start] + tail
+		}
+		closeEnd := strings.IndexByte(rest[end:], '>')
+		if closeEnd < 0 {
+			return s[:start]
+		}
+		s = s[:start] + rest[end+closeEnd+1:]
+	}
+}
+
+// indexFold returns the byte index of the first case-insensitive occurrence of
+// substr in s, or -1. Tags are ASCII, so a folded scan keeps byte offsets
+// aligned even when the reply contains multi-byte text.
+func indexFold(s, substr string) int {
+	n := len(substr)
+	for i := 0; i+n <= len(s); i++ {
+		if strings.EqualFold(s[i:i+n], substr) {
+			return i
+		}
+	}
+	return -1
+}
+
 // extractJSONObject returns the first balanced {...} object in s, honoring
 // strings and escapes. It returns "" when no complete object exists or when
 // the remainder holds another object: a turn is exactly one JSON object.
@@ -570,40 +627,12 @@ scan:
 			}
 		}
 	}
-	if end < 0 || hasTopLevelObject(s[end+1:]) {
+	if end < 0 {
 		return ""
 	}
+	// Anything after the first balanced object is ignored: some models append
+	// an imagined observation or a second draft after their action.
 	return s[start : end+1]
-}
-
-// hasTopLevelObject reports whether s contains a "{" outside a quoted string.
-// It detects the second object of a reply that pastes several JSON documents.
-func hasTopLevelObject(s string) bool {
-	inString := false
-	escaped := false
-	for i := range len(s) {
-		c := s[i]
-		if inString {
-			if escaped {
-				escaped = false
-				continue
-			}
-			switch c {
-			case '\\':
-				escaped = true
-			case '"':
-				inString = false
-			}
-			continue
-		}
-		switch c {
-		case '"':
-			inString = true
-		case '{':
-			return true
-		}
-	}
-	return false
 }
 
 // braceSpan returns the text from the first to the last brace of s, or ""
@@ -630,4 +659,47 @@ func lastResortInstruction(reason string) string {
 		return `{"repair":"undecodable reply","instruction":"Reply with a category-only final answer."}`
 	}
 	return string(raw)
+}
+
+// elideObservations returns the transcript as the model should see it: the
+// most recent observations in full, older ones as a stub that keeps the id (so
+// claims can still cite them) and the byte count. The first user message and
+// every non-observation turn are untouched. The transcript itself is not
+// modified.
+func elideObservations(messages []Message, keep int) []Message {
+	if keep < 0 {
+		keep = 0
+	}
+	var obsIdx []int
+	for i, m := range messages {
+		if m.Role == "user" && strings.HasPrefix(strings.TrimSpace(m.Content), "{\"observation\"") {
+			obsIdx = append(obsIdx, i)
+		}
+	}
+	if len(obsIdx) <= keep {
+		return messages
+	}
+	out := make([]Message, len(messages))
+	copy(out, messages)
+	for _, i := range obsIdx[:len(obsIdx)-keep] {
+		id := ""
+		var probe struct {
+			Observation struct {
+				ID string `json:"id"`
+			} `json:"observation"`
+		}
+		if json.Unmarshal([]byte(out[i].Content), &probe) == nil {
+			id = probe.Observation.ID
+		}
+		stub, _ := json.Marshal(map[string]any{
+			"observation": map[string]any{
+				"id":     id,
+				"elided": true,
+				"bytes":  len(out[i].Content),
+				"note":   "result omitted to bound the context; re-run the tool if you need it again",
+			},
+		})
+		out[i].Content = string(stub)
+	}
+	return out
 }

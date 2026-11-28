@@ -375,11 +375,13 @@ func TestSessionRepairAndBudget(t *testing.T) {
 		if err != nil {
 			t.Fatalf("runSession: %v", err)
 		}
-		if res.Repairs != 1 || res.Usage.ToolCalls != 0 {
-			t.Fatalf("repairs/tool calls = %d/%d, want 1/0", res.Repairs, res.Usage.ToolCalls)
+		// The first object is the action; the trailing draft is ignored, so no
+		// repair turn is spent and the first tool call runs.
+		if res.Repairs != 0 || res.Usage.ToolCalls != 1 {
+			t.Fatalf("repairs/tool calls = %d/%d, want 0/1", res.Repairs, res.Usage.ToolCalls)
 		}
-		if got := lastUserMessage(t, stub.calls[1]); !strings.Contains(got, "exactly one JSON object") {
-			t.Fatalf("repair turn does not reject the pasted second object: %s", got)
+		if got := lastUserMessage(t, stub.calls[1]); !strings.Contains(got, `"subject":"Run"`) {
+			t.Fatalf("second model call did not receive the first action's observation: %s", got)
 		}
 	})
 
@@ -549,6 +551,49 @@ func TestSessionFinalNeedsCategoryAndClaim(t *testing.T) {
 	}
 }
 
+func TestSessionStripsThinkBlocks(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	run := func(t *testing.T, reply string) *sessionResult {
+		t.Helper()
+		stub := &scriptedTriageCompleter{replies: []Reply{{Content: reply}}}
+		res, err := runSession(context.Background(), Config{
+			Case:      Case{RepoPath: repo},
+			Completer: stub,
+		}, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("runSession: %v", err)
+		}
+		if res.Repairs != 0 {
+			t.Fatalf("repairs = %d, want 0: reasoning blocks must not cost a repair", res.Repairs)
+		}
+		if len(stub.calls) != 1 {
+			t.Fatalf("model calls = %d, want 1", len(stub.calls))
+		}
+		return res
+	}
+
+	t.Run("closed block is removed anywhere", func(t *testing.T) {
+		res := run(t, "<THINK>weighing the evidence {not json}</THINK>\n"+sessionMinimalFinal)
+		if res.Final == nil || res.Final.Category != CategoryUncertain {
+			t.Fatalf("final = %+v", res.Final)
+		}
+	})
+
+	t.Run("unclosed block ends at the paragraph", func(t *testing.T) {
+		res := run(t, "<think>pondering\nsecond line\n\n"+sessionMinimalFinal)
+		if res.Final == nil || res.Final.Category != CategoryUncertain {
+			t.Fatalf("final = %+v", res.Final)
+		}
+	})
+
+	t.Run("closed block between prose and answer", func(t *testing.T) {
+		res := run(t, "Let me think.\n<Think type=\"reasoning\">\nthe answer is uncertain\n</Think>\n"+sessionMinimalFinal)
+		if res.Final == nil || res.Final.Category != CategoryUncertain {
+			t.Fatalf("final = %+v", res.Final)
+		}
+	})
+}
+
 func TestExtractJSONObject(t *testing.T) {
 	cases := []struct {
 		name string
@@ -567,8 +612,8 @@ func TestExtractJSONObject(t *testing.T) {
 		},
 		{name: "no object", in: "plain text"},
 		{name: "unbalanced", in: `{"x":1`},
-		{name: "two objects", in: `{"a":1}{"b":2}`, want: ""},
-		{name: "object then pasted object", in: `answer: {"a":1} and also {"b":2}`, want: ""},
+		{name: "two objects: the first is the action", in: `{"a":1}{"b":2}`, want: `{"a":1}`},
+		{name: "object then pasted object: the first is the action", in: `answer: {"a":1} and also {"b":2}`, want: `{"a":1}`},
 		{name: "object then prose", in: `{"a":1} that is all`, want: `{"a":1}`},
 	}
 	for _, tc := range cases {
@@ -671,5 +716,34 @@ func TestObservationPromptTruncation(t *testing.T) {
 	}
 	if !strings.Contains(msg, "... [truncated]") {
 		t.Fatal("truncation marker missing")
+	}
+}
+
+func TestElideObservationsKeepsRecentAndIDs(t *testing.T) {
+	msgs := []Message{{Role: "user", Content: "first prompt"}}
+	for i := 1; i <= 9; i++ {
+		msgs = append(msgs,
+			Message{Role: "assistant", Content: `{"tool":"search"}`},
+			Message{Role: "user", Content: fmt.Sprintf(`{"observation":{"id":"obs-%d","result":"%s"}}`, i, strings.Repeat("x", 500))})
+	}
+	out := elideObservations(msgs, 6)
+	if len(out) != len(msgs) {
+		t.Fatalf("message count changed: %d", len(out))
+	}
+	if out[0].Content != "first prompt" {
+		t.Fatal("first prompt was modified")
+	}
+	for i := 1; i <= 9; i++ {
+		got := out[i*2].Content
+		if i <= 3 {
+			if !strings.Contains(got, `"elided":true`) || !strings.Contains(got, fmt.Sprintf(`"id":"obs-%d"`, i)) {
+				t.Fatalf("observation %d not elided to a stub with its id: %s", i, got)
+			}
+		} else if !strings.Contains(got, strings.Repeat("x", 500)) {
+			t.Fatalf("recent observation %d lost its result", i)
+		}
+	}
+	if msgs[2].Content == out[2].Content {
+		t.Fatal("the transcript itself was modified")
 	}
 }

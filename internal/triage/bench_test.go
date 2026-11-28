@@ -262,6 +262,9 @@ func TestRunBenchStubAndResume(t *testing.T) {
 		if !cfg.DownloadModules {
 			t.Errorf("%s DownloadModules = false, want the bench config passed through", cfg.Case.CVE)
 		}
+		if len(cfg.Fallbacks) != 1 || cfg.Fallbacks[0].Model != "fallback-model" || cfg.Fallbacks[0].Completer == nil {
+			t.Errorf("%s fallbacks = %+v, want the bench fallback passed through", cfg.Case.CVE, cfg.Fallbacks)
+		}
 		if cfg.Case.Commit == "" {
 			t.Errorf("%s empty commit", cfg.Case.CVE)
 		}
@@ -275,6 +278,7 @@ func TestRunBenchStubAndResume(t *testing.T) {
 		if cfg.Case.CVE == "CVE-2025-1" {
 			d.Verdict = VerdictExploitable
 			d.Category = CategoryVulnerable
+			d.Fallbacks = []FallbackResult{{Model: ModelInfo{Requested: "fallback-model"}, Category: CategoryVulnerable, Accepted: true, Verdict: VerdictExploitable}}
 		} else {
 			d.Verdict = VerdictNotAffected
 			d.Category = CategoryCodeNotPresent
@@ -290,6 +294,7 @@ func TestRunBenchStubAndResume(t *testing.T) {
 		Model:           "stub-model",
 		DownloadModules: true,
 		Runner:          runner,
+		Fallbacks:       []FallbackSpec{{Model: "fallback-model", Completer: &scriptedTriageCompleter{}}},
 	}
 
 	first, err := RunBench(context.Background(), cfg)
@@ -339,6 +344,12 @@ func TestRunBenchStubAndResume(t *testing.T) {
 	}
 	if !rows[0].Accepted || rows[0].ToolCalls != 2 || rows[0].Error != "" {
 		t.Errorf("row[0] artifacts = %+v", rows[0])
+	}
+	if rows[0].FallbackModels != "fallback-model" || rows[0].FallbackCategories != "vulnerable" || !rows[0].FallbackAccepted {
+		t.Errorf("row[0] fallback columns = %+v, want the fallback outcome", rows[0])
+	}
+	if rows[1].FallbackModels != "" || rows[1].FallbackCategories != "" || rows[1].FallbackAccepted {
+		t.Errorf("row[1] fallback columns = %+v, want empty", rows[1])
 	}
 	if rows[1].TaskID != "beta" || rows[1].Verdict != VerdictNotAffected {
 		t.Errorf("row[1] = %+v", rows[1])
@@ -514,6 +525,65 @@ func TestRunBenchResumeValidatesIdentity(t *testing.T) {
 		resume(t)
 		assertRerun(t)
 	})
+}
+
+func TestBenchRowsListFallbacks(t *testing.T) {
+	dir := t.TempDir()
+	cases := []BenchCase{
+		{TaskID: "alpha", GroundTruth: "exploitable"},
+		{TaskID: "beta", GroundTruth: "not_exploitable"},
+	}
+	results := map[string]*Decision{
+		"alpha": {
+			Verdict:  VerdictExploitable,
+			Category: CategoryVulnerable,
+			Policy:   PolicyResult{Accepted: true},
+			Fallbacks: []FallbackResult{
+				{Model: ModelInfo{Requested: "model-a"}, Category: CategoryVulnerable, Accepted: false, Verdict: VerdictUnknown},
+				{Model: ModelInfo{Requested: "model-b"}, Category: CategoryRequiresConfiguration, Accepted: true, Verdict: VerdictNotAffected},
+			},
+		},
+		"beta": {
+			Verdict:   VerdictUnknown,
+			Category:  CategoryUncertain,
+			Fallbacks: nil,
+		},
+	}
+	summary := ScoreBench(cases, results)
+	if err := writeBenchOutputs(dir, cases, results, summary); err != nil {
+		t.Fatalf("writeBenchOutputs: %v", err)
+	}
+	rows := readBenchRows(t, filepath.Join(dir, "cases.jsonl"))
+	if len(rows) != 2 {
+		t.Fatalf("cases.jsonl rows = %d, want 2", len(rows))
+	}
+	if rows[0].FallbackModels != "model-a,model-b" {
+		t.Errorf("fallback_models = %q, want the investigators in order", rows[0].FallbackModels)
+	}
+	if rows[0].FallbackCategories != "vulnerable,requires_configuration" {
+		t.Errorf("fallback_categories = %q, want every category in order", rows[0].FallbackCategories)
+	}
+	if !rows[0].FallbackAccepted {
+		t.Error("fallback_accepted = false, want true when any investigator was accepted")
+	}
+	if rows[1].FallbackModels != "" || rows[1].FallbackCategories != "" || rows[1].FallbackAccepted {
+		t.Errorf("row[1] fallback columns = %+v, want empty", rows[1])
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, "cases.jsonl"))
+	if err != nil {
+		t.Fatalf("read cases.jsonl: %v", err)
+	}
+	firstLine, _, _ := strings.Cut(string(raw), "\n")
+	for _, want := range []string{
+		`"fallback_models":"model-a,model-b"`,
+		`"fallback_categories":"vulnerable,requires_configuration"`,
+		`"fallback_accepted":true`,
+	} {
+		if !strings.Contains(firstLine, want) {
+			t.Errorf("cases.jsonl missing %s: %s", want, firstLine)
+		}
+	}
 }
 
 func readBenchRows(t *testing.T, path string) []benchCaseRow {

@@ -184,6 +184,59 @@ func TestWriteReportArtifacts(t *testing.T) {
 	}
 }
 
+func TestFallbackTranscriptFileName(t *testing.T) {
+	for _, tc := range []struct {
+		index int
+		model string
+		want  string
+	}{
+		{0, "deepseek/model v1", "transcript-fallback-0-deepseek_model_v1.jsonl"},
+		{2, `org\model`, "transcript-fallback-2-org_model.jsonl"},
+		{1, "  ", "transcript-fallback-1-unknown.jsonl"},
+	} {
+		if got := fallbackTranscriptFileName(tc.index, tc.model); got != tc.want {
+			t.Errorf("fallbackTranscriptFileName(%d, %q) = %q, want %q", tc.index, tc.model, got, tc.want)
+		}
+	}
+}
+
+func TestDecisionMarkdownFallbackSection(t *testing.T) {
+	d := reportFixtureDecision(VerdictUnknown, CategoryUncertain)
+	d.Policy = PolicyResult{Accepted: false, Reasons: []string{"no decisive claims"}}
+	d.Fallbacks = []FallbackResult{
+		{
+			Model:    ModelInfo{Requested: "fallback-model", Returned: "fallback-model-2026"},
+			Category: CategoryVulnerable,
+			Accepted: true,
+			Verdict:  VerdictExploitable,
+			Reasons:  []string{"decisive claim c1 verified"},
+			Summary:  "The fallback measured the call site.",
+			Usage:    Usage{LLMCalls: 2, ToolCalls: 1},
+		},
+		{
+			Model:   ModelInfo{Requested: "fallback-b"},
+			Verdict: VerdictUnknown,
+			Error:   "no time left",
+		},
+	}
+	card := decisionMarkdown(d)
+	for _, want := range []string{
+		"## Second investigators",
+		"| model | category | accepted | reasons / error |",
+		"| fallback-model | vulnerable | true | decisive claim c1 verified |",
+		"| fallback-b | (none) | false | no time left |",
+	} {
+		if !strings.Contains(card, want) {
+			t.Fatalf("decision.md missing %q\n%s", want, card)
+		}
+	}
+
+	d.Fallbacks = nil
+	if strings.Contains(decisionMarkdown(d), "## Second investigators") {
+		t.Fatal("decision.md wrote a second-investigator section without fallback results")
+	}
+}
+
 func TestVexJustificationMapping(t *testing.T) {
 	want := map[Category]string{
 		CategoryCodeNotPresent:             "component_not_present",

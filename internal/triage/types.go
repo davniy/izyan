@@ -243,6 +243,10 @@ type Advisory struct {
 	Affected      []AffectedPackage   `json:"affected,omitempty"`
 	References    []AdvisoryReference `json:"references,omitempty"`
 	Source        string              `json:"source,omitempty"`
+	// Related lists the advisory ids whose Go affected entries were merged
+	// because the CVE record names them as related: the CVE may cover more Go
+	// modules than the primary record lists.
+	Related []string `json:"related,omitempty"`
 }
 
 // VersionInterval is one affected range exactly as the advisory states it:
@@ -263,6 +267,9 @@ type AffectedPackage struct {
 	Versions    []string          `json:"versions,omitempty"`
 	Symbols     []string          `json:"symbols,omitempty"`
 	ImportPaths []string          `json:"import_paths,omitempty"`
+	// Source names the advisory id that contributed this entry (the requested
+	// id, an alias, or a related advisory).
+	Source string `json:"source,omitempty"`
 }
 
 // AdvisoryReference is one reference URL.
@@ -389,6 +396,11 @@ type Decision struct {
 	ElapsedMS     int64        `json:"elapsed_ms"`
 	Advisory      *Advisory    `json:"advisory,omitempty"`
 	Error         string       `json:"error,omitempty"`
+	// Warning records a non-fatal problem (a repair turn that failed while the
+	// previous answer stayed published). Error is reserved for runs that
+	// produced no answer at all.
+	Warning   string           `json:"warning,omitempty"`
+	Fallbacks []FallbackResult `json:"fallbacks,omitempty"`
 }
 
 // PolicyResult records why the policy accepted or rejected the proposal.
@@ -404,6 +416,27 @@ type PolicyResult struct {
 type ModelInfo struct {
 	Requested string `json:"requested,omitempty"`
 	Returned  string `json:"returned,omitempty"`
+}
+
+// FallbackResult records the second investigator's outcome when the primary
+// model abstained: the same deterministic policy judged it.
+type FallbackResult struct {
+	Model    ModelInfo `json:"model"`
+	Category Category  `json:"category,omitempty"`
+	Accepted bool      `json:"accepted"`
+	Verdict  Verdict   `json:"verdict,omitempty"`
+	Reasons  []string  `json:"reasons,omitempty"`
+	Summary  string    `json:"summary,omitempty"`
+	Usage    Usage     `json:"usage,omitempty"`
+	Error    string    `json:"error,omitempty"`
+}
+
+// FallbackSpec names one second investigator: a model and its completer. When
+// the primary answer is UNKNOWN every spec runs in parallel under the same
+// policy; the first accepted result in list order decides.
+type FallbackSpec struct {
+	Model     string
+	Completer Completer
 }
 
 // Usage is the run's accounting.
@@ -456,6 +489,10 @@ type Config struct {
 	// `go mod download` into <CacheDir>/gomod. Off by default.
 	DownloadModules bool
 	Log             func(format string, args ...any)
+	// Fallbacks are second investigators run in parallel only when the primary
+	// model's answer is UNKNOWN; each answer passes the same policy. The first
+	// accepted result in list order decides. Empty disables the mechanism.
+	Fallbacks []FallbackSpec
 }
 
 // BenchCase is one VEX-Bench task.
@@ -490,6 +527,8 @@ type BenchConfig struct {
 	// provides one through Runner.
 	Completer Completer
 	Log       func(format string, args ...any)
+	// Fallbacks is passed through to every case's Config.
+	Fallbacks []FallbackSpec
 }
 
 // BenchSummary is the aggregate of one benchmark run.

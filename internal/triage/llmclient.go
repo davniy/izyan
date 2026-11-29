@@ -26,12 +26,16 @@ const (
 
 // LLMConfig configures the built-in OpenAI-compatible chat client.
 type LLMConfig struct {
-	BaseURL     string
-	APIKey      string
-	Model       string
-	Timeout     time.Duration
-	MaxTokens   int
-	InsecureTLS bool
+	BaseURL string
+	APIKey  string
+	Model   string
+	// ReasoningEffort is gateway-specific and sent as the top-level
+	// reasoning_effort body field after trimming; empty leaves the gateway
+	// default in place.
+	ReasoningEffort string
+	Timeout         time.Duration
+	MaxTokens       int
+	InsecureTLS     bool
 }
 
 // LoadDotEnv loads KEY=VALUE lines from path into the environment. Blank lines
@@ -78,12 +82,13 @@ func LoadDotEnv(path string) error {
 // LLM_ANALYZE_MODEL. It fails when no base URL or model can be determined.
 func LLMConfigFromEnv(model string) (LLMConfig, error) {
 	cfg := LLMConfig{
-		BaseURL:     strings.TrimSpace(os.Getenv("LLM_BASE_URL")),
-		APIKey:      strings.TrimSpace(os.Getenv("LLM_API_KEY")),
-		Model:       strings.TrimSpace(model),
-		Timeout:     llmDefaultTimeout,
-		MaxTokens:   llmDefaultMaxTokens,
-		InsecureTLS: llmTruthy(os.Getenv("LLM_INSECURE_TLS")),
+		BaseURL:         strings.TrimSpace(os.Getenv("LLM_BASE_URL")),
+		APIKey:          strings.TrimSpace(os.Getenv("LLM_API_KEY")),
+		Model:           strings.TrimSpace(model),
+		ReasoningEffort: strings.TrimSpace(os.Getenv("LLM_REASONING_EFFORT")),
+		Timeout:         llmDefaultTimeout,
+		MaxTokens:       llmDefaultMaxTokens,
+		InsecureTLS:     llmTruthy(os.Getenv("LLM_INSECURE_TLS")),
 	}
 	if cfg.Model == "" {
 		cfg.Model = strings.TrimSpace(os.Getenv("LLM_BUILD_MODEL"))
@@ -122,6 +127,7 @@ type llmCompleter struct {
 // /chat/completions endpoint.
 func NewLLMCompleter(cfg LLMConfig) Completer {
 	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	cfg.ReasoningEffort = strings.TrimSpace(cfg.ReasoningEffort)
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = llmDefaultTimeout
 	}
@@ -144,10 +150,11 @@ type llmChatMessage struct {
 }
 
 type llmChatRequest struct {
-	Model       string           `json:"model"`
-	Messages    []llmChatMessage `json:"messages"`
-	Temperature float64          `json:"temperature"`
-	MaxTokens   int              `json:"max_tokens"`
+	Model           string           `json:"model"`
+	Messages        []llmChatMessage `json:"messages"`
+	Temperature     float64          `json:"temperature"`
+	MaxTokens       int              `json:"max_tokens"`
+	ReasoningEffort string           `json:"reasoning_effort,omitempty"`
 }
 
 type llmChatResponse struct {
@@ -181,10 +188,11 @@ func (c *llmCompleter) Complete(ctx context.Context, system string, messages []M
 		chat = append(chat, llmChatMessage{Role: m.Role, Content: m.Content})
 	}
 	body, err := json.Marshal(llmChatRequest{
-		Model:       c.cfg.Model,
-		Messages:    chat,
-		Temperature: 0,
-		MaxTokens:   c.cfg.MaxTokens,
+		Model:           c.cfg.Model,
+		Messages:        chat,
+		Temperature:     0,
+		MaxTokens:       c.cfg.MaxTokens,
+		ReasoningEffort: c.cfg.ReasoningEffort,
 	})
 	if err != nil {
 		return Reply{}, fmt.Errorf("triage: encode llm request: %w", err)
@@ -255,6 +263,7 @@ func (c *llmCompleter) do(ctx context.Context, body []byte) (Reply, error) {
 		Content:          content,
 		RequestedModel:   c.cfg.Model,
 		ReturnedModel:    parsed.Model,
+		ReasoningEffort:  c.cfg.ReasoningEffort,
 		FinishReason:     choice.FinishReason,
 		PromptTokens:     parsed.Usage.PromptTokens,
 		CompletionTokens: parsed.Usage.CompletionTokens,

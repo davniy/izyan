@@ -1,7 +1,14 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"flag"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -66,4 +73,93 @@ func TestTriageGovulncheckModeFlag(t *testing.T) {
 			t.Fatalf("bench did not parse a valid mode: %v", err)
 		}
 	})
+}
+
+func TestTriageReasoningEffortFlagReachesBothCommands(t *testing.T) {
+	t.Setenv("LLM_REASONING_EFFORT", "")
+	if err := runTriage([]string{"--reasoning-effort= low "}); err == nil ||
+		!strings.Contains(err.Error(), "requires --cve") {
+		t.Fatalf("triage did not parse --reasoning-effort: %v", err)
+	}
+	if got := os.Getenv("LLM_REASONING_EFFORT"); got != "low" {
+		t.Fatalf("LLM_REASONING_EFFORT = %q, want low", got)
+	}
+	if err := runTriageBench([]string{"--reasoning-effort", "none"}); err == nil ||
+		!strings.Contains(err.Error(), "requires --tasks") {
+		t.Fatalf("bench did not parse --reasoning-effort: %v", err)
+	}
+	if got := os.Getenv("LLM_REASONING_EFFORT"); got != "none" {
+		t.Fatalf("LLM_REASONING_EFFORT = %q, want none", got)
+	}
+}
+
+func TestTriageReasoningEffortPrecedenceInRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		flag   string
+		dotenv string
+		want   string
+	}{
+		{name: "flag wins over dotenv", flag: "xhigh", dotenv: "low", want: "xhigh"},
+		{name: "dotenv wins over unset", dotenv: "low", want: "low"},
+		{name: "unset sends nothing", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, key := range []string{"LLM_BASE_URL", "LLM_BUILD_MODEL", "LLM_REASONING_EFFORT"} {
+				t.Setenv(key, "")
+				if err := os.Unsetenv(key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			effort := make(chan *string, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Model           string  `json:"model"`
+					ReasoningEffort *string `json:"reasoning_effort"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode request: %v", err)
+				}
+				if body.Model != "request-model" {
+					t.Errorf("model = %q, want request-model", body.Model)
+				}
+				effort <- body.ReasoningEffort
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"model":"served-model","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`)
+			}))
+			t.Cleanup(srv.Close)
+
+			dotenv := filepath.Join(t.TempDir(), ".env")
+			content := fmt.Sprintf("LLM_BASE_URL=%s\nLLM_BUILD_MODEL=request-model\n", srv.URL)
+			if tc.dotenv != "" {
+				content += "LLM_REASONING_EFFORT=" + tc.dotenv + "\n"
+			}
+			if err := os.WriteFile(dotenv, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := triageApplyReasoningEffort(tc.flag); err != nil {
+				t.Fatalf("apply flag: %v", err)
+			}
+			completer, model, err := triageCompleter(dotenv, "")
+			if err != nil {
+				t.Fatalf("triageCompleter: %v", err)
+			}
+			if model != "request-model" {
+				t.Fatalf("model = %q, want request-model", model)
+			}
+			if _, err := completer.Complete(context.Background(), "", nil); err != nil {
+				t.Fatalf("Complete: %v", err)
+			}
+			got := <-effort
+			if tc.want == "" {
+				if got != nil {
+					t.Fatalf("reasoning_effort = %q, want absent", *got)
+				}
+				return
+			}
+			if got == nil || *got != tc.want {
+				t.Fatalf("reasoning_effort = %v, want %q", got, tc.want)
+			}
+		})
+	}
 }

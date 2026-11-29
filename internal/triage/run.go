@@ -216,6 +216,7 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 			d.Usage = res.Usage
 			d.Model.Requested = firstNonEmpty(res.Model.Requested, d.Model.Requested)
 			d.Model.Returned = res.Model.Returned
+			d.Model.ReasoningEffort = firstNonEmpty(res.Model.ReasoningEffort, d.Model.ReasoningEffort)
 		}
 		writeTranscript(cfg, res)
 		return fail(err)
@@ -238,6 +239,7 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	d.Usage = res.Usage
 	d.Model.Requested = firstNonEmpty(res.Model.Requested, d.Model.Requested)
 	d.Model.Returned = res.Model.Returned
+	d.Model.ReasoningEffort = firstNonEmpty(res.Model.ReasoningEffort, d.Model.ReasoningEffort)
 
 	if d.Policy.Accepted {
 		d.Verdict = d.Category.Verdict()
@@ -767,6 +769,7 @@ func investigateFallback(ctx context.Context, cfg Config, env Env, adv *Advisory
 	if res != nil {
 		out.result.Model.Requested = firstNonEmpty(res.Model.Requested, out.result.Model.Requested)
 		out.result.Model.Returned = res.Model.Returned
+		out.result.Model.ReasoningEffort = res.Model.ReasoningEffort
 		out.result.Usage = res.Usage
 		writeFallbackTranscript(cfg, index, firstNonEmpty(out.result.Model.Requested, spec.Model), res)
 	}

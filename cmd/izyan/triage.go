@@ -27,6 +27,7 @@ func runTriage(args []string) error {
 	var fallbackModels fallbackModelList
 	fs.Var(&fallbackModels, "fallback-model", "second investigator model used when the primary abstains (repeatable)")
 	llmEnv := fs.String("llm-env", "", "dotenv file with LLM_* variables")
+	reasoningEffort := fs.String("reasoning-effort", "", "gateway-specific reasoning effort for every model call (default: gateway default)")
 	maxTools := fs.Int("max-tool-calls", 24, "tool-call budget")
 	timeout := fs.Duration("timeout", 10*time.Minute, "per-case deadline")
 	cacheDir := fs.String("cache-dir", "", "advisory and fetch cache (default <out>/cache)")
@@ -39,6 +40,9 @@ func runTriage(args []string) error {
 	gvConc := fs.Int("govulncheck-max-concurrent", 0, "govulncheck processes at once (0: 16GiB budget / mem limit; -1: unbounded)")
 	gvMode := triageGovulncheckModeFlag(fs)
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := triageApplyReasoningEffort(*reasoningEffort); err != nil {
 		return err
 	}
 	if *cve == "" || *repo == "" || *out == "" {
@@ -113,6 +117,7 @@ func runTriageBench(args []string) error {
 	var fallbackModels fallbackModelList
 	fs.Var(&fallbackModels, "fallback-model", "second investigator model used when the primary abstains (repeatable)")
 	llmEnv := fs.String("llm-env", "", "dotenv file with LLM_* variables")
+	reasoningEffort := fs.String("reasoning-effort", "", "gateway-specific reasoning effort for every model call (default: gateway default)")
 	timeout := fs.Duration("timeout", 15*time.Minute, "per-case deadline")
 	cacheDir := fs.String("cache-dir", "", "advisory and fetch cache (default <out>/cache)")
 	downloadModules := fs.Bool("download-modules", false, "fetch missing module sources with go mod download")
@@ -124,6 +129,9 @@ func runTriageBench(args []string) error {
 	gvConc := fs.Int("govulncheck-max-concurrent", 0, "govulncheck processes at once (0: 16GiB budget / mem limit; -1: unbounded)")
 	gvMode := triageGovulncheckModeFlag(fs)
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := triageApplyReasoningEffort(*reasoningEffort); err != nil {
 		return err
 	}
 	if *tasks == "" || *repos == "" || *out == "" {
@@ -170,6 +178,22 @@ func runTriageBench(args []string) error {
 		summary.Accuracy, summary.DecidedRate, summary.SafeClearRate,
 		summary.ExploitabilityRecall, summary.CategoryCorrect)
 	fmt.Printf("metrics: %s\n", filepath.Join(*out, "metrics.json"))
+	return nil
+}
+
+// triageApplyReasoningEffort exports the flag into LLM_REASONING_EFFORT before
+// LoadDotEnv runs, so the flag wins over the dotenv file while the file still
+// wins over an unset variable. An empty flag leaves the environment untouched.
+// The value is gateway-specific and not validated here: an unsupported level
+// surfaces as the gateway's own error.
+func triageApplyReasoningEffort(value string) error {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+	if err := os.Setenv("LLM_REASONING_EFFORT", value); err != nil {
+		return fmt.Errorf("set LLM_REASONING_EFFORT: %w", err)
+	}
 	return nil
 }
 

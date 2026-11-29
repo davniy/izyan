@@ -236,6 +236,9 @@ func (s *session) continueToFinal(ctx context.Context, feedback string) error {
 		if reply.ReturnedModel != "" {
 			s.model.Returned = reply.ReturnedModel
 		}
+		if reply.ReasoningEffort != "" {
+			s.model.ReasoningEffort = reply.ReasoningEffort
+		}
 
 		s.messages = append(s.messages, Message{Role: "assistant", Content: reply.Content})
 		content := stripReasoningBlocks(reply.Content)

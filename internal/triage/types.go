@@ -483,8 +483,9 @@ type PolicyResult struct {
 
 // ModelInfo records the provider identity of the run.
 type ModelInfo struct {
-	Requested string `json:"requested,omitempty"`
-	Returned  string `json:"returned,omitempty"`
+	Requested       string `json:"requested,omitempty"`
+	Returned        string `json:"returned,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 // FallbackResult records the second investigator's outcome when the primary
@@ -531,6 +532,7 @@ type Reply struct {
 	Content          string
 	RequestedModel   string
 	ReturnedModel    string
+	ReasoningEffort  string
 	FinishReason     string
 	PromptTokens     int64
 	CompletionTokens int64

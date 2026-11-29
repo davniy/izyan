@@ -449,6 +449,18 @@ izyan triage bench --tasks <vex_bench.jsonl> --repos-dir <repos> --out /tmp/benc
 from the environment. `--download-modules` lets the run fetch the affected
 modules' source into `<out>/cache/gomod` when it is not cached.
 
+`--reasoning-effort <value>` (default empty) sets the gateway-specific reasoning
+level for every model call — the primary and each `--fallback-model`. The flag
+is exported as `LLM_REASONING_EFFORT` right after the flags are parsed, before
+the dotenv file loads, so the flag wins over `--llm-env` and the file wins over
+an unset variable. The value is trimmed but not validated: the engine sends it
+as the top-level `reasoning_effort` string on `POST <base>/chat/completions`,
+the shape this gateway honours; the opencode model `reasoningEffort` and the
+LiteLLM `extraBody.extra_body.reasoning_effort` shapes are silently ignored by
+it. An empty value sends no field and keeps the gateway default. An unsupported
+level fails at the gateway with its own HTTP 400 message, and a 400 is not
+retried.
+
 `--govulncheck-mode off|lazy|always` (default `lazy`) selects when the
 call graph runs; an unknown value is a flag error. `--govulncheck-bin`,
 `--govulncheck-db` (`file://` for a local mirror),
@@ -489,6 +501,8 @@ repeat and DeepSeek-V4.1-Flash), one pass each:
 | 19 | scan off, same binary as run 18 | 21/30 | 18 | 0 | 3 | 9 | 0 | 4/7 | 14/23 | 33 min |
 | 22 | quality round (quoted-form absence, re-citation, release form, bracket-tail repair, closure rules); lazy scan with best-effort scans and parallel roots | 27/30 | 25 | 0 | 2 | 3 | 0 | 7/7 | 18/23 | 36 min |
 | 23 | same binary, scan off | 25/30 | 21 | 0 | 4 | 5 | 0 | 6/7 | 15/23 | 31 min |
+| 24 | same binary, lazy scan, `--reasoning-effort low` | 26/30 | 23 | 0 | 3 | 4 | 0 | 6/7 | 17/23 | 32 min |
+| 25 | same binary, lazy scan, `--reasoning-effort none` | 15/30 | 14 | 0 | 1 | 15 | 0 | 2/7 | 12/23 | 24 min |
 
 Across runs 11 and 12 the primary model decided 22–23 cases and the second
 investigators 2 (DeepSeek: podman CVE-2023-48795 and one of helm CVE-2021-21334
@@ -599,13 +613,45 @@ Earlier arms on the same corpus (`eval/baselines/vexbench/`):
 | lean triage, eager govulncheck, rules of runs 15–16 (historical) | 23–24/30 | 19–21 | **0** | 6–7/7 | 13–14/23 |
 | lean triage, quality round, lazy govulncheck (run 22) | 27/30 | 25 | **0** | 7/7 | 18/23 |
 | lean triage, quality round, scan off (run 23) | 25/30 | 21 | **0** | 6/7 | 15/23 |
+| lean triage, quality round, lazy govulncheck, reasoning `low` (run 24) | 26/30 | 23 | **0** | 6/7 | 17/23 |
 
-Reading: the lean tool decides 70–90% of the corpus with zero false-safes in
-every run since 11 and 18–25 correct answers; the best run (22) leaves the
-two lexical false positives the bench labels non-exploitable (a vendored
-dependency that really calls `protojson.Unmarshal`, a first-party
-`schema.Decoder.Decode` on query parameters). One run moves two or three
-cases either way, so the honest comparison is by band: the lazy scan decides
-as much as the lexical rules do and costs 36–56 minutes against 31–33 without
-it; the eager scan cost 73–85. A plain agent still clears more safe cases, at
-the cost of one false-safe per run.
+Reading: with the gateway's default reasoning level or `low`, the lean tool
+decides 70–90% of the corpus with zero false-safes in every run since 11 and
+18–25 correct answers; the best run (22) leaves the two lexical false
+positives the bench labels non-exploitable (a vendored dependency that really
+calls `protojson.Unmarshal`, a first-party `schema.Decoder.Decode` on query
+parameters). One run moves two or three cases either way, so the honest
+comparison is by band: the lazy scan decides as much as the lexical rules do
+and costs 32–56 minutes against 31–33 without it; the eager scan cost 73–85.
+A plain agent still clears more safe cases, at the cost of one false-safe per
+run.
+
+### Reasoning effort
+
+Both gateway models default to their highest reasoning level. On one
+triage-like prompt, two samples each (reasoning tokens, wall time):
+Qwen3.8-27B default 591 / 3.1–3.4 s, `medium` 798 / 4.2–5.4 s, `low` 591 /
+4.4 s, `none` 0 / 1.2–1.7 s; DeepSeek-V4.1-Flash default 4645–9052 / 17–27 s,
+`medium` 10428–16000 / 32–40 s (one sample hit `max_tokens` and returned an
+empty answer), `low` 2519–5271 / 10–18 s, `none` 0 / 1.3–1.9 s. The default is
+the highest level, and the second investigator (DeepSeek) is where the time
+goes, so `--reasoning-effort low` (or `LLM_REASONING_EFFORT=low`) is the lever.
+`--reasoning-effort none` switches thinking off; it is the fastest setting and
+also turns a reasoning model into a plain one, so it is not the default here.
+The engine sends only the top-level `reasoning_effort` body field on
+`POST <base>/chat/completions`; the opencode-style model `reasoningEffort` and
+the LiteLLM `extraBody.extra_body.reasoning_effort` shapes are ignored by this
+gateway. Two full runs measured the lever on the corpus (lazy scan, the
+reviewed code). `low` decided 26 and answered 23 correctly in 31.5 minutes
+against 27 and 25 in 36.4 minutes on the default: the same quality within the
+run-to-run band, 13% less wall clock, the second investigators' share down
+from 67 to 51 case-minutes, the slowest call still 239 s. The Qwen calls did
+not get cheaper (1888 against 1683 completion tokens per call) and their
+median latency did not improve (10.5 s against 6.1 s on a quieter evening):
+on this gateway `low` changes little for Qwen, and the saving came from fewer
+and shorter DeepSeek sessions. `none` is a different tool: the median call
+fell to 2.4 s, the slowest to 17 s, the run took 24 minutes — and the model
+abstained on half the corpus (15 decided, recall 2/7) while making almost
+twice the calls (765 against 398) in tool loops and repairs. `low` is the
+level to use here; `none` is not for this engine. The flag applies to the
+primary and every fallback model.

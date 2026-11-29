@@ -109,8 +109,8 @@ func (r *sessionResult) Transcript() []Message {
 // runSession drives the bounded tool-call protocol. It returns an error for
 // every unrecoverable malformed turn and for a tool call issued after the
 // session demanded the final answer; it never invents a final answer.
-func runSession(ctx context.Context, cfg Config, adv *Advisory, g *ModuleGraph, seed []Observation) (*sessionResult, error) {
-	s, err := newSession(cfg, adv, g, seed)
+func runSession(ctx context.Context, cfg Config, env Env, g *ModuleGraph, seed []Observation) (*sessionResult, error) {
+	s, err := newSession(cfg, env, g, seed)
 	if err != nil {
 		return nil, err
 	}
@@ -121,8 +121,10 @@ func runSession(ctx context.Context, cfg Config, adv *Advisory, g *ModuleGraph, 
 }
 
 // newSession builds the initial transcript and records the seed observations
-// as citable evidence with their original ids.
-func newSession(cfg Config, adv *Advisory, g *ModuleGraph, seed []Observation) (*session, error) {
+// as citable evidence with their original ids. The environment is the one the
+// case already measured: a scan taken before the session, and later the lazy
+// scan, stay visible to every tool call and replay.
+func newSession(cfg Config, env Env, g *ModuleGraph, seed []Observation) (*session, error) {
 	if cfg.Completer == nil {
 		return nil, fmt.Errorf("triage session: no completer configured")
 	}
@@ -144,7 +146,7 @@ func newSession(cfg Config, adv *Advisory, g *ModuleGraph, seed []Observation) (
 	}
 	s := &session{
 		cfg:          cfg,
-		env:          Env{Repo: cfg.Case.RepoPath, CacheDir: cfg.CacheDir, Sources: cfg.Sources, Advisory: adv, Govulncheck: cfg.Govulncheck},
+		env:          env,
 		system:       BuildSystemPrompt(),
 		seed:         seed,
 		observations: map[string]Observation{},
@@ -159,7 +161,7 @@ func newSession(cfg Config, adv *Advisory, g *ModuleGraph, seed []Observation) (
 		}
 		s.observations[o.ID] = o
 	}
-	s.messages = []Message{{Role: "user", Content: BuildUserPrompt(&cfg, adv, g, s.seed)}}
+	s.messages = []Message{{Role: "user", Content: BuildUserPrompt(&cfg, env.Advisory, g, s.seed)}}
 	return s, nil
 }
 

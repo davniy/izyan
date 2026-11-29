@@ -205,6 +205,43 @@ func TestBuildUserPromptDependencySources(t *testing.T) {
 	})
 }
 
+func TestPromptPackageLevelRecord(t *testing.T) {
+	const sentence = "A record=package-level line is not reachability evidence: the record names no symbols, so decide from the lexical forms."
+	system := BuildSystemPrompt()
+	flat := strings.Join(strings.Fields(system), " ")
+	if !strings.Contains(flat, sentence) {
+		t.Fatalf("system prompt lacks the package-level sentence:\n%s", system)
+	}
+	if strings.Contains(flat, "For an advisory that names no symbols,") {
+		t.Fatal("system prompt keeps the replaced no-symbol example")
+	}
+	if got := strings.Count(system, "record=package-level"); got != 1 {
+		t.Fatalf("system prompt names record=package-level %d times, want one sentence", got)
+	}
+
+	adv := &Advisory{ID: "CVE-2025-0001", Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   "example.com/dep",
+	}}}
+	result := "govulncheck status=ok db=https://vuln.go.dev db_modified=2026-11-24T15:56:00Z tool=v1.9.0 go=go1.26.1 patterns=./... modules=1\n" +
+		"CVE-2025-0001: level=symbol module=example.com/dep record=package-level\n" +
+		"  note: the record names no symbols; govulncheck counts every function of the module as vulnerable, so no trace can show that the vulnerable function is reached\n" +
+		"other findings: 0\n"
+	seed := []Observation{{
+		ID:     "pre-1",
+		Kind:   KindGovulncheck,
+		Args:   map[string]any{"modules": []string{"example.com/dep"}},
+		Result: result,
+		Hash:   obsHashText(result),
+	}}
+	prompt := BuildUserPrompt(&Config{Case: Case{CVE: "CVE-2025-0001"}}, adv, &ModuleGraph{MainPath: "example.com/app"}, seed)
+	for _, want := range []string{"record=package-level", "note: the record names no symbols"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("user prompt missing %q\n--- prompt ---\n%s", want, prompt)
+		}
+	}
+}
+
 func TestModuleForPackageFallback(t *testing.T) {
 	g := &ModuleGraph{Modules: []Module{
 		{Path: "example.com/a", Version: "v1.0.0"},
@@ -270,5 +307,39 @@ func TestUserPromptListsRelatedAdvisories(t *testing.T) {
 	noRelated := &Advisory{ID: "CVE-2023-44487", Affected: adv.Affected[:1]}
 	if strings.Contains(BuildUserPrompt(nil, noRelated, nil, nil), "## Related advisories") {
 		t.Fatal("related advisories section must be absent when nothing is related")
+	}
+}
+
+func TestPromptUnmeasuredGovulncheck(t *testing.T) {
+	system := BuildSystemPrompt()
+	for _, want := range []string{
+		"call graph was not measured",
+		"decide from the lexical forms",
+		"govulncheck_* claims",
+		"may show the measurement later",
+	} {
+		if !strings.Contains(system, want) {
+			t.Fatalf("system prompt does not describe an unmeasured call graph (%q)", want)
+		}
+	}
+	if strings.Contains(system, "The pre-measured govulncheck observation is the authoritative") {
+		t.Fatal("system prompt still makes a pre-measured scan unconditional")
+	}
+
+	adv := &Advisory{ID: "CVE-2025-0001", Affected: []AffectedPackage{{
+		Ecosystem: "Go", Package: "example.com/dep", Symbols: []string{"Run"},
+	}}}
+	prompt := BuildUserPrompt(&Config{Case: Case{CVE: "CVE-2025-0001"}}, adv, &ModuleGraph{MainPath: "example.com/app"}, nil)
+	for _, want := range []string{
+		"When it carries none, the call graph was not measured",
+		"do not cite govulncheck_* claims",
+		"may show it later",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("tool reference does not describe an unmeasured call graph (%q):\n%s", want, prompt)
+		}
+	}
+	if strings.Contains(prompt, "| govulncheck |") {
+		t.Fatal("an unmeasured case rendered a govulncheck observation")
 	}
 }

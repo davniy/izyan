@@ -94,7 +94,7 @@ func ExecuteObservation(ctx context.Context, env Env, kind ObservationKind, args
 	case KindFixCheck:
 		text, err = executeFixCheck(ctx, env, args)
 	case KindGovulncheck:
-		text = RenderGovulncheck(env.Advisory, RunGovulncheck(ctx, env, env.Govulncheck, nil))
+		text, err = executeGovulncheck(env)
 	case KindFetch:
 		text, err = executeFetch(ctx, env, args)
 	default:
@@ -107,6 +107,36 @@ func ExecuteObservation(ctx context.Context, env Env, kind ObservationKind, args
 		return "", "", err
 	}
 	return text, obsHashText(text), nil
+}
+
+// executeGovulncheck renders the case's measured scan. A tool request or a
+// verification replay never schedules a new scan: an OK scan is re-parsed from
+// the raw stream recorded for this case, and a measured failure is rendered
+// from its status. Without a measured scan the request is an error, which is
+// the same fact an off-mode run reports to the model.
+func executeGovulncheck(env Env) (string, error) {
+	scan := env.GovulncheckScan
+	if scan == nil {
+		return "", fmt.Errorf("%s", govulncheckUnavailableReason)
+	}
+	if scan.Status != govulncheckStatusOK {
+		return RenderGovulncheck(env.Advisory, scan), nil
+	}
+	// A scan shared through a flight may have been measured into another
+	// cache directory; replay the owner's raw stream, not the caller's empty
+	// one.
+	cacheDir := scan.cacheDir
+	if cacheDir == "" {
+		cacheDir = env.CacheDir
+	}
+	replayed, err := readGovulncheckStreamCache(cacheDir, scan.cacheKey, env.Repo, scan.ToolVersion, scan.GoVersion)
+	if err != nil {
+		// An invalid or unreadable entry is not a measurement. Report it on
+		// the replay error path; never return text that the stale in-memory
+		// scan could make look like evidence.
+		return "", err
+	}
+	return RenderGovulncheck(env.Advisory, replayed), nil
 }
 
 // ReplayObservation recomputes an observation. Fetch replays from the body

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -391,6 +392,76 @@ func TestRunBenchStubAndResume(t *testing.T) {
 	}
 }
 
+func TestBenchGovulncheckModeClamp(t *testing.T) {
+	root := t.TempDir()
+	tasksPath := filepath.Join(root, "tasks.jsonl")
+	writeBenchTasks(t, tasksPath,
+		`{"task_id":"alpha","repo_url":"https://github.com/acme/alpha","commit_sha":"`+benchSHAAlpha+`","cve_id":"CVE-2025-1","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go"}}`,
+		`{"task_id":"beta","repo_url":"https://github.com/acme/beta","commit_sha":"`+benchSHABeta+`","cve_id":"CVE-2025-2","ground_truth":"not_exploitable","ground_truth_category":"code_not_present","metadata":{"language":"go"}}`,
+	)
+	repos := filepath.Join(root, "repos")
+	for _, p := range []string{
+		filepath.Join(repos, "acme", "alpha", benchSHAAlpha),
+		filepath.Join(repos, "acme", "beta", benchSHABeta),
+	} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatalf("mkdir snapshot: %v", err)
+		}
+	}
+	fake, _ := writeGovulncheckFake(t, t.TempDir(), govulncheckLeanStream)
+	missing := filepath.Join(t.TempDir(), "missing-govulncheck")
+	runner := func(ctx context.Context, cfg Config) (*Decision, error) {
+		return &Decision{
+			SchemaVersion: SchemaVersion,
+			Case:          CaseInfo{CVE: cfg.Case.CVE, RepoPath: cfg.Case.RepoPath, Commit: cfg.Case.Commit},
+			Verdict:       VerdictUnknown,
+			Category:      CategoryUncertain,
+		}, nil
+	}
+
+	tests := []struct {
+		name    string
+		mode    GovulncheckMode
+		bin     string
+		maxConc int
+		clamp   bool
+	}{
+		{name: "empty mode", mode: "", bin: fake, maxConc: 1},
+		{name: "lazy", mode: GovulncheckModeLazy, bin: fake, maxConc: 1},
+		{name: "off", mode: GovulncheckModeOff, bin: fake, maxConc: 1},
+		{name: "always", mode: GovulncheckModeAlways, bin: fake, maxConc: 1, clamp: true},
+		{name: "always missing binary", mode: GovulncheckModeAlways, bin: missing, maxConc: 1},
+		{name: "always unbounded", mode: GovulncheckModeAlways, bin: fake, maxConc: -1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs []string
+			_, err := RunBench(context.Background(), BenchConfig{
+				TasksPath: tasksPath,
+				ReposDir:  repos,
+				OutDir:    filepath.Join(t.TempDir(), "out"),
+				Workers:   5,
+				Timeout:   time.Second,
+				Runner:    runner,
+				Govulncheck: GovulncheckConfig{
+					Mode:          tc.mode,
+					Bin:           tc.bin,
+					MaxConcurrent: tc.maxConc,
+				},
+				Log: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+			})
+			if err != nil {
+				t.Fatalf("RunBench: %v", err)
+			}
+			joined := strings.Join(logs, "\n")
+			clamped := strings.Contains(joined, "bench workers 5 -> 1")
+			if clamped != tc.clamp {
+				t.Fatalf("clamp = %t, want %t; logs:\n%s", clamped, tc.clamp, joined)
+			}
+		})
+	}
+}
+
 func TestRunBenchResumeValidatesIdentity(t *testing.T) {
 	root := t.TempDir()
 	tasksPath := filepath.Join(root, "tasks.jsonl")
@@ -525,6 +596,76 @@ func TestRunBenchResumeValidatesIdentity(t *testing.T) {
 		resume(t)
 		assertRerun(t)
 	})
+}
+
+func TestRunBenchResumeMissingSnapshotIsNotScored(t *testing.T) {
+	root := t.TempDir()
+	tasksPath := filepath.Join(root, "tasks.jsonl")
+	writeBenchTasks(t, tasksPath,
+		`{"task_id":"alpha","repo_url":"https://github.com/acme/alpha","commit_sha":"`+benchSHAAlpha+`","cve_id":"CVE-2025-1","ground_truth":"not_exploitable","ground_truth_category":"code_not_present","metadata":{"language":"go"}}`,
+	)
+	repos := filepath.Join(root, "repos")
+	snapshot := filepath.Join(repos, "acme", "alpha", benchSHAAlpha)
+	if err := os.MkdirAll(snapshot, 0o755); err != nil {
+		t.Fatalf("mkdir snapshot: %v", err)
+	}
+	out := filepath.Join(root, "out")
+	var calls atomic.Int32
+	runner := func(ctx context.Context, cfg Config) (*Decision, error) {
+		calls.Add(1)
+		return &Decision{
+			SchemaVersion: SchemaVersion,
+			Case:          CaseInfo{CVE: cfg.Case.CVE, RepoPath: cfg.Case.RepoPath, Commit: cfg.Case.Commit},
+			Verdict:       VerdictNotAffected,
+			Category:      CategoryCodeNotPresent,
+			Policy:        PolicyResult{Accepted: true},
+		}, nil
+	}
+	cfg := BenchConfig{
+		TasksPath: tasksPath,
+		ReposDir:  repos,
+		OutDir:    out,
+		Workers:   1,
+		Timeout:   time.Second,
+		Model:     "stub-model",
+		Runner:    runner,
+	}
+
+	first, err := RunBench(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("first RunBench: %v", err)
+	}
+	if first.Decided != 1 || first.Correct != 1 || first.SafeClearRate != 1 {
+		t.Fatalf("first summary = %+v, want the safe case scored", first)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("first run called runner %d times, want 1", got)
+	}
+
+	if err := os.RemoveAll(snapshot); err != nil {
+		t.Fatalf("remove snapshot: %v", err)
+	}
+	second, err := RunBench(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("second RunBench: %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("runner called %d times, want the missing snapshot to stay a fresh failure", got)
+	}
+	if second.Decided != 0 || second.Correct != 0 || second.FalseSafe != 0 || second.Failed != 1 {
+		t.Fatalf("second summary = %+v, want the case failed, not scored safe", second)
+	}
+	raw, err := os.ReadFile(filepath.Join(out, "cases", "alpha", decisionJSONName))
+	if err != nil {
+		t.Fatalf("decision.json after snapshot removal: %v", err)
+	}
+	var d Decision
+	if err := json.Unmarshal(raw, &d); err != nil {
+		t.Fatalf("decode decision.json: %v", err)
+	}
+	if d.Verdict != VerdictUnknown || d.Error != "snapshot missing" {
+		t.Fatalf("resumed decision = %+v, want the fresh missing-snapshot failure", d)
+	}
 }
 
 func TestBenchRowsListFallbacks(t *testing.T) {

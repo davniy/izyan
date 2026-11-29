@@ -2,13 +2,21 @@ package triage
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -19,6 +27,13 @@ import (
 func TestMain(m *testing.M) {
 	govulncheckLookPath = func(string) (string, error) { return "", exec.ErrNotFound }
 	govulncheckHomeDir = func() (string, error) { return "", nil }
+	// The default public database is never contacted by a fake scanner: its
+	// freshness lookup is pre-seeded with a completed miss.
+	entry := &govulncheckDBEntry{done: make(chan struct{})}
+	close(entry.done)
+	govulncheckDBMemo.Lock()
+	govulncheckDBMemo.entries[govulncheckDefaultDB] = entry
+	govulncheckDBMemo.Unlock()
 	os.Exit(m.Run())
 }
 
@@ -30,10 +45,19 @@ const govulncheckCanned = `{"config":{"scanner_version":"v1.9.0","go_version":"g
 {"SBOM":{"go_version":"go1.26.1","modules":[{"path":"github.com/acme/app","version":""},{"path":"github.com/quic-go/quic-go","version":"v0.48.0"},{"path":"google.golang.org/protobuf","version":"v1.30.0"}],"roots":["github.com/acme/app"]}}
 {"osv":{"id":"GO-2024-2611","aliases":["CVE-2024-2611"]}}
 {"finding":{"osv":"GO-2024-2611","fixed_version":"v1.33.0","trace":[{"module":"google.golang.org/protobuf","package":"google.golang.org/protobuf/encoding/protojson"}]}}
-{"osv":{"id":"GO-2025-3735","aliases":["CVE-2025-3735"]}}
+{"osv":{"id":"GO-2025-3735","aliases":["CVE-2025-3735"],"affected":[{"package":{"ecosystem":"Go","name":"github.com/quic-go/quic-go"},"ecosystem_specific":{"imports":[{"path":"github.com/quic-go/quic-go","symbols":["SetToken"]}]}}]}}
 {"finding":{"osv":"GO-2025-3735","fixed_version":"v0.50.1","trace":[{"module":"github.com/quic-go/quic-go","package":"github.com/quic-go/quic-go/internal/ackhandler","function":"OnLossDetectionTimeout","receiver":"sentPacketHandler","position":{"filename":"internal/ackhandler/sent_packet_handler.go","offset":100,"line":412,"column":2}},{"module":"github.com/quic-go/quic-go","package":"github.com/quic-go/quic-go","function":"SetToken","position":{"filename":"internal/server/handler.go","offset":10,"line":56,"column":1}}]}}
 {"osv":{"id":"GO-2025-9999","aliases":["CVE-2025-9999"]}}
 {"finding":{"osv":"GO-2025-9999","trace":[{"module":"example.com/other"}]}}
+`
+
+// govulncheckPackageWideStream has an OSV record that names no symbols, so
+// govulncheck counts every function of the module as vulnerable, yet the tool
+// still reports a symbol-level call trace into the module.
+const govulncheckPackageWideStream = `{"config":{"scanner_version":"v1.9.0","go_version":"go1.26.1","db":"https://vuln.go.dev","db_last_modified":"2026-11-24T15:56:00Z"}}
+{"SBOM":{"go_version":"go1.26.1","modules":[{"path":"example.com/vulnlib","version":"v1.0.0"}]}}
+{"osv":{"id":"GO-2024-0001","aliases":["CVE-2024-0001"]}}
+{"finding":{"osv":"GO-2024-0001","fixed_version":"v1.2.0","trace":[{"module":"example.com/vulnlib","package":"example.com/vulnlib","function":"Run","position":{"filename":"run.go","line":10}},{"module":"example.com/product","function":"ServeAgent","position":{"filename":"main.go","line":5}}]}}
 `
 
 // writeGovulncheckFake writes a script that records its argv and build
@@ -71,12 +95,32 @@ func readFakeGovulncheckLog(t *testing.T, path string) []string {
 	return strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
 }
 
+// fakeGovulncheckScanCount counts actual -json executions, not -version
+// probes. A missing log means the binary was never invoked at all.
+func fakeGovulncheckScanCount(t *testing.T, path string) int {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0
+	}
+	if err != nil {
+		t.Fatalf("read fake log: %v", err)
+	}
+	count := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.Contains(line, "ARGV: -json") {
+			count++
+		}
+	}
+	return count
+}
+
 func TestParseGovulncheckStream(t *testing.T) {
 	repo := t.TempDir()
 	stream := govulncheckCanned + `{"finding":{"osv":"GO-2025-VENDOR","trace":[{"module":"example.com/dep","package":"example.com/dep","function":"Call","position":{"filename":"vendor/example.com/dep/dep.go","line":7}},{"module":"example.com/dep","package":"example.com/dep","function":"Main","position":{"filename":"vendor/example.com/dep/main.go","line":9}}]}}
 {"finding":{"osv":"GO-2025-TEST","trace":[{"module":"example.com/dep","package":"example.com/dep","function":"Call","position":{"filename":"pkg/run.go","line":7}},{"module":"example.com/dep","package":"example.com/dep","function":"TestCall","position":{"filename":"pkg/run_test.go","line":9}}]}}
 {"finding":{"osv":"GO-2025-ABS","trace":[{"module":"example.com/dep","function":"Call","position":{"filename":"/outside/snapshot/file.go","line":7}},{"module":"example.com/dep","function":"Main","position":{"filename":"/outside/snapshot/main.go","line":9}}]}}
-{"finding":`
+`
 	scan := parseGovulncheckStream([]byte(stream), repo)
 
 	if scan.DB != "https://vuln.go.dev" || scan.DBModified != "2026-11-24T15:56:00Z" {
@@ -94,8 +138,11 @@ func TestParseGovulncheckStream(t *testing.T) {
 	if !govulncheckIDMatches(scan, "GO-2024-2611", "CVE-2024-2611") {
 		t.Fatal("alias did not match the advisory id")
 	}
-	if best := bestGovulncheckFinding(scan, "CVE-2024-2611"); best == nil || best.Level != govulncheckLevelPackage {
-		t.Fatalf("alias lookup = %+v", best)
+	if !scan.OSV["GO-2024-2611"].PackageLevel || scan.OSV["GO-2025-3735"].PackageLevel {
+		t.Fatalf("record scope = %+v / %+v", scan.OSV["GO-2024-2611"], scan.OSV["GO-2025-3735"])
+	}
+	if best, scanID := bestGovulncheckFinding(scan, "CVE-2024-2611"); best == nil || best.Level != govulncheckLevelPackage || scanID != "GO-2024-2611" {
+		t.Fatalf("alias lookup = %+v from %q", best, scanID)
 	}
 
 	pkg := scan.Findings["GO-2024-2611"]
@@ -135,6 +182,370 @@ func TestParseGovulncheckStream(t *testing.T) {
 	}
 	if got := scan.Findings["GO-2025-ABS"]; len(got) != 1 || got[0].Entry != govulncheckEntryNone {
 		t.Fatalf("outside-snapshot entry = %+v", got)
+	}
+}
+
+func TestParseGovulncheckStreamMalformed(t *testing.T) {
+	stream := `{"config":{"scanner_version":"v1.9.0","go_version":"go1.26.1"}}` + "\n" +
+		`{"osv":{"id":"GO-2025-0001"},"finding":`
+	scan := parseGovulncheckStream([]byte(stream), t.TempDir())
+	if !scan.malformed || scan.Status != govulncheckStatusFailed || scan.Reason != "malformed govulncheck output" {
+		t.Fatalf("truncated stream = malformed=%t status=%s reason=%q", scan.malformed, scan.Status, scan.Reason)
+	}
+}
+
+func TestRunGovulncheckMalformedStream(t *testing.T) {
+	const truncated = `{"finding":`
+	newRepo := func(t *testing.T) string {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		return repo
+	}
+
+	t.Run("fresh scan", func(t *testing.T) {
+		repo := newRepo(t)
+		cache := t.TempDir()
+		bin, _ := writeGovulncheckFake(t, t.TempDir(),
+			"cat <<'GOVULNCHECK_STREAM'\n"+govulncheckCanned+truncated+"\nGOVULNCHECK_STREAM\n")
+		cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
+		scan := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache}, cfg, GovulncheckDeciding, nil)
+		if scan.Status != govulncheckStatusFailed || scan.Reason != "malformed govulncheck output" {
+			t.Fatalf("truncated fresh scan = %s (%s)", scan.Status, scan.Reason)
+		}
+		key := govulncheckTestKey(t, repo, cfg, "")
+		entryPath, failedPath := govulncheckCachePaths(cache, key)
+		for _, path := range []string{entryPath, failedPath} {
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("truncated stream was published at %s: %v", path, err)
+			}
+		}
+		if files, err := filepath.Glob(filepath.Join(cache, "govulncheck", "*")); err != nil || len(files) != 0 {
+			t.Fatalf("truncated fresh scan wrote cache files: %v %v", files, err)
+		}
+	})
+
+	t.Run("cached stream", func(t *testing.T) {
+		repo := newRepo(t)
+		cache := t.TempDir()
+		bin, logPath := writeFakeGovulncheck(t, t.TempDir(), govulncheckCanned)
+		cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
+		key := govulncheckTestKey(t, repo, cfg, "")
+		entryPath, _ := govulncheckCachePaths(cache, key)
+		writeGovulncheckTestEntry(t, cache, key, []byte(govulncheckCanned+truncated), "./...", nil)
+		scan := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache}, cfg, GovulncheckDeciding, nil)
+		if scan.Status != govulncheckStatusFailed || scan.Reason != "malformed govulncheck output" {
+			t.Fatalf("truncated cached scan = %s (%s)", scan.Status, scan.Reason)
+		}
+		if got := fakeGovulncheckScanCount(t, logPath); got != 0 {
+			t.Fatalf("a truncated cached stream ran %d scans", got)
+		}
+		if _, err := os.Stat(entryPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a truncated cache entry survived: %v", err)
+		}
+
+		// The next scheduled call must not keep replaying the same bytes.
+		goodBin, goodLog := writeFakeGovulncheck(t, t.TempDir(), govulncheckCanned)
+		goodCfg := cfg
+		goodCfg.Bin = goodBin
+		again := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache}, goodCfg, GovulncheckDeciding, nil)
+		if again.Status != govulncheckStatusOK {
+			t.Fatalf("scan after a truncated entry = %s (%s)", again.Status, again.Reason)
+		}
+		if got := fakeGovulncheckScanCount(t, goodLog); got != 1 {
+			t.Fatalf("scan after a truncated entry ran %d scans, want 1", got)
+		}
+	})
+}
+
+func TestGovulncheckCacheCoverageBinding(t *testing.T) {
+	const partialScript = "case \" $* \" in\n" +
+		"  *\" ./... \"*)\n" +
+		"    printf 'govulncheck: loading packages: \\nThere are errors with the provided package patterns\\n' >&2\n" +
+		"    exit 1;;\n" +
+		"  *\" ./build/... \"*)\n" +
+		"    printf 'govulncheck: loading packages: \\nbuild tools do not compile\\n' >&2\n" +
+		"    exit 1;;\n" +
+		"  *) cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n;;\n" +
+		"esac\n" +
+		"exit 0\n"
+	seedPartial := func(t *testing.T) (string, string, *GovulncheckScan, GovulncheckConfig) {
+		t.Helper()
+		repo := govulncheckRootsRepo(t)
+		cache := t.TempDir()
+		bin, _ := writeGovulncheckFake(t, t.TempDir(), partialScript)
+		cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
+		scan := RunGovulncheck(context.Background(),
+			Env{Repo: repo, CacheDir: cache, Advisory: &Advisory{ID: "CVE-2024-2611"}}, cfg, GovulncheckDeciding, nil)
+		if scan.Status != govulncheckStatusOK || len(scan.FailedRoots) == 0 {
+			t.Fatalf("partial seed = %s roots=%v (%s)", scan.Status, scan.FailedRoots, scan.Reason)
+		}
+		return repo, cache, scan, cfg
+	}
+	replayErr := func(t *testing.T, repo, cache string, scan *GovulncheckScan) error {
+		t.Helper()
+		text, err := executeGovulncheck(Env{
+			Repo: repo, CacheDir: cache, Advisory: &Advisory{ID: "CVE-2024-2611"},
+			GovulncheckScan: scan,
+		})
+		if err == nil {
+			t.Fatalf("invalid measurement replayed as text: %q", text)
+		}
+		return err
+	}
+
+	t.Run("missing entry", func(t *testing.T) {
+		repo, cache, scan, cfg := seedPartial(t)
+		entryPath, _ := govulncheckCachePaths(cache, scan.cacheKey)
+		if err := os.Remove(entryPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := replayErr(t, repo, cache, scan); !errors.Is(err, errGovulncheckCacheMiss) {
+			t.Fatalf("replay of a missing entry error = %v", err)
+		}
+		adv := &Advisory{ID: "CVE-2024-2611"}
+		result := RenderGovulncheck(adv, scan)
+		obs := Observation{ID: "gov-1", Kind: KindGovulncheck, Result: result, Hash: obsHashText(result)}
+		claims := VerifyClaims(context.Background(),
+			Env{Repo: repo, CacheDir: cache, Advisory: adv, GovulncheckScan: scan},
+			[]Claim{{ID: "c1", Role: RoleDecisive, Check: CheckGovulncheckUnreachable,
+				Subject: adv.ID, Observations: []string{"gov-1"}}},
+			map[string]Observation{"gov-1": obs})
+		if len(claims) != 1 || claims[0].Status != StatusUnverified {
+			t.Fatalf("unreachable with a missing cache entry = %+v", claims)
+		}
+
+		goodBin, goodLog := writeFakeGovulncheck(t, t.TempDir(), govulncheckCanned)
+		cfg.Bin = goodBin
+		again := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache}, cfg, GovulncheckDeciding, nil)
+		if again.Status != govulncheckStatusOK {
+			t.Fatalf("scheduled scan after a missing entry = %s (%s)", again.Status, again.Reason)
+		}
+		if got := fakeGovulncheckScanCount(t, goodLog); got != 1 {
+			t.Fatalf("scheduled scan after a missing entry ran %d scans, want 1", got)
+		}
+	})
+
+	t.Run("digest points at another stream", func(t *testing.T) {
+		repo, cache, scan, cfg := seedPartial(t)
+		streamPath := govulncheckCachedStreamPath(t, cache, scan.cacheKey)
+		if err := os.WriteFile(streamPath, []byte(govulncheckPackageWideStream), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := replayErr(t, repo, cache, scan); !errors.Is(err, errGovulncheckCacheEntryInvalid) {
+			t.Fatalf("replay with a mismatched stream error = %v", err)
+		}
+		goodBin, goodLog := writeFakeGovulncheck(t, t.TempDir(), govulncheckCanned)
+		cfg.Bin = goodBin
+		again := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache}, cfg, GovulncheckDeciding, nil)
+		if again.Status != govulncheckStatusOK {
+			t.Fatalf("scheduled scan after a mismatched stream = %s (%s)", again.Status, again.Reason)
+		}
+		if got := fakeGovulncheckScanCount(t, goodLog); got != 1 {
+			t.Fatalf("scheduled scan after a mismatched stream ran %d scans, want 1", got)
+		}
+	})
+
+	t.Run("old two-file layout", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		cache := t.TempDir()
+		cfg := GovulncheckConfig{Bin: filepath.Join(t.TempDir(), "unused"), Timeout: time.Minute}
+		key := govulncheckTestKey(t, repo, cfg, "")
+		legacyStream, legacyMeta := govulncheckLegacyCachePaths(cache, key)
+		if err := os.MkdirAll(filepath.Dir(legacyStream), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(legacyStream, []byte(govulncheckCanned), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(legacyMeta, []byte(`{"patterns":"./..."}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		goodBin, goodLog := writeFakeGovulncheck(t, t.TempDir(), govulncheckCanned)
+		cfg.Bin = goodBin
+		scan := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache}, cfg, GovulncheckDeciding, nil)
+		if scan.Status != govulncheckStatusOK {
+			t.Fatalf("scan with a legacy cache = %s (%s)", scan.Status, scan.Reason)
+		}
+		if got := fakeGovulncheckScanCount(t, goodLog); got != 1 {
+			t.Fatalf("legacy cache ran %d scans, want 1", got)
+		}
+		for _, path := range []string{legacyStream, legacyMeta} {
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("legacy cache survived at %s: %v", path, err)
+			}
+		}
+	})
+
+	t.Run("invalid entry and failure record", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		cache := t.TempDir()
+		goodBin, goodLog := writeFakeGovulncheck(t, t.TempDir(), govulncheckCanned)
+		cfg := GovulncheckConfig{Bin: goodBin, Timeout: time.Minute}
+		key := govulncheckTestKey(t, repo, cfg, "")
+		entryPath, failedPath := govulncheckCachePaths(cache, key)
+		plantInvalid := func() {
+			t.Helper()
+			if err := os.MkdirAll(filepath.Dir(entryPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(entryPath, []byte(`{"patterns":"./..."}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		plantInvalid()
+		if err := writeGovulncheckFailure(failedPath, &GovulncheckScan{
+			Status: govulncheckStatusFailed,
+			Reason: "load failed",
+		}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		var logs []string
+		logf := func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		}
+		scan := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache}, cfg, GovulncheckDeciding, logf)
+		if scan.Status != govulncheckStatusFailed || scan.Reason != "cached: load failed" {
+			t.Fatalf("invalid entry with a failure record = %s (%s)", scan.Status, scan.Reason)
+		}
+		if got := fakeGovulncheckScanCount(t, goodLog); got != 0 {
+			t.Fatalf("a cached failure ran %d scans", got)
+		}
+		joined := strings.Join(logs, "\n")
+		if !strings.Contains(joined, "a cached failure suppresses the scan") || !strings.Contains(joined, "cached: load failed") {
+			t.Fatalf("suppression was not logged with its reason:\n%s", joined)
+		}
+		if strings.Contains(joined, "measuring again") {
+			t.Fatalf("the scheduler logged a replacement before checking the failure record:\n%s", joined)
+		}
+
+		if err := os.Remove(failedPath); err != nil {
+			t.Fatal(err)
+		}
+		plantInvalid()
+		logs = nil
+		scan = RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache}, cfg, GovulncheckDeciding, logf)
+		if scan.Status != govulncheckStatusOK {
+			t.Fatalf("invalid entry without a failure record = %s (%s)", scan.Status, scan.Reason)
+		}
+		if got := fakeGovulncheckScanCount(t, goodLog); got != 1 {
+			t.Fatalf("invalid entry without a failure record ran %d scans, want 1", got)
+		}
+		if joined := strings.Join(logs, "\n"); !strings.Contains(joined, "measuring again") {
+			t.Fatalf("replacement scan was not logged:\n%s", joined)
+		}
+	})
+
+	t.Run("old failure record", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		cache := t.TempDir()
+		goodBin, goodLog := writeFakeGovulncheck(t, t.TempDir(), govulncheckCanned)
+		cfg := GovulncheckConfig{Bin: goodBin, Timeout: time.Minute}
+		key := govulncheckTestKey(t, repo, cfg, "")
+		_, failedPath := govulncheckCachePaths(cache, key)
+		if err := os.MkdirAll(filepath.Dir(failedPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		old := `{"status":"failed","reason":"old layout","written_at":"2026-11-29T12:00:00Z"}`
+		if err := os.WriteFile(failedPath, []byte(old), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		scan := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache}, cfg, GovulncheckDeciding, nil)
+		if scan.Status != govulncheckStatusOK {
+			t.Fatalf("scan with an old failure record = %s (%s)", scan.Status, scan.Reason)
+		}
+		if got := fakeGovulncheckScanCount(t, goodLog); got != 1 {
+			t.Fatalf("old failure record ran %d scans, want 1", got)
+		}
+		if _, err := os.Stat(failedPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("old failure record survived: %v", err)
+		}
+	})
+}
+
+func TestGovulncheckCacheIdenticalStreamsKeepOwnCoverage(t *testing.T) {
+	repo := govulncheckRootsRepo(t)
+	cache := t.TempDir()
+	partial := "case \" $* \" in\n" +
+		"  *\" ./... \"*)\n" +
+		"    printf 'govulncheck: loading packages: \\nfull failed\\n' >&2\n" +
+		"    exit 1;;\n" +
+		"  *\" ./build/... \"*)\n" +
+		"    printf 'govulncheck: loading packages: \\nbuild tools do not compile\\n' >&2\n" +
+		"    exit 1;;\n" +
+		"  *) cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n;;\n" +
+		"esac\n" +
+		"exit 0\n"
+	matchedNothing := "case \" $* \" in\n" +
+		"  *\" ./... \"*)\n" +
+		"    printf 'govulncheck: loading packages: \\nfull failed\\n' >&2\n" +
+		"    exit 1;;\n" +
+		"  *\" ./build/... \"*)\n" +
+		"    printf 'govulncheck: loading packages: \\nno packages matched the provided patterns\\n' >&2\n" +
+		"    exit 1;;\n" +
+		"  *) cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n;;\n" +
+		"esac\n" +
+		"exit 0\n"
+	failBin, _ := writeGovulncheckFake(t, t.TempDir(), partial)
+	noRootBin, _ := writeGovulncheckFake(t, t.TempDir(), matchedNothing)
+	first := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache},
+		GovulncheckConfig{Bin: failBin, Tags: "coverage-a", Timeout: time.Minute}, GovulncheckDeciding, nil)
+	second := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache},
+		GovulncheckConfig{Bin: noRootBin, Tags: "coverage-b", Timeout: time.Minute}, GovulncheckDeciding, nil)
+	if first.Status != govulncheckStatusOK || second.Status != govulncheckStatusOK {
+		t.Fatalf("coverage seeds = %s / %s", first.Status, second.Status)
+	}
+	if !reflect.DeepEqual(first.FailedRoots, []string{"./build/..."}) || len(second.FailedRoots) != 0 {
+		t.Fatalf("coverage = %v / %v", first.FailedRoots, second.FailedRoots)
+	}
+	firstStream := govulncheckCachedStreamPath(t, cache, first.cacheKey)
+	secondStream := govulncheckCachedStreamPath(t, cache, second.cacheKey)
+	firstBytes, err := os.ReadFile(firstStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondBytes, err := os.ReadFile(secondStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstStream != secondStream || string(firstBytes) != string(secondBytes) {
+		t.Fatalf("identical raw streams were not shared: %s / %s", firstStream, secondStream)
+	}
+	firstEntry := readGovulncheckTestEntry(t, cache, first.cacheKey)
+	secondEntry := readGovulncheckTestEntry(t, cache, second.cacheKey)
+	if firstEntry.StreamSHA256 != secondEntry.StreamSHA256 ||
+		!reflect.DeepEqual(firstEntry.FailedRoots, []string{"./build/..."}) ||
+		len(secondEntry.FailedRoots) != 0 {
+		t.Fatalf("entry coverage = %+v / %+v", firstEntry, secondEntry)
+	}
+
+	// A planted entry that names different stream bytes is invalid.
+	var entry govulncheckCacheEntry
+	entryPath, _ := govulncheckCachePaths(cache, second.cacheKey)
+	raw, err := os.ReadFile(entryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		t.Fatal(err)
+	}
+	other := []byte("not the stream the digest names")
+	sum := sha256.Sum256(other)
+	entry.StreamSHA256 = hex.EncodeToString(sum[:])
+	raw, err = json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entryPath, append(raw, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(govulncheckStreamPath(cache, entry.StreamSHA256), []byte("different bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readGovulncheckStreamCache(cache, second.cacheKey, repo, "v1.9.0", "go1.26.1"); !errors.Is(err, errGovulncheckCacheEntryInvalid) {
+		t.Fatalf("planted entry error = %v, want invalid", err)
 	}
 }
 
@@ -304,6 +715,145 @@ func TestRenderGovulncheckCanonical(t *testing.T) {
 	}
 }
 
+func TestGovulncheckPackageLevelRecord(t *testing.T) {
+	const reason = "package-level record: govulncheck counts every function of the module as vulnerable; the trace does not show that the vulnerable function is reached"
+	const note = "  note: the record names no symbols; govulncheck counts every function of the module as vulnerable, so no trace can show that the vulnerable function is reached"
+
+	t.Run("record scope", func(t *testing.T) {
+		stream := `{"osv":{"id":"GO-2025-0001","aliases":["CVE-2025-0001"]}}
+{"osv":{"id":"GO-2025-0002","affected":[{"ecosystem_specific":{}}]}}
+{"osv":{"id":"GO-2025-0003","affected":[{"ecosystem_specific":{"imports":[{"path":"example.com/dep","symbols":[]}]}}]}}
+{"osv":{"id":"GO-2025-0004","affected":[{"ecosystem_specific":{"imports":[{"path":"example.com/one","symbols":[]},{"path":"example.com/two","symbols":["Named"]}]}}]}}
+{"osv":{"id":"GO-2025-0005","affected":[{"ecosystem_specific":{"imports":[{"path":"example.com/one","symbols":[]}]}},{"ecosystem_specific":{"imports":[{"path":"example.com/two","symbols":["Named"]}]}}]}}
+{"osv":{"id":"GO-2025-0006","affected":[{"ecosystem_specific":{"imports":[{"path":"example.com/dep","symbols":["  "]}]}}]}}
+`
+		scan := parseGovulncheckStream([]byte(stream), t.TempDir())
+		for _, id := range []string{"GO-2025-0001", "GO-2025-0002", "GO-2025-0003", "GO-2025-0006"} {
+			if !scan.OSV[id].PackageLevel {
+				t.Fatalf("%s is not package-wide: %+v", id, scan.OSV[id])
+			}
+		}
+		for _, id := range []string{"GO-2025-0004", "GO-2025-0005"} {
+			if scan.OSV[id].PackageLevel {
+				t.Fatalf("%s lists a named symbol but is package-wide: %+v", id, scan.OSV[id])
+			}
+		}
+		if !govulncheckPackageLevel(scan, "CVE-2025-0001") {
+			t.Fatal("alias lookup lost the package-wide record")
+		}
+		if govulncheckPackageLevel(scan, "CVE-2025-0004") {
+			t.Fatal("a named symbol in a later import was treated as package-wide")
+		}
+	})
+
+	t.Run("package-wide symbol finding", func(t *testing.T) {
+		scan := parseGovulncheckStream([]byte(govulncheckPackageWideStream), t.TempDir())
+		scan.Status = govulncheckStatusOK
+		adv := &Advisory{ID: "CVE-2024-0001"}
+		want := "govulncheck status=ok db=https://vuln.go.dev db_modified=2026-11-24T15:56:00Z tool=v1.9.0 go=go1.26.1 patterns= modules=1\n" +
+			"CVE-2024-0001: level=symbol module=example.com/vulnlib fixed=v1.2.0 record=package-level\n" +
+			note + "\n" +
+			"other findings: 0\n"
+		if got := RenderGovulncheck(adv, scan); got != want {
+			t.Fatalf("package-wide render:\n--- got ---\n%s\n--- want ---\n%s", got, want)
+		}
+		env := Env{Advisory: adv, GovulncheckScan: scan}
+		if status, why := CheckClaim(context.Background(), env, &Claim{Check: CheckGovulncheckReachable, Subject: "CVE-2024-0001"}); status != StatusUnverified || why != reason {
+			t.Fatalf("reachable on a package-wide record = %s (%s)", status, why)
+		}
+		if status, why := CheckClaim(context.Background(), env, &Claim{Check: CheckGovulncheckUnreachable, Subject: "CVE-2024-0001"}); status != StatusRefuted {
+			t.Fatalf("unreachable on a package-wide symbol finding = %s (%s), want refuted: the call exists", status, why)
+		}
+	})
+
+	t.Run("cached reparse", func(t *testing.T) {
+		repo := leanTriageFixtureRepo(t)
+		cache := t.TempDir()
+		bin, _ := writeFakeGovulncheck(t, t.TempDir(), govulncheckPackageWideStream)
+		env := Env{Repo: repo, CacheDir: cache, Advisory: &Advisory{ID: "CVE-2024-0001"}}
+		cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
+		first := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
+		cached := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
+		if first.Status != govulncheckStatusOK || cached.Status != govulncheckStatusOK {
+			t.Fatalf("scan statuses = %q / %q", first.Status, cached.Status)
+		}
+		if !first.OSV["GO-2024-0001"].PackageLevel || !cached.OSV["GO-2024-0001"].PackageLevel {
+			t.Fatalf("cached reparse lost the record scope: %+v / %+v", first.OSV["GO-2024-0001"], cached.OSV["GO-2024-0001"])
+		}
+		firstText := RenderGovulncheck(env.Advisory, first)
+		if got := RenderGovulncheck(env.Advisory, cached); got != firstText {
+			t.Fatalf("cached render differs:\n--- first ---\n%s\n--- cached ---\n%s", firstText, got)
+		}
+		if !strings.Contains(firstText, "record=package-level") || strings.Contains(firstText, "trace:") {
+			t.Fatalf("package-wide record rendered a trace:\n%s", firstText)
+		}
+	})
+
+	t.Run("module and package levels still prove unreachable", func(t *testing.T) {
+		stream := `{"osv":{"id":"GO-2025-0007"}}
+{"finding":{"osv":"GO-2025-0007","trace":[{"module":"example.com/dep","package":"example.com/dep"}]}}
+{"osv":{"id":"GO-2025-0008"}}
+{"finding":{"osv":"GO-2025-0008","trace":[{"module":"example.com/dep"}]}}
+`
+		scan := parseGovulncheckStream([]byte(stream), t.TempDir())
+		scan.Status = govulncheckStatusOK
+		cases := []struct {
+			id     string
+			line   string
+			reason string
+		}{
+			{"GO-2025-0007", "GO-2025-0007: level=package module=example.com/dep package=example.com/dep\n", "level=package"},
+			{"GO-2025-0008", "GO-2025-0008: level=module module=example.com/dep\n", "level=module"},
+		}
+		for _, tc := range cases {
+			if !scan.OSV[tc.id].PackageLevel {
+				t.Fatalf("%s has no OSV symbols and must be package-wide", tc.id)
+			}
+			text := RenderGovulncheck(&Advisory{ID: tc.id}, scan)
+			if !strings.Contains(text, tc.line) || strings.Contains(text, "record=package-level") || strings.Contains(text, note) {
+				t.Fatalf("%s changed its render:\n%s", tc.id, text)
+			}
+			env := Env{Advisory: &Advisory{ID: tc.id}, GovulncheckScan: scan}
+			if status, why := CheckClaim(context.Background(), env, &Claim{Check: CheckGovulncheckUnreachable, Subject: tc.id}); status != StatusVerified || !strings.Contains(why, tc.reason) {
+				t.Fatalf("unreachable for %s = %s (%s)", tc.id, status, why)
+			}
+		}
+	})
+
+	t.Run("mixed alias", func(t *testing.T) {
+		stream := `{"osv":{"id":"GO-2025-0100","aliases":["CVE-2025-0100"]}}
+{"finding":{"osv":"GO-2025-0100","trace":[{"module":"example.com/dep","package":"example.com/dep","function":"WideCall","position":{"filename":"pkg/wide.go","line":4}},{"module":"example.com/app","function":"Main","position":{"filename":"main.go","line":3}}]}}
+{"osv":{"id":"GO-2025-0101","aliases":["CVE-2025-0100"],"affected":[{"ecosystem_specific":{"imports":[{"path":"example.com/dep","symbols":["Named"]}]}}]}}
+{"finding":{"osv":"GO-2025-0101","trace":[{"module":"example.com/dep","package":"example.com/dep","function":"NamedCall","position":{"filename":"pkg/named.go","line":4}},{"module":"example.com/app","function":"Main","position":{"filename":"main.go","line":3}}]}}
+`
+		scan := parseGovulncheckStream([]byte(stream), t.TempDir())
+		scan.Status = govulncheckStatusOK
+		if govulncheckPackageLevel(scan, "CVE-2025-0100") {
+			t.Fatal("a mixed alias is not all package-wide")
+		}
+		if got := govulncheckAdvisoryFindings(scan, "CVE-2025-0100", false); len(got) != 1 || got[0].Trace[0].Function != "NamedCall" {
+			t.Fatalf("informative findings = %+v", got)
+		}
+		if got := govulncheckAdvisoryFindings(scan, "CVE-2025-0100", true); len(got) != 2 {
+			t.Fatalf("all findings = %+v", got)
+		}
+		adv := &Advisory{ID: "CVE-2025-0100"}
+		text := RenderGovulncheck(adv, scan)
+		if !strings.Contains(text, "CVE-2025-0100: level=symbol module=example.com/dep\n") ||
+			!strings.Contains(text, "  trace: NamedCall@pkg/named.go:4 <- Main@main.go:3 entry=first_party\n") {
+			t.Fatalf("informative record was not preferred:\n%s", text)
+		}
+		if strings.Contains(text, "WideCall") || strings.Contains(text, "record=package-level") || strings.Contains(text, note) {
+			t.Fatalf("package-wide trace leaked into the informative render:\n%s", text)
+		}
+		env := Env{Advisory: adv, GovulncheckScan: scan}
+		status, why := CheckClaim(context.Background(), env, &Claim{Check: CheckGovulncheckReachable, Subject: "CVE-2025-0100"})
+		if status != StatusVerified || !strings.Contains(why, "NamedCall") || strings.Contains(why, "WideCall") {
+			t.Fatalf("reachable on a mixed alias = %s (%s)", status, why)
+		}
+	})
+}
+
 func TestRunGovulncheckCacheHitNoSecondRun(t *testing.T) {
 	repo := t.TempDir()
 	writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
@@ -312,8 +862,8 @@ func TestRunGovulncheckCacheHitNoSecondRun(t *testing.T) {
 	env := Env{Repo: repo, CacheDir: cache, Advisory: &Advisory{ID: "CVE-2024-2611"}}
 	cfg := GovulncheckConfig{Bin: bin, DB: "file:///tmp/vulndb", Tags: "containers_image_openpgp", Timeout: time.Minute}
 
-	first := RunGovulncheck(context.Background(), env, cfg, nil)
-	second := RunGovulncheck(context.Background(), env, cfg, nil)
+	first := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
+	second := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
 	if first.Status != govulncheckStatusOK || second.Status != govulncheckStatusOK {
 		t.Fatalf("status = %q / %q (%s / %s)", first.Status, second.Status, first.Reason, second.Reason)
 	}
@@ -342,10 +892,985 @@ func TestRunGovulncheckCacheHitNoSecondRun(t *testing.T) {
 	if runs != 1 {
 		t.Fatalf("govulncheck executed %d times, want 1 (the cache must replay): %v", runs, lines)
 	}
-	matches, err := filepath.Glob(filepath.Join(cache, "govulncheck", "*.json"))
-	if err != nil || len(matches) == 0 {
-		t.Fatalf("raw stream not cached: %v %v", matches, err)
+	entryPath, _ := govulncheckCachePaths(cache, first.cacheKey)
+	if _, err := os.Stat(entryPath); err != nil {
+		t.Fatalf("cache entry missing: %v", err)
 	}
+	streamPath := govulncheckCachedStreamPath(t, cache, first.cacheKey)
+	if _, err := os.Stat(streamPath); err != nil {
+		t.Fatalf("raw stream missing: %v", err)
+	}
+	if !strings.HasSuffix(streamPath, ".stream") {
+		t.Fatalf("raw stream is not content-addressed: %s", streamPath)
+	}
+}
+
+// govulncheckTestKey is the key a fake scanner (v1.9.0, go1.26.1) produces
+// for one repository and configuration.
+func govulncheckTestKey(t *testing.T, repo string, cfg GovulncheckConfig, dbModified string) string {
+	t.Helper()
+	abs, err := filepath.Abs(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return govulncheckCacheKey(abs, cfg.Tags, cfg.DB, "go1.26.1", "v1.9.0", dbModified)
+}
+
+func readGovulncheckFailureFile(t *testing.T, path string) govulncheckFailureRecord {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read failure record: %v", err)
+	}
+	var rec govulncheckFailureRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatalf("decode failure record: %v", err)
+	}
+	return rec
+}
+
+// writeGovulncheckTestEntry plants one new-layout measurement entry and its
+// content-addressed stream.
+func writeGovulncheckTestEntry(t *testing.T, cacheDir, key string, stream []byte, patterns string, failedRoots []string) {
+	t.Helper()
+	dir := filepath.Join(cacheDir, "govulncheck")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(stream)
+	digest := hex.EncodeToString(sum[:])
+	if err := os.WriteFile(govulncheckStreamPath(cacheDir, digest), stream, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(govulncheckCacheEntry{
+		Patterns:     patterns,
+		FailedRoots:  failedRoots,
+		StreamSHA256: digest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryPath, _ := govulncheckCachePaths(cacheDir, key)
+	if err := os.WriteFile(entryPath, append(raw, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readGovulncheckTestEntry(t *testing.T, cacheDir, key string) govulncheckCacheEntry {
+	t.Helper()
+	entryPath, _ := govulncheckCachePaths(cacheDir, key)
+	raw, err := os.ReadFile(entryPath)
+	if err != nil {
+		t.Fatalf("read cache entry: %v", err)
+	}
+	var entry govulncheckCacheEntry
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		t.Fatalf("decode cache entry: %v", err)
+	}
+	return entry
+}
+
+func govulncheckCachedStreamPath(t *testing.T, cacheDir, key string) string {
+	t.Helper()
+	return govulncheckStreamPath(cacheDir, readGovulncheckTestEntry(t, cacheDir, key).StreamSHA256)
+}
+
+func waitForFlightJoin(t *testing.T, joined <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-joined:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a caller to join the flight")
+	}
+}
+
+func awaitGovulncheckScan(t *testing.T, ch <-chan *GovulncheckScan) *GovulncheckScan {
+	t.Helper()
+	select {
+	case scan := <-ch:
+		return scan
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for a govulncheck scan")
+		return nil
+	}
+}
+
+func waitForGovulncheckWaitGroup(t *testing.T, wg *sync.WaitGroup) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for govulncheck callers")
+	}
+}
+
+func waitForGovulncheckMarker(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", path)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestRunGovulncheckSingleFlight(t *testing.T) {
+	t.Run("shares one execution and cache write", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		gateDir := t.TempDir()
+		gate := filepath.Join(gateDir, "gate")
+		started := filepath.Join(gateDir, "started")
+		script := "printf 'started\\n' > '" + started + "'\n" +
+			"while [ ! -f '" + gate + "' ]; do sleep 0.01; done\n" +
+			"cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n"
+		bin, logPath := writeGovulncheckFake(t, t.TempDir(), script)
+		adv := &Advisory{ID: "CVE-2025-3735"}
+		cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
+		const waiters = 3
+		caches := make([]string, waiters+1)
+		caches[0] = t.TempDir()
+		for i := 1; i <= waiters; i++ {
+			caches[i] = t.TempDir()
+		}
+		scans := make([]*GovulncheckScan, waiters+1)
+		callCtx, cancelCalls := context.WithCancel(context.Background())
+		var ownerWG sync.WaitGroup
+		ownerWG.Add(1)
+		t.Cleanup(func() {
+			cancelCalls()
+			os.WriteFile(gate, []byte("go\n"), 0o644)
+			ownerWG.Wait()
+		})
+		go func() {
+			defer ownerWG.Done()
+			scans[0] = RunGovulncheck(callCtx, Env{Repo: repo, CacheDir: caches[0], Advisory: adv}, cfg, GovulncheckDeciding, nil)
+		}()
+		waitForGovulncheckMarker(t, started)
+		joined := make(chan struct{}, waiters)
+		govulncheckFlightJoined = func(string) { joined <- struct{}{} }
+		var waitersWG sync.WaitGroup
+		waitersWG.Add(waiters)
+		t.Cleanup(func() {
+			cancelCalls()
+			os.WriteFile(gate, []byte("go\n"), 0o644)
+			waitersWG.Wait()
+			govulncheckFlightJoined = nil
+		})
+		for i := 1; i <= waiters; i++ {
+			go func(i int) {
+				defer waitersWG.Done()
+				scans[i] = RunGovulncheck(callCtx, Env{Repo: repo, CacheDir: caches[i], Advisory: adv}, cfg, GovulncheckDeciding, nil)
+			}(i)
+		}
+		// The owner stays behind the gate until every caller is registered.
+		for range waiters {
+			waitForFlightJoin(t, joined)
+		}
+		if err := os.WriteFile(gate, []byte("go\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		waitForGovulncheckWaitGroup(t, &ownerWG)
+		waitForGovulncheckWaitGroup(t, &waitersWG)
+
+		if got := fakeGovulncheckScanCount(t, logPath); got != 1 {
+			t.Fatalf("identical scans executed %d times, want one shared execution", got)
+		}
+		want := RenderGovulncheck(adv, scans[0])
+		for i, scan := range scans {
+			if scan == nil || scan.Status != govulncheckStatusOK {
+				t.Fatalf("caller %d scan = %+v", i, scan)
+			}
+			if got := RenderGovulncheck(adv, scan); got != want {
+				t.Fatalf("caller %d rendered a different result:\n%s\nwant:\n%s", i, got, want)
+			}
+			// A waiter's cache directory is empty; replay must follow the
+			// owner's raw stream.
+			env := Env{Repo: repo, CacheDir: caches[i], Advisory: adv, GovulncheckScan: scan}
+			replayed, err := executeGovulncheck(env)
+			if err != nil {
+				t.Fatalf("caller %d replay: %v", i, err)
+			}
+			if replayed != want {
+				t.Fatalf("caller %d replay is not byte-identical:\n%s", i, replayed)
+			}
+			failed, err := filepath.Glob(filepath.Join(caches[i], "govulncheck", "*.failed.json"))
+			if err != nil || len(failed) != 0 {
+				t.Fatalf("caller %d left a failure sidecar: %v %v", i, failed, err)
+			}
+		}
+	})
+
+	t.Run("cancelled waiter through Run leaves the owner running", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		gateDir := t.TempDir()
+		gate := filepath.Join(gateDir, "gate")
+		started := filepath.Join(gateDir, "started")
+		script := "printf 'started\\n' > '" + started + "'\n" +
+			"while [ ! -f '" + gate + "' ]; do sleep 0.01; done\n" +
+			"cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n"
+		bin, logPath := writeGovulncheckFake(t, t.TempDir(), script)
+		cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
+		ownerCache, waiterCache := t.TempDir(), t.TempDir()
+		ownerCtx, cancelOwner := context.WithCancel(context.Background())
+		var ownerWG sync.WaitGroup
+		ownerWG.Add(1)
+		t.Cleanup(func() {
+			cancelOwner()
+			os.WriteFile(gate, []byte("go\n"), 0o644)
+			ownerWG.Wait()
+		})
+		ownerDone := make(chan *GovulncheckScan, 1)
+		go func() {
+			defer ownerWG.Done()
+			ownerDone <- RunGovulncheck(ownerCtx, Env{Repo: repo, CacheDir: ownerCache}, cfg, GovulncheckDeciding, nil)
+		}()
+		waitForGovulncheckMarker(t, started)
+
+		waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+		joined := make(chan struct{}, 1)
+		govulncheckFlightJoined = func(string) { joined <- struct{}{} }
+		var waiterWG sync.WaitGroup
+		waiterWG.Add(1)
+		t.Cleanup(func() {
+			cancelWaiter()
+			cancelOwner()
+			os.WriteFile(gate, []byte("go\n"), 0o644)
+			waiterWG.Wait()
+			govulncheckFlightJoined = nil
+		})
+		waiterDone := make(chan *GovulncheckScan, 1)
+		go func() {
+			defer waiterWG.Done()
+			waiterDone <- RunGovulncheck(waiterCtx, Env{Repo: repo, CacheDir: waiterCache}, cfg, GovulncheckDeciding, nil)
+		}()
+		waitForFlightJoin(t, joined)
+		cancelWaiter()
+		waiter := awaitGovulncheckScan(t, waiterDone)
+		if waiter.Status != govulncheckStatusTimeout || waiter.Reason != "govulncheck did not start: context canceled" {
+			t.Fatalf("cancelled waiter = %s (%s)", waiter.Status, waiter.Reason)
+		}
+		if files, err := filepath.Glob(filepath.Join(waiterCache, "govulncheck", "*")); err != nil || len(files) != 0 {
+			t.Fatalf("cancelled waiter wrote cache files: %v %v", files, err)
+		}
+
+		if err := os.WriteFile(gate, []byte("go\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		owner := awaitGovulncheckScan(t, ownerDone)
+		if owner.Status != govulncheckStatusOK {
+			t.Fatalf("owner after the waiter cancellation = %s (%s)", owner.Status, owner.Reason)
+		}
+		if got := fakeGovulncheckScanCount(t, logPath); got != 1 {
+			t.Fatalf("owner and cancelled waiter executed %d scans, want 1", got)
+		}
+		streamPath := govulncheckCachedStreamPath(t, ownerCache, owner.cacheKey)
+		if _, err := os.Stat(streamPath); err != nil {
+			t.Fatalf("owner stream was not written: %v", err)
+		}
+	})
+
+	t.Run("owner cancellation reaches a joined waiter without a record", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		gateDir := t.TempDir()
+		gate := filepath.Join(gateDir, "gate")
+		started := filepath.Join(gateDir, "started")
+		script := "printf 'started\\n' > '" + started + "'\n" +
+			"while [ ! -f '" + gate + "' ]; do sleep 0.01; done\n" +
+			"cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n"
+		bin, logPath := writeGovulncheckFake(t, t.TempDir(), script)
+		cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
+		ownerCache, waiterCache := t.TempDir(), t.TempDir()
+		ownerCtx, cancelOwner := context.WithCancel(context.Background())
+		var ownerWG sync.WaitGroup
+		ownerWG.Add(1)
+		t.Cleanup(func() {
+			cancelOwner()
+			os.WriteFile(gate, []byte("go\n"), 0o644)
+			ownerWG.Wait()
+		})
+		ownerDone := make(chan *GovulncheckScan, 1)
+		go func() {
+			defer ownerWG.Done()
+			ownerDone <- RunGovulncheck(ownerCtx, Env{Repo: repo, CacheDir: ownerCache}, cfg, GovulncheckDeciding, nil)
+		}()
+		waitForGovulncheckMarker(t, started)
+
+		waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+		joined := make(chan struct{}, 1)
+		govulncheckFlightJoined = func(string) { joined <- struct{}{} }
+		var waiterWG sync.WaitGroup
+		waiterWG.Add(1)
+		t.Cleanup(func() {
+			cancelWaiter()
+			cancelOwner()
+			os.WriteFile(gate, []byte("go\n"), 0o644)
+			waiterWG.Wait()
+			govulncheckFlightJoined = nil
+		})
+		waiterDone := make(chan *GovulncheckScan, 1)
+		go func() {
+			defer waiterWG.Done()
+			waiterDone <- RunGovulncheck(waiterCtx, Env{Repo: repo, CacheDir: waiterCache}, cfg, GovulncheckDeciding, nil)
+		}()
+		waitForFlightJoin(t, joined)
+		cancelOwner()
+		owner := awaitGovulncheckScan(t, ownerDone)
+		waiter := awaitGovulncheckScan(t, waiterDone)
+		for name, scan := range map[string]*GovulncheckScan{"owner": owner, "waiter": waiter} {
+			if scan.Status != govulncheckStatusTimeout || scan.Reason != govulncheckCancelledReason {
+				t.Fatalf("%s after owner cancellation = %s (%s)", name, scan.Status, scan.Reason)
+			}
+		}
+		for name, cache := range map[string]string{"owner": ownerCache, "waiter": waiterCache} {
+			failed, err := filepath.Glob(filepath.Join(cache, "govulncheck", "*.failed.json"))
+			if err != nil || len(failed) != 0 {
+				t.Fatalf("%s wrote a failure record for a cancelled scan: %v %v", name, failed, err)
+			}
+		}
+		if got := fakeGovulncheckScanCount(t, logPath); got != 1 {
+			t.Fatalf("owner and waiter executed %d scans, want 1", got)
+		}
+	})
+
+	t.Run("waiter cancellation leaves the owner alone", func(t *testing.T) {
+		cache := t.TempDir()
+		key := "single-flight-waiter-cancellation"
+		started := make(chan struct{})
+		release := make(chan struct{})
+		ownerDone := make(chan *GovulncheckScan, 1)
+		go func() {
+			ownerDone <- withGovulncheckFlight(context.Background(), key, 0, func() *GovulncheckScan {
+				close(started)
+				<-release
+				return &GovulncheckScan{Status: govulncheckStatusOK}
+			})
+		}()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the flight owner")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		begin := time.Now()
+		waited := withGovulncheckFlight(ctx, key, 0, func() *GovulncheckScan {
+			t.Error("a waiter executed the cancelled flight")
+			return nil
+		})
+		if waited == nil || waited.Status != govulncheckStatusTimeout {
+			t.Fatalf("cancelled waiter = %+v, want timeout", waited)
+		}
+		if elapsed := time.Since(begin); elapsed > 2*time.Second {
+			t.Fatalf("cancelled waiter blocked for %s", elapsed)
+		}
+		close(release)
+		owner := awaitGovulncheckScan(t, ownerDone)
+		if owner.Status != govulncheckStatusOK {
+			t.Fatalf("owner scan = %+v", owner)
+		}
+		govulncheckFlights.Lock()
+		_, joined := govulncheckFlights.calls[key]
+		govulncheckFlights.Unlock()
+		if joined {
+			t.Fatal("flight entry survived the owner")
+		}
+		failed, err := filepath.Glob(filepath.Join(cache, "govulncheck", "*.failed.json"))
+		if err != nil || len(failed) != 0 {
+			t.Fatalf("cancelled waiter left a failure sidecar: %v %v", failed, err)
+		}
+	})
+
+	t.Run("best-effort wait limit is caller-local", func(t *testing.T) {
+		key := "single-flight-best-effort-wait"
+		started := make(chan struct{})
+		release := make(chan struct{})
+		ownerDone := make(chan *GovulncheckScan, 1)
+		go func() {
+			ownerDone <- withGovulncheckFlight(context.Background(), key, 0, func() *GovulncheckScan {
+				close(started)
+				<-release
+				return &GovulncheckScan{Status: govulncheckStatusOK, Reason: "owner measurement"}
+			})
+		}()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the flight owner")
+		}
+		begin := time.Now()
+		waited := withGovulncheckFlight(context.Background(), key, 50*time.Millisecond, func() *GovulncheckScan {
+			t.Error("the bounded waiter executed the flight")
+			return nil
+		})
+		if waited == nil || waited.Status != govulncheckStatusTimeout ||
+			waited.Reason != "govulncheck did not start: context deadline exceeded" {
+			t.Fatalf("bounded waiter = %+v, want a local did-not-start timeout", waited)
+		}
+		if elapsed := time.Since(begin); elapsed > 2*time.Second {
+			t.Fatalf("bounded waiter blocked for %s", elapsed)
+		}
+		close(release)
+		owner := awaitGovulncheckScan(t, ownerDone)
+		if owner.Status != govulncheckStatusOK || owner.Reason != "owner measurement" {
+			t.Fatalf("the bounded waiter changed the owner's result: %+v", owner)
+		}
+	})
+}
+
+func TestGovulncheckFailureCache(t *testing.T) {
+	const failScan = "printf 'govulncheck: loading packages: \\nload failed\\n' >&2\nexit 1\n"
+
+	t.Run("failed", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		cache := t.TempDir()
+		bin, logPath := writeGovulncheckFake(t, t.TempDir(), failScan)
+		env := Env{Repo: repo, CacheDir: cache}
+		cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
+
+		first := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
+		if first.Status != govulncheckStatusFailed || first.Reason != "load failed" {
+			t.Fatalf("first scan = %s (%s)", first.Status, first.Reason)
+		}
+		// The full pattern fails first; the recorded failure is the root
+		// fallback's final outcome, so both invocations must have run.
+		if got := fakeGovulncheckScanCount(t, logPath); got != 2 {
+			t.Fatalf("full/root sequence ran %d scans, want 2", got)
+		}
+		key := govulncheckTestKey(t, repo, cfg, "")
+		_, failedPath := govulncheckCachePaths(cache, key)
+		before, err := os.ReadFile(failedPath)
+		if err != nil {
+			t.Fatalf("failure sidecar: %v", err)
+		}
+		if rec := readGovulncheckFailureFile(t, failedPath); rec.Status != govulncheckStatusFailed || rec.Reason != "load failed" {
+			t.Fatalf("failure record = %+v", rec)
+		}
+
+		second := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
+		if second.Status != govulncheckStatusFailed || second.Reason != "cached: load failed" {
+			t.Fatalf("cached scan = %s (%s)", second.Status, second.Reason)
+		}
+		if got := fakeGovulncheckScanCount(t, logPath); got != 2 {
+			t.Fatalf("a cached failure executed %d extra scans", got-2)
+		}
+		after, err := os.ReadFile(failedPath)
+		if err != nil {
+			t.Fatalf("failure sidecar after the cached hit: %v", err)
+		}
+		if string(after) != string(before) {
+			t.Fatalf("a cached failure rewrote the record:\n%s\n%s", before, after)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		cache := t.TempDir()
+		bin, logPath := writeGovulncheckFake(t, t.TempDir(), "while :; do :; done\n")
+		env := Env{Repo: repo, CacheDir: cache}
+		cfg := GovulncheckConfig{Bin: bin, Timeout: 150 * time.Millisecond}
+
+		first := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
+		if first.Status != govulncheckStatusTimeout {
+			t.Fatalf("first scan = %s (%s)", first.Status, first.Reason)
+		}
+		if got := fakeGovulncheckScanCount(t, logPath); got != 1 {
+			t.Fatalf("timed-out scan executed %d times, want 1", got)
+		}
+		key := govulncheckTestKey(t, repo, cfg, "")
+		_, failedPath := govulncheckCachePaths(cache, key)
+		before, err := os.ReadFile(failedPath)
+		if err != nil {
+			t.Fatalf("timeout sidecar: %v", err)
+		}
+		if rec := readGovulncheckFailureFile(t, failedPath); rec.Status != govulncheckStatusTimeout {
+			t.Fatalf("timeout record = %+v", rec)
+		}
+
+		begin := time.Now()
+		second := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
+		if second.Status != govulncheckStatusTimeout || second.Reason != "cached: govulncheck timed out" {
+			t.Fatalf("cached timeout = %s (%s)", second.Status, second.Reason)
+		}
+		if elapsed := time.Since(begin); elapsed > 2*time.Second {
+			t.Fatalf("a cached timeout re-ran the scan (%s)", elapsed)
+		}
+		if got := fakeGovulncheckScanCount(t, logPath); got != 1 {
+			t.Fatalf("a cached timeout executed %d extra scans", got-1)
+		}
+		after, err := os.ReadFile(failedPath)
+		if err != nil {
+			t.Fatalf("timeout sidecar after the cached hit: %v", err)
+		}
+		if string(after) != string(before) {
+			t.Fatalf("a cached timeout rewrote the record:\n%s\n%s", before, after)
+		}
+	})
+
+	t.Run("slot wait timeout is not cached", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		gateDir := t.TempDir()
+		gate := filepath.Join(gateDir, "gate")
+		started := filepath.Join(gateDir, "started")
+		script := "printf 'started\\n' > '" + started + "'\n" +
+			"while [ ! -f '" + gate + "' ]; do sleep 0.01; done\n" +
+			"cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n"
+		bin, _ := writeGovulncheckFake(t, t.TempDir(), script)
+		holderCfg := GovulncheckConfig{Bin: bin, MaxConcurrent: 1, Timeout: time.Minute}
+		holderDone := make(chan *GovulncheckScan, 1)
+		go func() {
+			holderDone <- RunGovulncheck(context.Background(),
+				Env{Repo: repo, CacheDir: t.TempDir()}, holderCfg, GovulncheckDeciding, nil)
+		}()
+		waitForGovulncheckMarker(t, started)
+		t.Cleanup(func() { os.WriteFile(gate, []byte("go\n"), 0o644) })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		waiterCache := t.TempDir()
+		waiterCfg := holderCfg
+		waiterCfg.Tags = "waiter"
+		scan := RunGovulncheck(ctx, Env{Repo: repo, CacheDir: waiterCache}, waiterCfg, GovulncheckDeciding, nil)
+		if scan.Status != govulncheckStatusTimeout || scan.Reason != "govulncheck did not start: context deadline exceeded" {
+			t.Fatalf("slot wait timeout = %s (%s)", scan.Status, scan.Reason)
+		}
+		failed, err := filepath.Glob(filepath.Join(waiterCache, "govulncheck", "*.failed.json"))
+		if err != nil || len(failed) != 0 {
+			t.Fatalf("a scan that never started was cached: %v %v", failed, err)
+		}
+
+		if err := os.WriteFile(gate, []byte("go\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		holder := awaitGovulncheckScan(t, holderDone)
+		if holder.Status != govulncheckStatusOK {
+			t.Fatalf("holder scan = %s (%s)", holder.Status, holder.Reason)
+		}
+	})
+
+	t.Run("expired", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		cache := t.TempDir()
+		gateDir := t.TempDir()
+		gate := filepath.Join(gateDir, "gate")
+		started := filepath.Join(gateDir, "started")
+		bin, logPath := writeGovulncheckFake(t, t.TempDir(),
+			"printf 'started\\n' > '"+started+"'\n"+
+				"while [ ! -f '"+gate+"' ]; do sleep 0.01; done\n"+
+				"cat <<'GOVULNCHECK_STREAM'\n"+govulncheckCanned+"GOVULNCHECK_STREAM\n")
+		cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
+		key := govulncheckTestKey(t, repo, cfg, "")
+		_, failedPath := govulncheckCachePaths(cache, key)
+		if err := writeGovulncheckFailure(failedPath, &GovulncheckScan{
+			Status: govulncheckStatusFailed,
+			Reason: "stale failure",
+		}, time.Now().Add(-govulncheckFailureTTL)); err != nil {
+			t.Fatalf("write expired failure: %v", err)
+		}
+		t.Cleanup(func() { os.WriteFile(gate, []byte("go\n"), 0o644) })
+
+		done := make(chan *GovulncheckScan, 1)
+		go func() {
+			done <- RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache}, cfg, GovulncheckDeciding, nil)
+		}()
+		waitForGovulncheckMarker(t, started)
+		if _, err := os.Stat(failedPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expired record still existed when the replacement scan started: %v", err)
+		}
+		if err := os.WriteFile(gate, []byte("go\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		scan := awaitGovulncheckScan(t, done)
+		if scan.Status != govulncheckStatusOK {
+			t.Fatalf("scan after expiry = %s (%s)", scan.Status, scan.Reason)
+		}
+		if got := fakeGovulncheckScanCount(t, logPath); got != 1 {
+			t.Fatalf("expired record did not allow a scan (%d executions)", got)
+		}
+		if _, err := os.Stat(failedPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expired record survived the successful replacement: %v", err)
+		}
+	})
+
+	t.Run("partial", func(t *testing.T) {
+		repo := govulncheckRootsRepo(t)
+		cache := t.TempDir()
+		script := "case \" $* \" in\n" +
+			"  *\" ./... \"*)\n" +
+			"    printf 'govulncheck: loading packages: \\nThere are errors with the provided package patterns\\n' >&2\n" +
+			"    exit 1;;\n" +
+			"  *\" ./build/... \"*)\n" +
+			"    printf 'govulncheck: loading packages: \\nbuild tools do not compile\\n' >&2\n" +
+			"    exit 1;;\n" +
+			"  *) cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n;;\n" +
+			"esac\n" +
+			"exit 0\n"
+		bin, logPath := writeGovulncheckFake(t, t.TempDir(), script)
+		cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
+		scan := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache}, cfg, GovulncheckDeciding, nil)
+		if scan.Status != govulncheckStatusOK || scan.Patterns != "./cmd/... ./pkg/..." {
+			t.Fatalf("partial scan = %s patterns=%q (%s)", scan.Status, scan.Patterns, scan.Reason)
+		}
+		if got := fakeGovulncheckScanCount(t, logPath); got != 4 {
+			t.Fatalf("partial scan ran %d executions, want 4", got)
+		}
+		_, failedPath := govulncheckCachePaths(cache, scan.cacheKey)
+		if _, err := os.Stat(failedPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a partial success recorded a failure: %v", err)
+		}
+		streamPath := govulncheckCachedStreamPath(t, cache, scan.cacheKey)
+		if _, err := os.Stat(streamPath); err != nil {
+			t.Fatalf("partial success is not replayable: %v", err)
+		}
+	})
+
+	t.Run("unavailable", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		cache := t.TempDir()
+		cfg := GovulncheckConfig{Bin: filepath.Join(t.TempDir(), "missing-govulncheck")}
+		scan := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache}, cfg, GovulncheckDeciding, nil)
+		if scan.Status != govulncheckStatusUnavailable {
+			t.Fatalf("scan = %s (%s)", scan.Status, scan.Reason)
+		}
+		failed, err := filepath.Glob(filepath.Join(cache, "govulncheck", "*.failed.json"))
+		if err != nil || len(failed) != 0 {
+			t.Fatalf("unavailable recorded a failure: %v %v", failed, err)
+		}
+	})
+
+	t.Run("malformed does not suppress", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		cache := t.TempDir()
+		bin, logPath := writeFakeGovulncheck(t, t.TempDir(), govulncheckCanned)
+		cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
+		key := govulncheckTestKey(t, repo, cfg, "")
+		_, failedPath := govulncheckCachePaths(cache, key)
+		if err := os.MkdirAll(filepath.Dir(failedPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(failedPath, []byte(`{"status":`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		scan := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache}, cfg, GovulncheckDeciding, nil)
+		if scan.Status != govulncheckStatusOK {
+			t.Fatalf("malformed record suppressed the scan: %s (%s)", scan.Status, scan.Reason)
+		}
+		if got := fakeGovulncheckScanCount(t, logPath); got != 1 {
+			t.Fatalf("malformed record ran %d scans, want 1", got)
+		}
+		if _, err := os.Stat(failedPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("successful replacement left the malformed record: %v", err)
+		}
+	})
+}
+
+func TestGovulncheckBestEffortBudget(t *testing.T) {
+	t.Run("full pattern", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		dir := t.TempDir()
+		started := filepath.Join(dir, "started")
+		success := filepath.Join(dir, "success")
+		script := "if [ -f '" + success + "' ]; then\n" +
+			"cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n" +
+			"exit 0\n" +
+			"fi\n" +
+			"printf 'started\\n' > '" + started + "'\n" +
+			"sleep 30\n"
+		bin, logPath := writeGovulncheckFake(t, t.TempDir(), script)
+		env := Env{Repo: repo, CacheDir: t.TempDir()}
+		cfg := GovulncheckConfig{
+			Bin:                   bin,
+			Timeout:               time.Minute,
+			bestEffortScanTimeout: 500 * time.Millisecond,
+		}
+		scan := RunGovulncheck(context.Background(), env, cfg, GovulncheckBestEffort, nil)
+		if scan.Status != govulncheckStatusTimeout || scan.Reason != "corroboration budget exhausted" {
+			t.Fatalf("best-effort scan = %s (%s), want the corroboration timeout", scan.Status, scan.Reason)
+		}
+		waitForGovulncheckMarker(t, started)
+		key := govulncheckTestKey(t, repo, cfg, "")
+		entryPath, failedPath := govulncheckCachePaths(env.CacheDir, key)
+		if _, err := os.Stat(entryPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("an exhausted best-effort scan published %s: %v", entryPath, err)
+		}
+		if _, err := os.Stat(failedPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("an exhausted best-effort scan wrote a failure record: %v", err)
+		}
+
+		// The same key with a working scanner: a later deciding call must
+		// measure, not replay the abandoned budget.
+		if err := os.WriteFile(success, []byte("go\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		deciding := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
+		if deciding.Status != govulncheckStatusOK {
+			t.Fatalf("deciding scan after a best-effort timeout = %s (%s)", deciding.Status, deciding.Reason)
+		}
+		if got := fakeGovulncheckScanCount(t, logPath); got != 2 {
+			t.Fatalf("executions = %d, want the abandoned best effort plus the deciding scan", got)
+		}
+	})
+
+	t.Run("root fallback", func(t *testing.T) {
+		repo := govulncheckRootsRepo(t)
+		dir := t.TempDir()
+		rootStarted := filepath.Join(dir, "root-started")
+		script := "case \" $* \" in\n" +
+			"  *\" ./... \"*)\n" +
+			"    printf 'govulncheck: loading packages: \\nfull pattern failed\\n' >&2\n" +
+			"    exit 1;;\n" +
+			"  *\" ./build/... \"*)\n" +
+			"    cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n;;\n" +
+			"  *\" ./cmd/... \"*)\n" +
+			"    printf 'started\\n' > '" + rootStarted + "'\n" +
+			"    sleep 30;;\n" +
+			"esac\n" +
+			"exit 0\n"
+		bin, logPath := writeGovulncheckFake(t, t.TempDir(), script)
+		env := Env{Repo: repo, CacheDir: t.TempDir()}
+		cfg := GovulncheckConfig{
+			Bin:                   bin,
+			Timeout:               time.Minute,
+			bestEffortScanTimeout: time.Second,
+		}
+		scan := RunGovulncheck(context.Background(), env, cfg, GovulncheckBestEffort, nil)
+		if scan.Status != govulncheckStatusTimeout || scan.Reason != "corroboration budget exhausted" {
+			t.Fatalf("root fallback = %s (%s), want the corroboration timeout", scan.Status, scan.Reason)
+		}
+		waitForGovulncheckMarker(t, rootStarted)
+		if !reflect.DeepEqual(scan.FailedRoots, []string{"./cmd/...", "./pkg/..."}) {
+			t.Fatalf("failed roots = %v, want the roots cut by the shared budget", scan.FailedRoots)
+		}
+		key := govulncheckTestKey(t, repo, cfg, "")
+		entryPath, failedPath := govulncheckCachePaths(env.CacheDir, key)
+		if _, err := os.Stat(entryPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a finished root stream was published from an exhausted scan: %v", err)
+		}
+		if _, err := os.Stat(failedPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("an exhausted root fallback wrote a failure record: %v", err)
+		}
+		// ./..., ./build/... and ./cmd/... started; ./pkg/... never did.
+		if got := fakeGovulncheckScanCount(t, logPath); got != 3 {
+			t.Fatalf("executions = %d, want three attempts", got)
+		}
+	})
+
+	t.Run("terminal failure is not recorded", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		bin, logPath := writeGovulncheckFake(t, t.TempDir(),
+			"printf 'govulncheck: loading packages: \\nload failed\\n' >&2\nexit 1\n")
+		env := Env{Repo: repo, CacheDir: t.TempDir()}
+		cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute, bestEffortScanTimeout: time.Minute}
+		scan := RunGovulncheck(context.Background(), env, cfg, GovulncheckBestEffort, nil)
+		if scan.Status != govulncheckStatusFailed || scan.Reason != "load failed" {
+			t.Fatalf("best-effort failure = %s (%s)", scan.Status, scan.Reason)
+		}
+		key := govulncheckTestKey(t, repo, cfg, "")
+		_, failedPath := govulncheckCachePaths(env.CacheDir, key)
+		if _, err := os.Stat(failedPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a best-effort execution failure wrote a record: %v", err)
+		}
+		// The same key's deciding scan is not suppressed and does record its
+		// terminal failure.
+		deciding := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
+		if deciding.Status != govulncheckStatusFailed || deciding.Reason != "load failed" {
+			t.Fatalf("deciding failure = %s (%s)", deciding.Status, deciding.Reason)
+		}
+		if _, err := os.Stat(failedPath); err != nil {
+			t.Fatalf("deciding failure did not write its record: %v", err)
+		}
+		if got := fakeGovulncheckScanCount(t, logPath); got != 4 {
+			t.Fatalf("executions = %d, want two full/root sequences", got)
+		}
+	})
+}
+
+// legacyGovulncheckCacheKey independently computes the five-part digest the
+// cache used before database freshness joined the key.
+func legacyGovulncheckCacheKey(repo, tags, db, goVersion, toolVersion string) string {
+	h := sha256.New()
+	for _, part := range []string{repo, tags, db, goVersion, toolVersion} {
+		h.Write([]byte(part))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func TestGovulncheckDBFreshness(t *testing.T) {
+	t.Run("http one lookup per URL", func(t *testing.T) {
+		const modified = "2026-11-24T15:56:00Z"
+		var hits int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/index/db.json" {
+				t.Errorf("database freshness request path = %q", r.URL.Path)
+				http.NotFound(w, r)
+				return
+			}
+			atomic.AddInt32(&hits, 1)
+			io.WriteString(w, `{"modified":"`+modified+`"}`)
+		}))
+		defer server.Close()
+
+		const callers = 8
+		results := make([]string, callers)
+		var wg sync.WaitGroup
+		wg.Add(callers)
+		for i := range callers {
+			go func(i int) {
+				defer wg.Done()
+				results[i] = govulncheckDBModified(context.Background(), server.URL)
+			}(i)
+		}
+		wg.Wait()
+		for i, got := range results {
+			if got != modified {
+				t.Fatalf("caller %d modified = %q, want %q", i, got, modified)
+			}
+		}
+		if got := atomic.LoadInt32(&hits); got != 1 {
+			t.Fatalf("%d freshness requests for one URL, want 1", got)
+		}
+		if got := govulncheckDBModified(context.Background(), server.URL+"/"); got != modified {
+			t.Fatalf("trailing-slash URL did not reuse the memo: %q", got)
+		}
+		if got := atomic.LoadInt32(&hits); got != 1 {
+			t.Fatalf("trailing-slash URL made %d requests, want 1", got)
+		}
+	})
+
+	t.Run("file mirror and legacy fallback", func(t *testing.T) {
+		repo := t.TempDir()
+		tags, goVersion, toolVersion := "tags", "go1.26.1", "v1.9.0"
+		withModified := func(name, modified string) (string, string) {
+			root := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(root, "index"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "index", "db.json"), []byte(`{"modified":"`+modified+`"}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return "file://" + filepath.ToSlash(root), modified
+		}
+
+		firstDB, firstModified := withModified("first", "2026-11-20T01:02:03Z")
+		if got := govulncheckDBModified(context.Background(), firstDB); got != firstModified {
+			t.Fatalf("file mirror modified = %q, want %q", got, firstModified)
+		}
+		// The same URL stays memoized even when the mirror changes underneath.
+		if err := os.WriteFile(filepath.Join(strings.TrimPrefix(firstDB, "file://"), "index", "db.json"),
+			[]byte(`{"modified":"2026-12-01T00:00:00Z"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := govulncheckDBModified(context.Background(), firstDB); got != firstModified {
+			t.Fatalf("changed file mirror was re-read: %q, want %q", got, firstModified)
+		}
+		_, secondModified := withModified("second", "2026-11-21T04:05:06Z")
+
+		freshKey := govulncheckCacheKey(repo, tags, firstDB, goVersion, toolVersion, firstModified)
+		otherKey := govulncheckCacheKey(repo, tags, firstDB, goVersion, toolVersion, secondModified)
+		if freshKey == otherKey {
+			t.Fatal("a different database modified time produced the same cache key")
+		}
+
+		emptyDB := "file://" + filepath.ToSlash(t.TempDir())
+		if got := govulncheckDBModified(context.Background(), emptyDB); got != "" {
+			t.Fatalf("missing db.json modified = %q, want empty", got)
+		}
+		legacy := govulncheckCacheKey(repo, tags, emptyDB, goVersion, toolVersion, "")
+		if want := legacyGovulncheckCacheKey(repo, tags, emptyDB, goVersion, toolVersion); legacy != want {
+			t.Fatalf("unreadable database key = %s, want the legacy five-part digest %s", legacy, want)
+		}
+		// A second miss stays memoized: still the legacy key, not a sixth
+		// empty component.
+		if again := govulncheckCacheKey(repo, tags, emptyDB, goVersion, toolVersion, govulncheckDBModified(context.Background(), emptyDB)); again != legacy {
+			t.Fatalf("repeated miss key = %s, want %s", again, legacy)
+		}
+	})
+
+	t.Run("failed lookup is memoized", func(t *testing.T) {
+		var hits int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/index/db.json" {
+				t.Errorf("database freshness request path = %q", r.URL.Path)
+			}
+			atomic.AddInt32(&hits, 1)
+			http.NotFound(w, r)
+		}))
+		defer server.Close()
+
+		const callers = 5
+		var wg sync.WaitGroup
+		wg.Add(callers)
+		for range callers {
+			go func() {
+				defer wg.Done()
+				if got := govulncheckDBModified(context.Background(), server.URL); got != "" {
+					t.Errorf("failed lookup modified = %q, want empty", got)
+				}
+			}()
+		}
+		wg.Wait()
+		if got := atomic.LoadInt32(&hits); got != 1 {
+			t.Fatalf("%d requests for one failing URL, want 1", got)
+		}
+		if got := govulncheckDBModified(context.Background(), server.URL); got != "" {
+			t.Fatalf("memoized failure = %q", got)
+		}
+		if got := atomic.LoadInt32(&hits); got != 1 {
+			t.Fatalf("a memoized failure made %d requests, want 1", got)
+		}
+	})
+
+	t.Run("run uses the freshness key", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+		newMirror := func(modified string) string {
+			root := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(root, "index"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "index", "db.json"), []byte(`{"modified":"`+modified+`"}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return "file://" + filepath.ToSlash(root)
+		}
+		bin, _ := writeFakeGovulncheck(t, t.TempDir(), govulncheckCanned)
+		run := func(db string) *GovulncheckScan {
+			return RunGovulncheck(context.Background(),
+				Env{Repo: repo, CacheDir: t.TempDir()},
+				GovulncheckConfig{Bin: bin, DB: db, Timeout: time.Minute}, GovulncheckDeciding, nil)
+		}
+		db1 := newMirror("2026-11-20T01:02:03Z")
+		db2 := newMirror("2026-11-22T01:02:03Z")
+		first := run(db1)
+		second := run(db2)
+		if first.Status != govulncheckStatusOK || second.Status != govulncheckStatusOK {
+			t.Fatalf("scans = %s / %s", first.Status, second.Status)
+		}
+		if first.cacheKey == second.cacheKey {
+			t.Fatal("a changed database modified time did not change the cache key")
+		}
+	})
 }
 
 // govulncheckRootsRepo writes a vendored snapshot with three build roots:
@@ -392,7 +1917,7 @@ func TestRunGovulncheckPerRootMerge(t *testing.T) {
 	env := Env{Repo: repo, CacheDir: cache, Advisory: &Advisory{ID: "CVE-2025-0001"}}
 	cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
 
-	scan := RunGovulncheck(context.Background(), env, cfg, nil)
+	scan := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
 	if scan.Status != govulncheckStatusOK || scan.Reason != "" {
 		t.Fatalf("status = %q (%s)", scan.Status, scan.Reason)
 	}
@@ -468,7 +1993,7 @@ func TestRunGovulncheckPerRootMerge(t *testing.T) {
 	}
 
 	// The sidecar must replay the partial scan exactly.
-	cached := RunGovulncheck(context.Background(), env, cfg, nil)
+	cached := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
 	if cached.Status != govulncheckStatusOK || cached.Patterns != scan.Patterns ||
 		!reflect.DeepEqual(cached.FailedRoots, scan.FailedRoots) || !reflect.DeepEqual(cached.Roots, scan.Roots) ||
 		!reflect.DeepEqual(cached.Findings, scan.Findings) || !reflect.DeepEqual(cached.Modules, scan.Modules) {
@@ -488,6 +2013,59 @@ func TestRunGovulncheckPerRootMerge(t *testing.T) {
 	}
 }
 
+func TestRunGovulncheckRootTimeoutIsNotSuccess(t *testing.T) {
+	repo := govulncheckRootsRepo(t)
+	cache := t.TempDir()
+	script := "case \" $* \" in\n" +
+		"  *\" ./... \"*)\n" +
+		"    printf 'govulncheck: loading packages: \\nThere are errors with the provided package patterns\\n' >&2\n" +
+		"    exit 1;;\n" +
+		"  *\" ./build/... \"*)\n" +
+		"    printf 'govulncheck: loading packages: \\nbuild tools do not compile\\n' >&2\n" +
+		"    exit 1;;\n" +
+		"  *\" ./cmd/... \"*)\n" +
+		"    cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n;;\n" +
+		"  *\" ./pkg/... \"*)\n" +
+		"    sleep 5;;\n" +
+		"esac\n" +
+		"exit 0\n"
+	bin, _ := writeGovulncheckFake(t, t.TempDir(), script)
+	cfg := GovulncheckConfig{Bin: bin, Timeout: 500 * time.Millisecond}
+	scan := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache, Advisory: &Advisory{ID: "CVE-2025-0001"}}, cfg, GovulncheckDeciding, nil)
+	if scan.Status != govulncheckStatusTimeout {
+		t.Fatalf("root phase cut by its budget = %s (%s), want timeout", scan.Status, scan.Reason)
+	}
+	key := govulncheckTestKey(t, repo, cfg, "")
+	entryPath, _ := govulncheckCachePaths(cache, key)
+	if _, err := os.Stat(entryPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a timed-out root phase published a measurement at %s", entryPath)
+	}
+}
+
+func TestRunGovulncheckRootPhaseWithoutStartIsNotCached(t *testing.T) {
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+	cache := t.TempDir()
+	script := "case \" $* \" in\n" +
+		"  *\" ./... \"*)\n" +
+		"    rm -f \"$0\"\n" +
+		"    printf 'govulncheck: loading packages: \\nfull pattern failed\\n' >&2\n" +
+		"    exit 1;;\n" +
+		"esac\n" +
+		"exit 1\n"
+	bin, _ := writeGovulncheckFake(t, t.TempDir(), script)
+	cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
+	scan := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache}, cfg, GovulncheckDeciding, nil)
+	if scan.Status != govulncheckStatusFailed {
+		t.Fatalf("root phase without a started attempt = %s (%s)", scan.Status, scan.Reason)
+	}
+	key := govulncheckTestKey(t, repo, cfg, "")
+	_, failedPath := govulncheckCachePaths(cache, key)
+	if _, err := os.Stat(failedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a root phase that never started was cached: %v", err)
+	}
+}
+
 func TestRunGovulncheckAllRootsFail(t *testing.T) {
 	repo := govulncheckRootsRepo(t)
 	cache := t.TempDir()
@@ -502,7 +2080,7 @@ func TestRunGovulncheckAllRootsFail(t *testing.T) {
 	bin, _ := writeGovulncheckFake(t, t.TempDir(), script)
 	env := Env{Repo: repo, CacheDir: cache, Advisory: &Advisory{ID: "CVE-2025-0001"}}
 
-	scan := RunGovulncheck(context.Background(), env, GovulncheckConfig{Bin: bin, Timeout: time.Minute}, nil)
+	scan := RunGovulncheck(context.Background(), env, GovulncheckConfig{Bin: bin, Timeout: time.Minute}, GovulncheckDeciding, nil)
 	if scan.Status != govulncheckStatusFailed {
 		t.Fatalf("status = %q, want failed", scan.Status)
 	}
@@ -522,12 +2100,12 @@ func TestRunGovulncheckAllRootsFail(t *testing.T) {
 
 func TestRunGovulncheckUnavailable(t *testing.T) {
 	env := Env{Repo: t.TempDir(), CacheDir: t.TempDir()}
-	scan := RunGovulncheck(context.Background(), env, GovulncheckConfig{Bin: filepath.Join(t.TempDir(), "missing-govulncheck")}, nil)
+	scan := RunGovulncheck(context.Background(), env, GovulncheckConfig{Bin: filepath.Join(t.TempDir(), "missing-govulncheck")}, GovulncheckDeciding, nil)
 	if scan.Status != govulncheckStatusUnavailable || scan.Reason != "govulncheck binary not found" {
 		t.Fatalf("unavailable scan = %+v", scan)
 	}
 
-	noCache := RunGovulncheck(context.Background(), Env{Repo: t.TempDir()}, GovulncheckConfig{Bin: "/bin/true"}, nil)
+	noCache := RunGovulncheck(context.Background(), Env{Repo: t.TempDir()}, GovulncheckConfig{Bin: "/bin/true"}, GovulncheckDeciding, nil)
 	if noCache.Status != govulncheckStatusFailed || noCache.Reason != "govulncheck needs a cache directory" {
 		t.Fatalf("no-cache scan = %+v", noCache)
 	}
@@ -593,10 +2171,10 @@ func TestCheckGovulncheckReachableAndUnreachable(t *testing.T) {
 	partial := *packageLevel
 	partial.FailedRoots = []string{"./build/...", "./cluster/..."}
 	partialEnv := Env{Advisory: adv, GovulncheckScan: &partial}
-	if status, reason := check(partialEnv, CheckGovulncheckUnreachable); status != StatusVerified {
-		t.Fatalf("unreachable on a partial scan = %s (%s)", status, reason)
-	} else if !strings.HasSuffix(reason, "; not scanned: ./build/..., ./cluster/...") {
-		t.Fatalf("partial scan reason did not name the failed roots: %s", reason)
+	if status, reason := check(partialEnv, CheckGovulncheckUnreachable); status != StatusUnverified {
+		t.Fatalf("unreachable on a partial scan = %s (%s), want unverified", status, reason)
+	} else if reason != "govulncheck did not scan: ./build/..., ./cluster/..." {
+		t.Fatalf("partial scan reason = %q", reason)
 	}
 
 	none := Env{Advisory: adv, GovulncheckScan: &GovulncheckScan{Status: govulncheckStatusOK, OSV: map[string]GovulncheckOSV{}, Findings: map[string][]GovulncheckFinding{}}}
@@ -628,6 +2206,51 @@ func TestCheckGovulncheckReachableAndUnreachable(t *testing.T) {
 	}
 }
 
+func TestGovulncheckFailedTextIsNotEvidence(t *testing.T) {
+	const id = "GO-2025-0001"
+	claim := Claim{Check: CheckGovulncheckUnreachable, Subject: id, Role: RoleDecisive}
+	failed := Observation{
+		ID:   "gov-1",
+		Kind: KindGovulncheck,
+		Result: "govulncheck status=failed reason=/cache/govulncheck/" + id + ": level=package\n" +
+			id + ": level=package",
+	}
+	if observationSupports(claim, failed) {
+		t.Fatal("a failed diagnostic with an advisory-level line supported a graph claim")
+	}
+	ok := Observation{
+		ID:     "gov-1",
+		Kind:   KindGovulncheck,
+		Result: "govulncheck status=ok db=file:///db tool=v1.9.0 go=go1.26.1 patterns=./... modules=1\n" + id + ": level=package",
+	}
+	if !observationSupports(claim, ok) {
+		t.Fatal("a finished scan with the advisory line did not support the claim")
+	}
+}
+
+func TestCheckGovulncheckUnreachablePartialScan(t *testing.T) {
+	const id = "GO-2025-0001"
+	scan := &GovulncheckScan{
+		Status:      govulncheckStatusOK,
+		FailedRoots: []string{"./cmd/...", "./pkg/..."},
+		OSV:         map[string]GovulncheckOSV{id: {}},
+		Findings: map[string][]GovulncheckFinding{id: {{
+			Level: govulncheckLevelModule,
+			Trace: []GovulncheckFrame{{Module: "example.com/dep"}},
+			Entry: govulncheckEntryNone,
+		}}},
+	}
+	status, reason := CheckClaim(context.Background(),
+		Env{Advisory: &Advisory{ID: id}, GovulncheckScan: scan},
+		&Claim{Check: CheckGovulncheckUnreachable, Subject: id})
+	if status != StatusUnverified {
+		t.Fatalf("unreachable on a partial scan = %s (%s), want unverified", status, reason)
+	}
+	if reason != "govulncheck did not scan: ./cmd/..., ./pkg/..." {
+		t.Fatalf("partial scan reason = %q", reason)
+	}
+}
+
 func TestVerifyClaimsGovulncheckSupportGate(t *testing.T) {
 	repo := t.TempDir()
 	cache := t.TempDir()
@@ -639,7 +2262,7 @@ func TestVerifyClaimsGovulncheckSupportGate(t *testing.T) {
 		Advisory:    &Advisory{ID: "CVE-2024-2611", Related: []string{"GO-2025-3735"}},
 		Govulncheck: cfg,
 	}
-	scan := RunGovulncheck(context.Background(), env, cfg, nil)
+	scan := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
 	if scan.Status != govulncheckStatusOK {
 		t.Fatalf("scan = %+v", scan)
 	}
@@ -856,6 +2479,7 @@ func TestRunSynthesizesGovulncheckClaims(t *testing.T) {
 			HTTP:      client,
 			CacheDir:  t.TempDir(),
 			Govulncheck: GovulncheckConfig{
+				Mode:    GovulncheckModeAlways,
 				Bin:     bin,
 				Timeout: time.Minute,
 			},
@@ -908,6 +2532,7 @@ func TestRunSynthesizesGovulncheckClaims(t *testing.T) {
 			HTTP:      client,
 			CacheDir:  t.TempDir(),
 			Govulncheck: GovulncheckConfig{
+				Mode:    GovulncheckModeAlways,
 				Bin:     bin,
 				Timeout: time.Minute,
 			},
@@ -934,6 +2559,59 @@ func TestRunSynthesizesGovulncheckClaims(t *testing.T) {
 			t.Fatalf("llm calls = %d, want only the final answer", d.Usage.LLMCalls)
 		}
 	})
+}
+
+func TestRunPackageLevelReachableClaim(t *testing.T) {
+	const reason = "package-level record: govulncheck counts every function of the module as vulnerable; the trace does not show that the vulnerable function is reached"
+	const final = `{"final":{"category":"vulnerable","confidence":"high",` +
+		`"summary":"govulncheck reaches vulnlib.Run from ServeAgent.",` +
+		`"claims":[{"id":"c1","statement":"The call graph reaches the vulnerable function",` +
+		`"role":"decisive","check":"govulncheck_reachable","subject":"CVE-2024-0001",` +
+		`"observations":["pre-1"]}],"open_questions":[]}}`
+	repo := leanTriageFixtureRepo(t)
+	_, client := leanAdvisoryServer(t)
+	bin, _ := writeFakeGovulncheck(t, t.TempDir(), govulncheckPackageWideStream)
+	stub := &scriptedTriageCompleter{replies: []Reply{{Content: final}, {Content: final}}}
+
+	d, err := Run(context.Background(), Config{
+		Case:      Case{CVE: "CVE-2024-0001", RepoPath: repo, OutDir: filepath.Join(t.TempDir(), "out")},
+		Completer: stub,
+		HTTP:      client,
+		CacheDir:  t.TempDir(),
+		Govulncheck: GovulncheckConfig{
+			Mode:    GovulncheckModeAlways,
+			Bin:     bin,
+			Timeout: time.Minute,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if d.Verdict != VerdictUnknown || d.Policy.Accepted {
+		t.Fatalf("verdict/policy = %s/%+v, want UNKNOWN rejected", d.Verdict, d.Policy)
+	}
+	if len(stub.calls) != 2 {
+		t.Fatalf("model calls = %d, want one repair turn", len(stub.calls))
+	}
+	if feedback := lastUserMessage(t, stub.calls[1]); !strings.Contains(feedback, reason) {
+		t.Fatalf("repair feedback lost the package-level reason:\n%s", feedback)
+	}
+	var claim *Claim
+	for i := range d.Claims {
+		c := &d.Claims[i]
+		if strings.HasSuffix(c.ID, "-gvc") {
+			t.Fatalf("synthesized claim from a package-wide record: %+v", *c)
+		}
+		if c.Check == CheckGovulncheckReachable {
+			claim = c
+		}
+	}
+	if claim == nil {
+		t.Fatalf("the model's reachable claim was dropped: %+v", d.Claims)
+	}
+	if claim.Status != StatusUnverified || claim.Reason != reason {
+		t.Fatalf("reachable claim = %s (%s)", claim.Status, claim.Reason)
+	}
 }
 
 func TestReportAndBenchCarryPolicyBasis(t *testing.T) {
@@ -963,5 +2641,58 @@ func TestReportAndBenchCarryPolicyBasis(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"basis":["govulncheck_unreachable"]`) {
 		t.Fatalf("cases.jsonl lacks the basis: %s", raw)
+	}
+}
+
+func TestGovulncheckReplayNeverScans(t *testing.T) {
+	repo := t.TempDir()
+	cache := t.TempDir()
+	bin, logPath := writeFakeGovulncheck(t, t.TempDir(), govulncheckLeanStream)
+	adv := &Advisory{ID: "CVE-2024-0001"}
+	cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
+	scan := RunGovulncheck(context.Background(), Env{Repo: repo, CacheDir: cache, Advisory: adv}, cfg, GovulncheckDeciding, nil)
+	if scan.Status != govulncheckStatusOK || scan.cacheKey == "" {
+		t.Fatalf("measured scan = %+v", scan)
+	}
+	env := Env{Repo: repo, CacheDir: cache, Advisory: adv, Govulncheck: cfg, GovulncheckScan: scan}
+	result := RenderGovulncheck(adv, scan)
+	obs := Observation{
+		ID:     "gov-1",
+		Kind:   KindGovulncheck,
+		Args:   map[string]any{"modules": []string{"example.com/vulnlib"}},
+		Result: result,
+		Hash:   obsHashText(result),
+	}
+	scansBefore := fakeGovulncheckScanCount(t, logPath)
+
+	streamPath := govulncheckCachedStreamPath(t, cache, scan.cacheKey)
+	if err := os.Remove(streamPath); err != nil {
+		t.Fatalf("remove raw stream: %v", err)
+	}
+	if _, err := ReplayObservation(context.Background(), env, obs); err == nil {
+		t.Fatal("a missing raw stream still replayed the observation")
+	}
+	if got := fakeGovulncheckScanCount(t, logPath); got != scansBefore {
+		t.Fatalf("replay executed %d extra scans", got-scansBefore)
+	}
+	claims := VerifyClaims(context.Background(), env, []Claim{{
+		ID: "c1", Role: RoleDecisive, Check: CheckGovulncheckUnreachable,
+		Subject: "CVE-2024-0001", Observations: []string{"gov-1"},
+	}}, map[string]Observation{"gov-1": obs})
+	if len(claims) != 1 || claims[0].Status != StatusUnverified || claims[0].Reason != "observation does not replay" {
+		t.Fatalf("claim after the stream removal = %+v", claims)
+	}
+	if got := fakeGovulncheckScanCount(t, logPath); got != scansBefore {
+		t.Fatalf("verification executed %d extra scans", got-scansBefore)
+	}
+
+	noScan := env
+	noScan.GovulncheckScan = nil
+	if _, _, err := ExecuteObservation(context.Background(), noScan, KindGovulncheck, map[string]any{"modules": []string{"example.com/vulnlib"}}); err == nil ||
+		err.Error() != govulncheckUnavailableReason {
+		t.Fatalf("unmeasured tool request error = %v, want %q", err, govulncheckUnavailableReason)
+	}
+	if got := fakeGovulncheckScanCount(t, logPath); got != scansBefore {
+		t.Fatalf("an unmeasured tool request executed %d scans", got-scansBefore)
 	}
 }

@@ -247,13 +247,18 @@ func RunBench(ctx context.Context, cfg BenchConfig) (BenchSummary, error) {
 		workers = 4
 	}
 	// A worker holds a scan slot while govulncheck runs; more workers than
-	// slots only queue cases against their own deadline.
-	if slots := GovulncheckConcurrency(cfg.Govulncheck); slots > 0 && slots < workers &&
-		resolveGovulncheckBinary(cfg.Govulncheck.Bin) != "" {
-		if cfg.Log != nil {
-			cfg.Log("triage: bench workers %d -> %d (govulncheck slots: GOMEMLIMIT %s)", workers, slots, FormatByteSize(GovulncheckMemLimit(cfg.Govulncheck)))
+	// slots only queue cases against their own deadline. Only always mode
+	// scans before the session, and only then is the clamp needed: off never
+	// scans, and lazy scans after the model session, when the worker is not
+	// waiting on a scan slot.
+	if cfg.Govulncheck.Mode.effective() == GovulncheckModeAlways {
+		if slots := GovulncheckConcurrency(cfg.Govulncheck); slots > 0 && slots < workers &&
+			resolveGovulncheckBinary(cfg.Govulncheck.Bin) != "" {
+			if cfg.Log != nil {
+				cfg.Log("triage: bench workers %d -> %d (govulncheck slots: GOMEMLIMIT %s)", workers, slots, FormatByteSize(GovulncheckMemLimit(cfg.Govulncheck)))
+			}
+			workers = slots
 		}
-		workers = slots
 	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
@@ -329,18 +334,22 @@ func filterBenchCases(cases []BenchCase, pattern string) ([]BenchCase, error) {
 // continues and the case is honestly counted as failed.
 func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*Decision, error), cfg BenchConfig, c BenchCase, timeout time.Duration) *Decision {
 	dir := filepath.Join(cfg.OutDir, "cases", c.TaskID)
-	if d := resumableBenchDecision(dir, c); d != nil {
-		return d
-	}
-	clearBenchArtifacts(dir)
-
+	// The snapshot must still exist before a stored decision is reused: a
+	// safe verdict about a snapshot that has since been removed would be
+	// scored as a correct answer. A missing snapshot keeps the fresh-run
+	// treatment below (UNKNOWN, error, counted as failed).
 	if info, err := os.Stat(c.RepoPath); err != nil || !info.IsDir() {
+		clearBenchArtifacts(dir)
 		d := &Decision{Error: "snapshot missing", Verdict: VerdictUnknown, Category: CategoryUncertain}
 		if werr := writeBenchDecision(dir, d); werr != nil {
 			d.Error += "; write decision.json: " + werr.Error()
 		}
 		return d
 	}
+	if d := resumableBenchDecision(dir, c); d != nil {
+		return d
+	}
+	clearBenchArtifacts(dir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return &Decision{Error: "create case dir: " + err.Error(), Verdict: VerdictUnknown, Category: CategoryUncertain}
 	}

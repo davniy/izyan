@@ -26,6 +26,15 @@ func VerifyClaims(ctx context.Context, env Env, claims []Claim, obs map[string]O
 		c := claim
 		c.Status = StatusUnverified
 		c.Reason = ""
+		// No measured scan is a property of the case, not a failed citation:
+		// the graph claim is UNVERIFIED for the reason the model and the report
+		// both need, before the generic replay/support errors can mask it.
+		if (c.Check == CheckGovulncheckReachable || c.Check == CheckGovulncheckUnreachable) &&
+			env.GovulncheckScan == nil && govulncheckAdvisoryID(env.Advisory, strings.TrimSpace(c.Subject)) {
+			c.Reason = govulncheckUnavailableReason
+			out = append(out, c)
+			continue
+		}
 		if !citedObservationsReplay(ctx, env, c.Observations, obs) {
 			c.Status = StatusUnverified
 			c.Reason = "observation does not replay"

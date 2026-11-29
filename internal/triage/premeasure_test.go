@@ -67,7 +67,8 @@ func TestPreMeasureBuildsCitableView(t *testing.T) {
 	sources := MaterializeAdvisoryModules(context.Background(), repo, "", g, adv, false, nil)
 	env := Env{Repo: repo, Sources: sources, Advisory: adv}
 
-	obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{}, nil)
+	obs, scan := PreMeasure(context.Background(), env, adv, GovulncheckConfig{Mode: GovulncheckModeAlways}, nil)
+	env.GovulncheckScan = scan
 
 	wantKinds := []ObservationKind{
 		KindGovulncheck,
@@ -177,7 +178,7 @@ func TestPreMeasureIncludesCallSiteSearches(t *testing.T) {
 	}
 	sources := MaterializeAdvisoryModules(context.Background(), repo, "", g, adv, false, nil)
 	env := Env{Repo: repo, Sources: sources, Advisory: adv}
-	obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{}, nil)
+	obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{Mode: GovulncheckModeAlways}, nil)
 
 	symbolIndex := -1
 	for i, o := range obs {
@@ -222,7 +223,7 @@ func TestPreMeasureIncludesVendorImportSearch(t *testing.T) {
 	}
 	sources := MaterializeAdvisoryModules(context.Background(), repo, "", g, adv, false, nil)
 	env := Env{Repo: repo, Sources: sources, Advisory: adv}
-	obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{}, nil)
+	obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{Mode: GovulncheckModeAlways}, nil)
 
 	var scopes []string
 	for _, o := range obs {
@@ -264,7 +265,7 @@ go 1.22
 	env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv}
 
 	var logs []string
-	obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{}, func(format string, args ...any) {
+	obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{Mode: GovulncheckModeAlways}, func(format string, args ...any) {
 		logs = append(logs, fmt.Sprintf(format, args...))
 	})
 

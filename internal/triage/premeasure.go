@@ -51,29 +51,25 @@ type preMeasureResult struct {
 	done bool
 }
 
-// PreMeasure runs the deterministic first pass an analyst would run: first the
-// govulncheck scan (the authoritative call-graph measurement, one per case),
-// then for every Go affected package the advisory names the installed module,
-// the first-party and whole-snapshot occurrences of each import path, and the
-// declarations and callers of each listed symbol. Results are ordinary
+// PreMeasure runs the deterministic first pass an analyst would run: in always
+// mode the govulncheck scan (the authoritative call-graph measurement, one per
+// case), then for every Go affected package the advisory names the installed
+// module, the first-party and whole-snapshot occurrences of each import path,
+// and the declarations and callers of each listed symbol. The lexical pass runs
+// in every mode; only always pays for the scan here. Results are ordinary
 // observations with canonical text and hash, so the model can cite them and the
 // verifier can replay them.
 func PreMeasure(ctx context.Context, env Env, adv *Advisory, gv GovulncheckConfig, log func(format string, args ...any)) ([]Observation, *GovulncheckScan) {
 	if adv == nil {
 		return nil, nil
 	}
-	scan := RunGovulncheck(ctx, env, gv, log)
+	var scan *GovulncheckScan
+	if gv.Mode.effective() == GovulncheckModeAlways {
+		scan = RunGovulncheck(ctx, env, gv, GovulncheckDeciding, log)
+	}
 	out := make([]Observation, 0, 1+preMeasureMaxObservations)
 	if scan != nil {
-		obs := Observation{
-			ID:   "pre-1",
-			Kind: KindGovulncheck,
-			Args: map[string]any{"modules": advisoryGoPackagePaths(adv)},
-		}
-		text := RenderGovulncheck(adv, scan)
-		obs.Result = text
-		obs.Hash = obsHashText(text)
-		out = append(out, obs)
+		out = append(out, govulncheckObservation("pre-1", adv, scan))
 	}
 	packages := preMeasurePackages(env, adv)
 	specs := preMeasureSpecs(packages)

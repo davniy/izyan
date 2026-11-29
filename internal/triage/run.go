@@ -56,8 +56,8 @@ const commitInstruction = "Your summary states a conclusion but no decisive clai
 	"code_not_present — absence of an advisory import or package path over all_go/vendor/repo plus module_version want=absent " +
 	"or symbol_absent over that scope; " +
 	"code_not_reachable — absence of an importable advisory import path in first_party/all_go plus symbol_absent in first_party; " +
-	"vulnerable also — a verified govulncheck_reachable finding; code_not_reachable also — a verified govulncheck_unreachable finding " +
-	"(cite the pre-measured govulncheck observation); " +
+	"vulnerable also — a verified govulncheck_reachable finding corroborating those lexical forms; code_not_reachable also — a verified govulncheck_unreachable finding " +
+	"(cite the govulncheck observation); " +
 	"requires_configuration / requires_dependency / requires_environment — quote of the gate from a first-party file " +
 	"plus an occurrence or symbol_present of advisory code. " +
 	"Otherwise keep uncertain. Reply with the complete final answer."
@@ -194,7 +194,11 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	}
 	logf(cfg, "triage: %s pre-measured %d observations in %s",
 		cve, len(pre), time.Since(preStarted).Round(time.Millisecond))
-	d.Timing.ScanMS = time.Since(preStarted).Milliseconds()
+	// The eager scan is part of pre-measurement only in always mode. A lazy
+	// scan records its own duration, and a skipped one stays zero.
+	if cfg.Govulncheck.Mode.effective() == GovulncheckModeAlways {
+		d.Timing.ScanMS = time.Since(preStarted).Milliseconds()
+	}
 
 	// One evidence-repair round and one commit round run inside investigate:
 	// each re-measures what the model already measured. A failed continuation
@@ -214,6 +218,17 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	}
 	if warn != "" {
 		d.Warning = appendDecisionError(d.Warning, warn)
+	}
+	// Lazy mode scans only here, after the primary session's verification and
+	// repair turns are done, and only when a scan can still start: every
+	// admitted answer gets one measurement. An accepted answer gets a bounded
+	// best-effort scan that can only corroborate or veto it; a rejected one
+	// gets a deciding scan with the case budget. A scan that cannot start
+	// before the case deadline would only burn its share.
+	if cfg.Govulncheck.Mode.effective() == GovulncheckModeLazy &&
+		runCtx.Err() == nil &&
+		time.Until(deadlineOf(runCtx)) >= govulncheckMinTimeout {
+		applyLazyGovulncheck(runCtx, cfg, &env, adv, res, &pre, &answer, d)
 	}
 	d.setAnswer(answer)
 	d.Usage = res.Usage
@@ -258,7 +273,7 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 // repair and one commit turn, then verify again. A continuation failure is
 // returned as a warning; the answer the policy judged stays published.
 func investigate(ctx context.Context, cfg Config, env Env, adv *Advisory, g *ModuleGraph, seed []Observation) (*sessionResult, verifiedAnswer, string, error) {
-	res, err := runSession(ctx, cfg, adv, g, seed)
+	res, err := runSession(ctx, cfg, env, g, seed)
 	if err != nil {
 		return res, verifiedAnswer{}, "", err
 	}
@@ -268,6 +283,134 @@ func investigate(ctx context.Context, cfg Config, env Env, adv *Advisory, g *Mod
 	answer := verifyAnswer(ctx, env, adv, res.Final, res.Observations)
 	warn := refineAnswer(ctx, cfg, env, adv, res, &answer)
 	return res, answer, warn, nil
+}
+
+// callGraphInstruction names the rules a call-graph continuation turn must
+// apply. It is the same asymmetry the verifier and policy implement: an
+// unreachable finding alone decides code_not_reachable, a reachable one only
+// corroborates vulnerable, and a package-wide record is no evidence at all.
+const callGraphInstruction = "A verified govulncheck_unreachable alone decides code_not_reachable. " +
+	"A verified govulncheck_reachable only corroborates vulnerable and never replaces lexical evidence. " +
+	"A record=package-level line is not reachability evidence. Reply with the complete final answer."
+
+// callGraphFeedbackEnvelope is the one user turn that hands the lazy scan to
+// the session. It carries the full canonical observation, not a prompt-bounded
+// view: the model must be able to cite the same text the verifier replays.
+type callGraphFeedbackEnvelope struct {
+	CallGraph struct {
+		ID          string `json:"id"`
+		Result      string `json:"result"`
+		Instruction string `json:"instruction"`
+	} `json:"call_graph"`
+}
+
+// callGraphFeedback renders the continuation request for a measured scan.
+func callGraphFeedback(o Observation) string {
+	var envelope callGraphFeedbackEnvelope
+	envelope.CallGraph.ID = o.ID
+	envelope.CallGraph.Result = o.Result
+	envelope.CallGraph.Instruction = callGraphInstruction
+	raw, err := json.Marshal(envelope)
+	if err != nil {
+		// The envelope holds only strings; encoding cannot fail. A broken
+		// request must not become a fabricated answer.
+		return ""
+	}
+	return string(raw)
+}
+
+// applyLazyGovulncheck runs the one lazy scan after the primary session and
+// applies it as one observation. The purpose is fixed before the scan: an
+// answer the policy already accepted gets a bounded best-effort scan that can
+// only corroborate it or trigger the symbol-gated veto; any other answer gets
+// a deciding scan and, when it is still not accepted, exactly one call-graph
+// continuation. A best-effort scan never spends the continuation and a scan
+// cut by the case deadline keeps the last verified answer.
+func applyLazyGovulncheck(ctx context.Context, cfg Config, env *Env, adv *Advisory, res *sessionResult, pre *[]Observation, answer *verifiedAnswer, d *Decision) {
+	if res == nil || env == nil || answer == nil || d == nil || res.Final == nil {
+		return
+	}
+	purpose := GovulncheckDeciding
+	if answer.Policy.Accepted {
+		purpose = GovulncheckBestEffort
+	}
+	scanStarted := time.Now()
+	scan := RunGovulncheck(ctx, *env, cfg.Govulncheck, purpose, cfg.Log)
+	d.Timing.ScanMS = time.Since(scanStarted).Milliseconds()
+	reason := ""
+	if scan.Reason != "" {
+		reason = " reason=" + scan.Reason
+	}
+	logf(cfg, "triage: govulncheck (lazy) purpose=%s status=%s findings=%d patterns=%q%s",
+		govulncheckPurposeLabel(purpose), scan.Status, len(scan.Findings), scan.Patterns, reason)
+
+	env.GovulncheckScan = scan
+	if res.session != nil {
+		res.session.env.GovulncheckScan = scan
+	}
+	o := govulncheckObservation("gov-1", adv, scan)
+	if res.Observations == nil {
+		res.Observations = map[string]Observation{}
+	}
+	res.Observations[o.ID] = o
+	if pre != nil {
+		// Prepend without renumbering the lexical seeds: the fallback prompt
+		// cap must never elide the one measurement that can decide the case.
+		*pre = append([]Observation{o}, *pre...)
+	}
+	if scan.Status != govulncheckStatusOK {
+		d.Warning = appendDecisionError(d.Warning, "gov-1: "+RenderGovulncheck(adv, scan))
+	}
+	if purpose == GovulncheckBestEffort {
+		// A failed, partial or interrupted corroboration is not a
+		// measurement of the whole build: the accepted answer and its
+		// evidence stand untouched, and a veto travels through the normal
+		// UNKNOWN path to the second investigators without a continuation.
+		if scan.Status != govulncheckStatusOK || len(scan.FailedRoots) > 0 || ctx.Err() != nil {
+			return
+		}
+		candidate := verifyAnswer(ctx, *env, adv, res.Final, res.Observations)
+		if ctx.Err() != nil {
+			return
+		}
+		*answer = candidate
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	candidate := verifyAnswer(ctx, *env, adv, res.Final, res.Observations)
+	if ctx.Err() != nil {
+		return
+	}
+	*answer = candidate
+	if candidate.Policy.Accepted {
+		return
+	}
+
+	feedback := callGraphFeedback(o)
+	if feedback == "" {
+		d.Warning = appendDecisionError(d.Warning, "call-graph continuation failed: feedback could not be rendered")
+		return
+	}
+	previousFinal := res.Final
+	if err := res.Continue(ctx, feedback); err != nil {
+		d.Warning = appendDecisionError(d.Warning, "call-graph continuation failed: "+err.Error())
+		logf(cfg, "triage: call-graph continuation failed, keeping the previous answer: %v", err)
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if res.Final == nil || res.Final == previousFinal {
+		d.Warning = appendDecisionError(d.Warning, "call-graph continuation failed: session finished without a new final answer")
+		return
+	}
+	replacement := verifyAnswer(ctx, *env, adv, res.Final, res.Observations)
+	if ctx.Err() != nil {
+		return
+	}
+	*answer = replacement
 }
 
 // settleDeadline applies a case deadline that passed while the answer was
@@ -410,7 +553,10 @@ func vendoredPath(repo, subject string) bool {
 // scan into the decisive claims the policy reads. For every OSV id the
 // advisory covers, a reachable call path wins over an unreachable module; only
 // a claim the verifier re-runs to VERIFIED is appended, and it cites the same
-// pre-measured observation. The model need not restate the call graph.
+// pre-measured observation. A package-wide record never synthesizes reachable:
+// govulncheck counted every function of the module, so its trace is no
+// evidence; a module/package negative is still a fact. The model need not
+// restate the call graph.
 func appendSynthesizedGovulncheckClaims(ctx context.Context, env Env, adv *Advisory, claims []Claim, obs map[string]Observation) []Claim {
 	if adv == nil || env.GovulncheckScan == nil {
 		return claims
@@ -437,7 +583,11 @@ func appendSynthesizedGovulncheckClaims(ctx context.Context, env Env, adv *Advis
 		if covered[id] {
 			continue
 		}
+		packageLevel := govulncheckPackageLevel(env.GovulncheckScan, id)
 		for _, check := range []CheckKind{CheckGovulncheckReachable, CheckGovulncheckUnreachable} {
+			if check == CheckGovulncheckReachable && packageLevel {
+				continue
+			}
 			candidate := Claim{
 				Role:         RoleDecisive,
 				Check:        check,

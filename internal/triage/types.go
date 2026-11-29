@@ -411,9 +411,9 @@ type CaseInfo struct {
 }
 
 // Timing splits the case time between its phases; a phase that did not run
-// is zero. Scan covers the pre-measured observations including govulncheck,
-// Model the primary session with its verification and repair turns,
-// Fallback the second investigators.
+// is zero. Scan covers the pre-measured observations including govulncheck
+// (always mode) or the one lazy scan; Model the primary session with its
+// verification and repair turns, Fallback the second investigators.
 type Timing struct {
 	ScanMS     int64 `json:"scan_ms"`
 	ModelMS    int64 `json:"model_ms"`
@@ -545,10 +545,54 @@ type Config struct {
 	Govulncheck GovulncheckConfig
 }
 
-// Govulncheck is the call-graph measurement configuration; a nil or
+// GovulncheckMode selects when the call-graph scan runs. The empty value is
+// lazy, so a Config built before the modes existed keeps the economical
+// behaviour.
+type GovulncheckMode string
+
+const (
+	// GovulncheckModeOff starts no scan; every govulncheck claim is
+	// UNVERIFIED as unavailable.
+	GovulncheckModeOff GovulncheckMode = "off"
+	// GovulncheckModeLazy scans after the primary session, unless the policy
+	// already accepted a vulnerable answer or too little time remains.
+	GovulncheckModeLazy GovulncheckMode = "lazy"
+	// GovulncheckModeAlways scans before the session and pre-measures the
+	// observation.
+	GovulncheckModeAlways GovulncheckMode = "always"
+)
+
+// effective maps the zero value to lazy.
+func (m GovulncheckMode) effective() GovulncheckMode {
+	if m == "" {
+		return GovulncheckModeLazy
+	}
+	return m
+}
+
+// GovulncheckPurpose selects the budget and side effects of one scan. It is a
+// property of the call, not a mode: the same case can schedule a deciding
+// scan for a rejected answer and a bounded best-effort scan for an accepted
+// one.
+type GovulncheckPurpose uint8
+
+const (
+	// GovulncheckDeciding is the scan that can still change the answer. It
+	// gets the configured or remaining-deadline budget and may record a
+	// terminal failure for the cache key.
+	GovulncheckDeciding GovulncheckPurpose = iota
+	// GovulncheckBestEffort can only corroborate or veto an answer the policy
+	// already accepted. It waits at most 30 s for a scan slot and scans at
+	// most two minutes, and it never writes a failure record.
+	GovulncheckBestEffort
+)
+
+// GovulncheckConfig is the call-graph measurement configuration; a nil or
 // unavailable binary makes every govulncheck claim UNVERIFIED with the
 // reason recorded, never a silent UNKNOWN.
 type GovulncheckConfig struct {
+	// Mode selects off, lazy or always; empty means lazy.
+	Mode GovulncheckMode
 	// Bin is the govulncheck executable; empty means "govulncheck" on PATH,
 	// then $HOME/go/bin/govulncheck.
 	Bin string
@@ -574,6 +618,34 @@ type GovulncheckConfig struct {
 	// bytes; the watchdog kills a scan above it. Zero means one and a half
 	// times MemLimit.
 	RSSCap int64
+	// bestEffortSlotWait bounds how long a best-effort scan waits for a scan
+	// slot; zero means 30 seconds. It is a test override, not a CLI control.
+	bestEffortSlotWait time.Duration
+	// bestEffortScanTimeout bounds a best-effort scan process; zero means two
+	// minutes. A shorter explicit Timeout still wins. It is a test override,
+	// not a CLI control.
+	bestEffortScanTimeout time.Duration
+}
+
+// bestEffortWait is the slot wait of one best-effort scan.
+func (cfg GovulncheckConfig) bestEffortWait() time.Duration {
+	if cfg.bestEffortSlotWait > 0 {
+		return cfg.bestEffortSlotWait
+	}
+	return govulncheckBestEffortSlotWait
+}
+
+// bestEffortTimeout is the whole-process budget of one best-effort scan: the
+// override or two minutes, capped by a shorter explicit Timeout.
+func (cfg GovulncheckConfig) bestEffortTimeout() time.Duration {
+	budget := cfg.bestEffortScanTimeout
+	if budget <= 0 {
+		budget = govulncheckBestEffortScanTimeout
+	}
+	if cfg.Timeout > 0 && cfg.Timeout < budget {
+		budget = cfg.Timeout
+	}
+	return budget
 }
 
 // BenchCase is one VEX-Bench task.

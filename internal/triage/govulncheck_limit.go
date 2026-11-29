@@ -144,11 +144,16 @@ func GovulncheckRSSCap(cfg GovulncheckConfig) int64 {
 	return GovulncheckMemLimit(cfg) * 3 / 2
 }
 
+// govulncheckProcessGroupRSS is the watchdog's sample function, a variable so
+// a test can make one sample outlive the scan context.
+var govulncheckProcessGroupRSS = processGroupRSS
+
 // watchGovulncheckMemory samples the resident set of the scanner's process
 // group once a second until done (the scanner's Wait) and kills the group
-// when it exceeds cap. It returns the peak in bytes and errGovulncheckMemory
+// when it exceeds cap. The sample itself is bound to ctx so a canceled scan
+// never waits for ps. It returns the peak in bytes and errGovulncheckMemory
 // when it killed.
-func watchGovulncheckMemory(pgid int, cap int64, done <-chan struct{}) (int64, error) {
+func watchGovulncheckMemory(ctx context.Context, pgid int, cap int64, done <-chan struct{}) (int64, error) {
 	if cap <= 0 {
 		return 0, nil
 	}
@@ -160,12 +165,26 @@ func watchGovulncheckMemory(pgid int, cap int64, done <-chan struct{}) (int64, e
 		case <-done:
 			return peak, nil
 		case <-ticker.C:
-			rss, _ := processGroupRSS(pgid)
+			rss, alive := govulncheckProcessGroupRSS(ctx, pgid)
 			if rss > peak {
 				peak = rss
 			}
-			if rss > cap {
-				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			if rss > cap && alive {
+				// The process may have exited while ps was sampling: never
+				// kill a group that is already reaped and whose id may be
+				// reused.
+				select {
+				case <-done:
+					return peak, nil
+				default:
+				}
+				// A memory kill is a classification of this watchdog, so it
+				// is reported only when the signal was actually delivered.
+				// ESRCH means the scanner already exited; Wait and the
+				// context decide its status.
+				if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil {
+					continue
+				}
 				return peak, errGovulncheckMemory
 			}
 		}
@@ -175,11 +194,21 @@ func watchGovulncheckMemory(pgid int, cap int64, done <-chan struct{}) (int64, e
 // govulncheckWatchInterval is the sampling period of the memory watchdog.
 const govulncheckWatchInterval = time.Second
 
+// govulncheckWatchSampleTimeout bounds one ps sample. A sample that outlives
+// it is a miss, never a reason to hold the scan.
+const govulncheckWatchSampleTimeout = 2 * time.Second
+
 // processGroupRSS sums the resident set of every process in the group, in
 // bytes; alive reports whether any member was seen. ps is portable across
 // the unix hosts the tool runs on; a failing ps reads as zero.
-func processGroupRSS(pgid int) (rss int64, alive bool) {
-	out, err := exec.Command("ps", "-axo", "pid=,pgid=,rss=").Output()
+func processGroupRSS(ctx context.Context, pgid int) (rss int64, alive bool) {
+	sampleCtx, cancel := context.WithTimeout(ctx, govulncheckWatchSampleTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(sampleCtx, "ps", "-axo", "pid=,pgid=,rss=")
+	// A fake or wrapper ps whose child holds the pipe must not extend the
+	// sample past its bound.
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
 	if err != nil {
 		return 0, false
 	}

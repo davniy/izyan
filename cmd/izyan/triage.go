@@ -37,6 +37,7 @@ func runTriage(args []string) error {
 	gvTimeout := fs.Duration("govulncheck-timeout", 5*time.Minute, "per-scan govulncheck timeout")
 	gvMem := fs.String("govulncheck-mem-limit", "4GiB", "GOMEMLIMIT per govulncheck process (4GiB, 6G, ...)")
 	gvConc := fs.Int("govulncheck-max-concurrent", 0, "govulncheck processes at once (0: 16GiB budget / mem limit; -1: unbounded)")
+	gvMode := triageGovulncheckModeFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -46,7 +47,7 @@ func runTriage(args []string) error {
 	if *cacheDir == "" {
 		*cacheDir = filepath.Join(*out, "cache")
 	}
-	gvc, err := triageGovulncheckConfig(*gvBin, *gvDB, *gvTags, *gvTimeout, *gvMem, *gvConc)
+	gvc, err := triageGovulncheckConfig(*gvMode, *gvBin, *gvDB, *gvTags, *gvTimeout, *gvMem, *gvConc)
 	if err != nil {
 		return err
 	}
@@ -121,6 +122,7 @@ func runTriageBench(args []string) error {
 	gvTimeout := fs.Duration("govulncheck-timeout", 5*time.Minute, "per-scan govulncheck timeout")
 	gvMem := fs.String("govulncheck-mem-limit", "4GiB", "GOMEMLIMIT per govulncheck process (4GiB, 6G, ...)")
 	gvConc := fs.Int("govulncheck-max-concurrent", 0, "govulncheck processes at once (0: 16GiB budget / mem limit; -1: unbounded)")
+	gvMode := triageGovulncheckModeFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -130,7 +132,7 @@ func runTriageBench(args []string) error {
 	if *cacheDir == "" {
 		*cacheDir = filepath.Join(*out, "cache")
 	}
-	gvc, err := triageGovulncheckConfig(*gvBin, *gvDB, *gvTags, *gvTimeout, *gvMem, *gvConc)
+	gvc, err := triageGovulncheckConfig(*gvMode, *gvBin, *gvDB, *gvTags, *gvTimeout, *gvMem, *gvConc)
 	if err != nil {
 		return err
 	}
@@ -213,13 +215,32 @@ func triageFallbackSpecs(models []string) ([]triage.FallbackSpec, error) {
 	return specs, nil
 }
 
+// triageGovulncheckModeFlag registers --govulncheck-mode on one command's flag
+// set and returns the value the parse fills. The flag accepts exactly the
+// three mode literals; an unknown or empty value is a parse error, before any
+// required-argument, filesystem or model setup.
+func triageGovulncheckModeFlag(fs *flag.FlagSet) *triage.GovulncheckMode {
+	mode := triage.GovulncheckModeLazy
+	fs.Func("govulncheck-mode", "call-graph scan mode: off, lazy or always", func(value string) error {
+		switch parsed := triage.GovulncheckMode(value); parsed {
+		case triage.GovulncheckModeOff, triage.GovulncheckModeLazy, triage.GovulncheckModeAlways:
+			mode = parsed
+			return nil
+		default:
+			return fmt.Errorf("must be off, lazy or always, got %q", value)
+		}
+	})
+	return &mode
+}
+
 // triageGovulncheckConfig assembles the scan configuration from the flags.
-func triageGovulncheckConfig(bin, db, tags string, timeout time.Duration, memLimit string, maxConcurrent int) (triage.GovulncheckConfig, error) {
+func triageGovulncheckConfig(mode triage.GovulncheckMode, bin, db, tags string, timeout time.Duration, memLimit string, maxConcurrent int) (triage.GovulncheckConfig, error) {
 	mem, err := triage.ParseByteSize(memLimit)
 	if err != nil {
 		return triage.GovulncheckConfig{}, fmt.Errorf("--govulncheck-mem-limit: %w", err)
 	}
 	return triage.GovulncheckConfig{
+		Mode:          mode,
 		Bin:           bin,
 		DB:            db,
 		Tags:          tags,

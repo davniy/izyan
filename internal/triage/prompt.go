@@ -70,11 +70,13 @@ Tools (all measurements are over the pinned snapshot):
            first fixed release the advisory names; status identical|differs|
            unknown, one line per symbol.
 - govulncheck {"modules":["example.com/dep"]}
-           the call-graph reachability scan of the whole snapshot. Its
-           pre-measured block is the authoritative measurement: for every
-           advisory OSV id it reports the deepest finding level and the call
-           trace, entry=first_party|vendor|test|none. Cite the pre-measured
-           observation; do not re-run the scan.
+           the call-graph reachability scan of the whole snapshot. When a
+           measured block exists it is the authoritative measurement: for
+           every advisory OSV id it reports the deepest finding level and the
+           call trace, entry=first_party|vendor|test|none. Cite that
+           observation; do not re-run the scan. When no block exists the call
+           graph was not measured: decide lexically, do not cite
+           govulncheck_* claims; the runtime may show it later.
 - fetch    {"url":"https://..."} one advisory reference URL, verbatim text.
 Scopes:
 - first_party = non-test .go outside vendor/ and testdata/
@@ -92,7 +94,10 @@ you have at most two repair turns. Stay inside the call budget.
 Before the session the runtime may hand you pre-measured observations with ids
 pre-1, pre-2, .... They are ordinary citable observations: cite
 "observations":["pre-7"] exactly like obs-N. Re-running one of them is allowed
-but not required.
+but not required. The call graph may not be measured up front: when the case
+carries no govulncheck observation, it was not measured, so decide from the
+lexical forms, do not cite govulncheck_* claims, and expect the runtime to
+show the measurement later when it runs one.
 
 ## Claims
 A claim is {id, statement, role, check, subject, scope, want, quote,
@@ -132,8 +137,11 @@ Every decisive claim must cite at least one observation that supports it.
 The runtime replays cited observations and re-runs the check itself.
 
 ## Reachability (govulncheck)
-The pre-measured govulncheck observation is the authoritative call-graph
-measurement; read it before anything else. When a trace for an advisory OSV id
+When the case carries a govulncheck observation, it is the authoritative call-graph
+measurement; read it before anything else. When the case carries
+none, the call graph was not measured: decide from the lexical forms, do not
+cite govulncheck_* claims, and the runtime may show the measurement later.
+When a trace for an advisory OSV id
 ends in first-party code (entry=first_party) and carries a function, cite
 govulncheck_reachable with that OSV id. When the id's level is module or
 package, cite govulncheck_unreachable. When it says unreachable, do not answer
@@ -142,10 +150,9 @@ closure. A reachable trace proves that a call path exists, not that the
 product is exploitable: the same path is present when the installed code is
 identical to the fixed release (fixcheck identical), when the path is behind
 a disabled option (requires_configuration), or when the reached symbol is a
-client wrapper of a daemon-side bug. For an advisory that names no symbols,
-govulncheck treats every function of the module as vulnerable, so a trace to
-any function of the module (a client method, an init) says nothing about the
-bug: decide from the lexical forms. For vulnerable, still cite the lexical
+client wrapper of a daemon-side bug. A record=package-level line is not
+reachability evidence: the record names no symbols, so decide from the
+lexical forms. For vulnerable, still cite the lexical
 evidence and still weigh fixcheck, gates and what the vulnerable function
 needs; cite govulncheck_reachable in addition. When status is not ok or the
 id is level=none, the call graph is simply unavailable: decide exactly as you
@@ -337,7 +344,7 @@ func BuildUserPrompt(cfg *Config, adv *Advisory, g *ModuleGraph, seed []Observat
 	b.WriteString("- symbols {\"subject\":\"Identifier\",\"scope\":\"first_party|all_go|vendor|repo|module:<module path>\"} — Go declarations of the identifier.\n")
 	b.WriteString("- modules {\"path\":\"example.com/dep\"} or {} — installed versions and advisory-affected status.\n")
 	b.WriteString("- fixcheck {\"module\":\"example.com/dep\"} — advisory symbols compared between the installed version and the first fixed release; status identical|differs|unknown.\n")
-	b.WriteString("- govulncheck {\"modules\":[\"example.com/dep\"]} — call-graph reachability scan; the pre-measured block is authoritative, cite it rather than re-running.\n")
+	b.WriteString("- govulncheck {\"modules\":[\"example.com/dep\"]} — call-graph reachability scan; when the case carries a measured block, cite it rather than re-running. When it carries none, the call graph was not measured: decide from the lexical forms, do not cite govulncheck_* claims; the runtime may show it later.\n")
 	b.WriteString("- fetch {\"url\":\"<advisory reference URL>\"} — verbatim reference text, allowlisted by the advisory.\n")
 	b.WriteString("Cite observation ids exactly as the runtime returns them (obs-1, obs-2, ...).\n")
 	return b.String()

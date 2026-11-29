@@ -18,7 +18,8 @@ There is no per-CVE, per-CWE or per-product code. The whole measurement surface
 is a handful of primitives (read, literal search, Go declaration lookup,
 module-version lookup, allowlisted reference fetch, fix comparison) over two
 source sets (the snapshot and the pinned source of the affected dependency
-modules), one pre-measured call-graph scan, and the claim predicates below.
+modules), at most one call-graph scan (pre-measured in `always`, applied after
+the session in `lazy`, absent in `off`), and the claim predicates below.
 
 ## Package layout
 
@@ -67,7 +68,7 @@ vulnerable code can be compared with the fixed code.
 | `modules` | `path` (optional) | `modules <path\|all>` then `path version status` lines |
 | `fetch` | `url` | `fetch <url> bytes=<n> sha256=<h>` then body text; only advisory reference URLs; cached |
 | `fixcheck` | `module` | `fixcheck <module> installed=<v> fixed=<F> status=identical\|differs\|unknown` then one line per vulnerable package: `identical (N files)` or `differs (<changed files>)` |
-| `govulncheck` | `modules` (advisory Go packages, informational) | `govulncheck status=ok db=… db_modified=… tool=… go=… patterns=… [roots_failed=…] modules=<n>` then one line per advisory OSV id: `level=module\|package\|symbol\|none` with module, fixed version, package; symbol level adds up to three `trace:` lines from the vulnerable symbol to the first-party entry | 
+| `govulncheck` | `modules` (advisory Go packages, informational) | `govulncheck status=ok db=… db_modified=… tool=… go=… patterns=… [roots_failed=…] modules=<n>` then one line per advisory OSV id: `level=module\|package\|symbol\|none` with module, fixed version, package; symbol level adds up to three `trace:` lines from the vulnerable symbol to the first-party entry, except for a package-wide record, which adds `record=package-level` and a `note:` line instead of traces | 
 
 Scopes: `first_party` = `*.go` outside `vendor/` and `testdata/`, no tests;
 `all_go` = every `*.go` in the snapshot, vendor and tests included; `vendor` =
@@ -83,13 +84,14 @@ type `T`. A bare name never matches a qualified subject.
 
 ## Claim checks
 
-| Check | Verified when | Refuted when |
+| Check | Verified when | Refuted / UNVERIFIED when |
 |---|---|---|
 | `symbol_present` / `symbol_absent` | ≥1 / 0 declarations of `subject` in `scope` | the opposite |
 | `occurrence` / `absence` | ≥1 / 0 literal occurrences in `scope`; for an advisory symbol in `first_party` only files importing an advisory import path count (the package path and its children only when the advisory lists no import paths) | the opposite |
 | `module_version` | `want == "absent"` and the module is absent, or the selected version equals `want` | otherwise |
 | `fixed_code_present` | every non-test Go file of each advisory package of `subject` (a module) is byte-identical in the installed and the fixed release — the comparison unit is the package because a fix lands in a callee, not in the listed entry point | any file differs; unknown when nothing could be compared |
-| `govulncheck_reachable` / `govulncheck_unreachable` | subject is an OSV id of the advisory. Reachable: a symbol-level finding whose entry frame is first-party non-test code. Unreachable: the module was scanned and the deepest level is module or package | reachable: only vendor/test entries or no symbol-level finding; unreachable: a first-party symbol-level finding; both UNVERIFIED when the tool failed, the id has no finding, symbol-level entries are only tests/vendor, or every advisory import path is a `plugin/` generator |
+| `govulncheck_reachable` | subject is an OSV id of the advisory; a symbol-level finding of a record that names symbols has a first-party non-test entry frame | REFUTED when symbol-level findings exist without a first-party entry, or when there is no symbol-level finding. UNVERIFIED when every matching record is package-wide (it names no symbols, so govulncheck counts every function of the module) or when the scan did not finish (`failed`/`timeout`/`unavailable`) |
+| `govulncheck_unreachable` | subject is an OSV id of the advisory; the module was scanned and the deepest level over all findings is module or package | REFUTED when a first-party symbol-level finding exists. UNVERIFIED when symbol-level findings exist only for vendor or test entries, when the module was not loaded or not affected, for a `plugin/` generator record, when the level is inconclusive, when the scan did not finish, or when any scan root failed (`govulncheck did not scan: <roots>`) |
 | `quote` | `quote` appears verbatim in the current bytes of file `subject` | absent |
 | `symbol_live` / `symbol_not_live` | `symbol_live`: ≥1 call site of `subject` inside the package that declares it (scope `module:<path>` or `vendor`); `symbol_not_live`: 0 call sites anywhere in the whole build closure (scope `all_go`) — declarations and comments excluded | the opposite |
 | `transitive_import` | a dependency the product uses imports an advisory import path (exact; the package path and its children only when the advisory lists no import paths), directly or through one more vendored dependency | no such import |
@@ -159,14 +161,108 @@ hands the results to the model as ordinary citable observations (`pre-N`):
 the installed version of each advisory module, the first-party and
 whole-snapshot occurrences of each advisory import path, and for each advisory
 symbol its declarations, its call sites inside the dependency, and its
-first-party occurrences. The model cites them directly or re-measures.
+first-party occurrences. The lexical pass runs in every scan mode; only
+`always` also adds the call-graph scan as `pre-1`. The model cites the
+observations directly or re-measures.
 
 ## govulncheck
 
-The mandatory call-graph measurement for Go cases. One scan per case; the raw
-stream is cached under `<cache>/govulncheck/` and replayed by re-parsing it, so
-the verifier never re-runs the tool and a cited observation still has to match
-a real measurement byte for byte.
+The call-graph measurement for Go cases. `--govulncheck-mode` selects when its
+cost is paid:
+
+- `off` never starts a scan. `Env.GovulncheckScan` stays nil, a
+  `govulncheck_*` claim is UNVERIFIED with `govulncheck scan is unavailable`,
+  and a model tool call gets the same error. The bench keeps its workers.
+- `lazy` (the default, and the empty value) runs no scan before the session.
+  After the primary session has returned and its verification and repair turns
+  are done, one scan runs for every answer while at least the scan minimum
+  (30 s) remains before the case deadline. The purpose follows the pre-scan
+  policy result. An answer the policy did not accept gets a **deciding scan**
+  with the normal scan budget; when the re-verified answer is still not
+  accepted the session gets at most one call-graph continuation turn. An
+  answer the policy accepted, in any category, gets a **best-effort scan**:
+  at most 30 s waiting for a scan slot and at most two minutes of scanning,
+  both inside the case deadline. A completed best-effort scan is applied as
+  the `gov-1` observation and the same final answer is verified again, so it
+  can corroborate the accepted answer or trigger the existing symbol-gated
+  veto. A best-effort scan never spends the continuation and never writes a
+  failure record: a failed, partial or interrupted corroboration leaves the
+  accepted answer and its verified evidence standing, records the `gov-1`
+  status as a warning, and a veto travels through the normal `UNKNOWN` path to
+  the second investigators with the measurement.
+- `always` is the old path: the scan runs before the session and its
+  observation is pre-measured as `pre-1`. Only this mode clamps bench workers
+  to the scan slots.
+
+A scan in lazy mode covers the same snapshot and cache as an eager one. A
+cached measurement is an immutable `<cache>/govulncheck/<sha256>.stream`
+named by the SHA-256 of its bytes plus one atomic `<key>.scan.json` entry
+that carries that digest, the patterns and the failed roots. An entry is
+trusted only when its stream exists and hashes to the named digest; two
+executions with identical bytes share the stream and keep the coverage of
+their own execution in separate entries, so a stream can never be read with
+another run's coverage. The verifier replays by re-parsing the stream and
+never re-runs the tool; a cited observation still has to match a real
+measurement byte for byte. A model tool request, a replay and a fallback read
+only the cache; none of them schedules a scan — only the scheduler's own
+lookups treat a miss as a reason to execute. A non-`ok` lazy scan is always
+recorded as a `gov-1: <status>` warning on the decision; the primary model
+sees that status only when the answer stayed unaccepted and the deciding
+scan's call-graph continuation runs, which carries the full observation. A
+best-effort scan's status is warning-only and never reopens the accepted
+answer's session. The failed measurement supplies no evidence.
+
+A stream that ends with a decode error is `failed` (`malformed govulncheck
+output`): it is never written to the cache, and a cached one is logged,
+invalidated by the scheduler and measured again. The old `<key>.json`
+stream with its `.meta.json`, and failure records without the `stream-v2`
+layout, are not measurements: the scheduler removes them and measures again.
+An unreadable or invalid entry is a replay error, never failed text; graph
+text supports a claim only when its first line is the `govulncheck
+status=ok` header. Replay never deletes or schedules.
+
+Two cases of one snapshot pay for one scan: callers with the same final cache
+key share one flight and one cache write. The first caller executes and
+publishes its result; later callers wait for that result or for their own
+context end, and a waiter that times out returns its own timeout result
+without touching the owner's result, the flight entry or the disk. A success
+is replayed from the owner's raw stream even when a waiter uses another cache
+directory.
+
+A terminal execution failure of a **deciding** scan is remembered only when
+the scanner process was started and ended by its own phase timeout or failure
+(including a root phase that failed or timed out after the full pattern
+failed). A best-effort corroboration scan never writes this record: its
+timeout or failure must not suppress a later deciding scan of the same key. A
+success stream always outranks a stored record. The record writes
+`<cache>/govulncheck/<key>.failed.json` (layout `stream-v2`) with the status,
+reason and write time.
+A later scan with the same key returns that status with the reason
+prefixed `cached: ` and does not run while the record is younger than 24
+hours; at 24 hours or later the record is deleted and the scan runs. A
+missing or malformed record suppresses nothing. `unavailable`, a partial
+success, an intermediate full-pattern failure followed by successful roots,
+and a cache write error are never recorded, and a successful scan clears an
+obsolete record. A scan that never started — the slot wait ran out, the
+process could not be started, a joined waiter was cancelled — reports
+`govulncheck did not start: <why>` and writes no record. Only the scan's own
+phase budget produces a record: when the caller's context ends first the
+status is `timeout` with `govulncheck did not finish: cancelled`, nothing is
+written, and joined waiters get the same uncached result. A root-phase
+failure is recorded only when at least one root scanner started and the
+phase was not cancelled.
+
+The key also includes the database's last modification time, read from
+`<db>/index/db.json` (the `modified` field, RFC 3339): one lookup per process
+and effective database URL (empty means `https://vuln.go.dev`; a trailing
+slash is ignored), with a ten-second budget, and a miss is memoized like a
+success. A missing, unreadable or invalid metadata leaves the five-part key —
+repository, build tags, database URL, Go and tool versions — unchanged and
+never fails or delays the scan past the case deadline. When readable, the
+modification time is appended to the digest, so a changed database invalidates
+successes and failure records alike. A local `file://` mirror is read under
+the same budget; its `index/db.json` may be a symlink to a regular file, it
+is opened nonblocking and the opened descriptor must be regular.
 
 Invocation: `govulncheck -json [-db <url>] [-tags <tags>] <patterns>` with
 `GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux`, `-mod=vendor` + `GOPROXY=off` on
@@ -175,6 +271,14 @@ afterwards. Patterns: `./...`; when that fails to load, every top-level
 directory with Go files (minus vendor/test/testdata/hack/docs) is scanned on
 its own and the successful streams are merged — a root that fails is reported
 as `roots_failed`, a root that matches no package of the module is skipped.
+A root phase cut by its budget or by the case deadline is a `timeout`, never a
+partial success; with any failed root `govulncheck_unreachable` is UNVERIFIED.
+Before the first scan of a snapshot the tool and Go versions are probed once
+per process (`govulncheck -version -db <db>`); later cases of that snapshot do
+not probe. The probe is shared but runs under its own bounded context,
+independent of any caller, with the scanner's process-group cancellation, and
+publishes a miss on failure so no memo entry blocks a case.
+
 Timing and memory on the bench snapshots: echo 5 s, podman 11 s / 2.9 GiB, k8s
 50 s / 7.4 GiB per scan; cilium, moby and the non-vendored rancher exceed
 9 GiB and are killed by the watchdog.
@@ -182,11 +286,17 @@ Timing and memory on the bench snapshots: echo 5 s, podman 11 s / 2.9 GiB, k8s
 Reading: a module-level finding means the module is in the build; a
 package-level finding means the package is imported but no listed symbol is
 called; a symbol-level finding carries the call trace from the vulnerable
-symbol to the entry frame — first-party, vendored or a test. The runtime
-synthesizes the matching `govulncheck_*` claim for every advisory id. The
-policy applies it asymmetrically, as the measurements demand: an unreachable
-scan decides `code_not_reachable` (5 of 5 correct in the bench) and rejects a
-lexical `vulnerable`; a reachable trace only corroborates `vulnerable` — a
+symbol to the entry frame — first-party, vendored or a test. A record that
+names no symbol (a package-wide record) makes govulncheck count every function
+of the module as vulnerable: its symbol-level finding renders with
+`record=package-level`, carries no trace, verifies no `govulncheck_reachable`
+claim and synthesizes none, while a module- or package-level finding of that
+record still proves unreachable. The runtime synthesizes the matching
+`govulncheck_*` claim for every advisory id (never reachable for a
+package-wide record). The policy applies it asymmetrically, as the
+measurements demand: an unreachable scan decides `code_not_reachable` (5 of 5
+correct in the bench) and rejects a lexical `vulnerable`; a reachable trace
+only corroborates `vulnerable` — a
 call path is not exploitability, and 8 of the bench's 23 non-exploitable
 cases carry one (a fixed pseudo-version, a gated feature, a client wrapper
 of a daemon bug). `fixcheck` stays: govulncheck takes its ranges from the
@@ -200,18 +310,39 @@ Resources: every scan runs under `GOMEMLIMIT` (default 4 GiB) with `GOGC=50`
 in its own process group, and a watchdog kills the group when its resident
 set exceeds one and a half times the limit — the soft limit alone let a
 cilium scan reach 10 GiB. The number of scans running at once is bounded by a
-16 GiB budget divided by the limit (4 GiB → 4, 6 GiB → 2); the bench clamps
-its workers to that count. A scan may use a third of the case deadline per
-phase, so the model keeps its share.
+16 GiB budget divided by the limit (4 GiB → 4, 6 GiB → 2); in `always` mode
+the bench clamps its workers to that count. A scan may use a third of the
+case deadline per phase, so the model keeps its share; the lazy step only
+starts when at least the minimum remains. A best-effort scan gets at most 30 s
+to acquire a slot and one shared two-minute process budget for its `./...`
+attempt and serial root fallback, both capped by the case deadline; it holds
+one slot for the whole execution. A scan cut by the case deadline or
+by its budget is killed as a whole process group, so a child holding an
+output pipe cannot keep its slot. A watchdog `ps` sample is bound by the
+scan context and a two-second cap, and the watchdog rechecks that the
+scanner still runs before killing its group; it reports a memory kill only
+when the group kill was delivered.
+
+Timing: `timing.scan_ms` is the eager pre-measurement in `always`, the one
+lazy `RunGovulncheck` call in `lazy`, and zero when no scan ran. The primary
+session's `timing.model_ms` ends before the lazy scan: the scan and its
+continuation are not charged to the model session.
 
 ## Continuations and the second investigator
 
 After verification the runtime may continue the session once per kind: an
 evidence repair when a decisive claim failed (the turn names each claim, the
-runtime's reason, and an existing observation that already measured it), and a
-commit turn when the answer is `uncertain` or rejected with nothing to repair.
-A failed continuation keeps the previous answer and is recorded as a warning,
-shown on the report card.
+runtime's reason, and an existing observation that already measured it), a
+commit turn when the answer is `uncertain` or rejected with nothing to repair,
+and — in lazy mode, for a deciding scan — one call-graph turn when the answer
+is still not accepted. A best-effort scan never triggers this turn. The
+call-graph turn carries the full `gov-1` observation
+and states the rules: a verified `govulncheck_unreachable` alone decides
+`code_not_reachable`; a verified `govulncheck_reachable` only corroborates
+`vulnerable` and never replaces lexical evidence; a `record=package-level`
+line is not reachability evidence. There is no second call-graph turn. A
+failed continuation keeps the previous answer and is recorded as a warning,
+shown on the report card; a non-`ok` lazy scan records its status there too.
 
 The case deadline publishes `UNKNOWN` only when no accepted answer exists. An
 answer the policy accepted is complete once its claims are verified; when the
@@ -270,7 +401,9 @@ izyan triage bench --tasks <vex_bench.jsonl> --repos-dir <repos> --out /tmp/benc
 from the environment. `--download-modules` lets the run fetch the affected
 modules' source into `<out>/cache/gomod` when it is not cached.
 
-`--govulncheck-bin`, `--govulncheck-db` (`file://` for a local mirror),
+`--govulncheck-mode off|lazy|always` (default `lazy`) selects when the
+call graph runs; an unknown value is a flag error. `--govulncheck-bin`,
+`--govulncheck-db` (`file://` for a local mirror),
 `--govulncheck-tags` (build tags for the scan; podman needs
 `containers_image_openpgp` to drop a cgo dependency), `--govulncheck-timeout`
 (default 5m per phase), `--govulncheck-mem-limit` (GOMEMLIMIT, default 4GiB)
@@ -373,7 +506,8 @@ Earlier arms on the same corpus (`eval/baselines/vexbench/`):
 | lean triage, first policy (run 3) | 17/30 | 14 | 0 | 4/7 | 10/23 |
 | lean triage, GLM-5.2 primary, first policy | 10/30 | 8 | 0 | 2/7 | 6/23 |
 | lean triage, lexical rules, no call graph (runs 11–12) | 24–25/30 | 22 | **0** | 6–7/7 | 15–16/23 |
-| **lean triage, govulncheck mandatory, current rules (runs 15–16)** | 23–24/30 | 19–21 | **0** | 6–7/7 | 13–14/23 |
+| lean triage, eager govulncheck, rules of runs 15–16 (historical) | 23–24/30 | 19–21 | **0** | 6–7/7 | 13–14/23 |
+| lean triage, lazy govulncheck (bench pending; main agent fills this row) | — | — | — | — | — |
 
 Reading: the lean tool decides 77–83% of the corpus with zero false-safes in
 every run since 11 and 19–22 correct answers; the remaining false positives

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -289,7 +290,7 @@ func TestRunSeedsObservations(t *testing.T) {
 	if _, err := LoadModuleGraph(repo); err != nil {
 		t.Fatalf("LoadModuleGraph: %v", err)
 	}
-	seed, _ := PreMeasure(ctx, Env{Repo: repo, CacheDir: cache, Sources: &ModuleSources{}, Advisory: adv}, adv, GovulncheckConfig{}, nil)
+	seed, _ := PreMeasure(ctx, Env{Repo: repo, CacheDir: cache, Sources: &ModuleSources{}, Advisory: adv}, adv, GovulncheckConfig{Mode: GovulncheckModeAlways}, nil)
 	runID := ""
 	modulesID := ""
 	for _, o := range seed {
@@ -319,10 +320,11 @@ func TestRunSeedsObservations(t *testing.T) {
 			`],"open_questions":[]}}`, runID, modulesID)},
 	}}
 	d, err := Run(context.Background(), Config{
-		Case:      Case{CVE: "CVE-2024-0001", RepoPath: repo},
-		Completer: stub,
-		HTTP:      client,
-		CacheDir:  t.TempDir(),
+		Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+		Completer:   stub,
+		HTTP:        client,
+		CacheDir:    t.TempDir(),
+		Govulncheck: GovulncheckConfig{Mode: GovulncheckModeAlways},
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -556,10 +558,11 @@ func TestRunEvidenceRepairFailureKeepsFirstAnswer(t *testing.T) {
 		// The repair turn has no scripted reply: the continuation fails.
 	}}
 	d, err := Run(context.Background(), Config{
-		Case:      Case{CVE: "CVE-2024-0001", RepoPath: repo},
-		Completer: stub,
-		HTTP:      client,
-		CacheDir:  t.TempDir(),
+		Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+		Completer:   stub,
+		HTTP:        client,
+		CacheDir:    t.TempDir(),
+		Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -805,11 +808,12 @@ func TestRunFallbackDecides(t *testing.T) {
 			`],"open_questions":[]}}`},
 	}}
 	d, err := Run(context.Background(), Config{
-		Case:      Case{CVE: "CVE-2024-0001", RepoPath: repo, OutDir: out},
-		Completer: primary,
-		HTTP:      client,
-		CacheDir:  t.TempDir(),
-		Fallbacks: []FallbackSpec{{Model: "fallback-model", Completer: fallback}},
+		Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo, OutDir: out},
+		Completer:   primary,
+		HTTP:        client,
+		CacheDir:    t.TempDir(),
+		Fallbacks:   []FallbackSpec{{Model: "fallback-model", Completer: fallback}},
+		Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -881,11 +885,12 @@ func TestRunFallbackSkippedWhenPrimaryDecides(t *testing.T) {
 	}}
 	fallback := &scriptedTriageCompleter{}
 	d, err := Run(context.Background(), Config{
-		Case:      Case{CVE: "CVE-2024-0001", RepoPath: repo},
-		Completer: primary,
-		HTTP:      client,
-		CacheDir:  t.TempDir(),
-		Fallbacks: []FallbackSpec{{Model: "fallback-model", Completer: fallback}},
+		Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+		Completer:   primary,
+		HTTP:        client,
+		CacheDir:    t.TempDir(),
+		Fallbacks:   []FallbackSpec{{Model: "fallback-model", Completer: fallback}},
+		Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -916,12 +921,13 @@ func TestRunFallbackNoTimeLeft(t *testing.T) {
 	}}
 	fallback := &scriptedTriageCompleter{}
 	d, err := Run(context.Background(), Config{
-		Case:      Case{CVE: "CVE-2024-0001", RepoPath: repo},
-		Completer: primary,
-		HTTP:      client,
-		CacheDir:  t.TempDir(),
-		Timeout:   55 * time.Second, // under the fallback's 60s minimum
-		Fallbacks: []FallbackSpec{{Model: "fallback-model", Completer: fallback}},
+		Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+		Completer:   primary,
+		HTTP:        client,
+		CacheDir:    t.TempDir(),
+		Timeout:     55 * time.Second, // under the fallback's 60s minimum
+		Fallbacks:   []FallbackSpec{{Model: "fallback-model", Completer: fallback}},
+		Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -1037,6 +1043,7 @@ func TestRunFallbacksParallelFirstAccepted(t *testing.T) {
 			{Model: "fallback-a", Completer: &barrierCompleter{inner: abstain, arrive: arrived, release: release}},
 			{Model: "fallback-b", Completer: &barrierCompleter{inner: decide, arrive: arrived, release: release}},
 		},
+		Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -1090,11 +1097,12 @@ func TestRunFallbacksOrderMatters(t *testing.T) {
 			{Content: fallbackUncertainFinal},
 		}}
 		d, err := Run(context.Background(), Config{
-			Case:      Case{CVE: "CVE-2024-0001", RepoPath: repo},
-			Completer: primary,
-			HTTP:      client,
-			CacheDir:  t.TempDir(),
-			Fallbacks: specs,
+			Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+			Completer:   primary,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Fallbacks:   specs,
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
 		})
 		if err != nil {
 			t.Fatalf("Run: %v", err)
@@ -1155,6 +1163,7 @@ func TestRunFallbacksNoneAccepted(t *testing.T) {
 			{Model: "fallback-a", Completer: first},
 			{Model: "fallback-b", Completer: second},
 		},
+		Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -1350,9 +1359,10 @@ func TestRunLabelsLogLinesWithCaseName(t *testing.T) {
 		Completer: delayedCompleter{
 			inner: stub, delay: 5 * time.Millisecond,
 		},
-		HTTP:     client,
-		CacheDir: t.TempDir(),
-		Log:      func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) },
+		HTTP:        client,
+		CacheDir:    t.TempDir(),
+		Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+		Log:         func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) },
 	})
 	if err != nil || d.Error != "" {
 		t.Fatalf("Run: err = %v, decision error = %q", err, d.Error)
@@ -1365,8 +1375,10 @@ func TestRunLabelsLogLinesWithCaseName(t *testing.T) {
 			t.Fatalf("unlabeled log line: %q", line)
 		}
 	}
-	if d.Timing.ScanMS <= 0 || d.Timing.ModelMS < 5 || d.Timing.FallbackMS != 0 || d.Usage.SlowestCallMS < 5 {
-		t.Fatalf("timing = %+v, want the scan and model phases measured and no fallback", d.Timing)
+	// Mode off starts no scan, so only the model phase and the slowest call
+	// are asserted to be measurable; the scan and fallback phases stay zero.
+	if d.Timing.ModelMS < 5 || d.Timing.ScanMS != 0 || d.Timing.FallbackMS != 0 || d.Usage.SlowestCallMS < 5 {
+		t.Fatalf("timing = %+v, want the model phase and slowest call measured, scan and fallback zero", d.Timing)
 	}
 }
 
@@ -1380,6 +1392,892 @@ type delayedCompleter struct {
 func (c delayedCompleter) Complete(ctx context.Context, system string, messages []Message) (Reply, error) {
 	time.Sleep(c.delay)
 	return c.inner.Complete(ctx, system, messages)
+}
+
+// lazyAbsentRepo is a snapshot whose module graph requires the advisory module
+// but whose Go files never import it: an all_go absence is a verified lexical
+// negative there.
+func lazyAbsentRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeLeanTriageFile(t, dir, "go.mod", `module example.com/product
+
+go 1.22
+
+require example.com/vulnlib v1.0.0
+`)
+	writeLeanTriageFile(t, dir, "main.go", `package product
+
+func ServeAgent() {}
+`)
+	return dir
+}
+
+// lazyGovulncheckSymbolStream names the vulnerable symbol in its OSV record,
+// so a first-party trace verifies govulncheck_reachable and the policy veto
+// applies to a lexical negative.
+const lazyGovulncheckSymbolStream = `{"config":{"scanner_version":"v1.9.0","go_version":"go1.26.1","db":"https://vuln.go.dev","db_last_modified":"2026-11-24T15:56:00Z"}}
+{"SBOM":{"go_version":"go1.26.1","modules":[{"path":"example.com/vulnlib","version":"v1.0.0"}]}}
+{"osv":{"id":"GO-2024-0001","aliases":["CVE-2024-0001"],"affected":[{"package":{"ecosystem":"Go","name":"example.com/vulnlib"},"ecosystem_specific":{"imports":[{"path":"example.com/vulnlib","symbols":["Run"]}]}}]}}
+{"finding":{"osv":"GO-2024-0001","fixed_version":"v1.2.0","trace":[{"module":"example.com/vulnlib","package":"example.com/vulnlib","function":"Run","position":{"filename":"run.go","line":10}},{"module":"example.com/product","function":"ServeAgent","position":{"filename":"main.go","line":5}}]}}
+`
+
+// lazyNoSymbolOSV is the same advisory package without a symbol list: the
+// existing policy exception says a call graph trace must not veto a negative
+// when the advisory names no symbols.
+const lazyNoSymbolOSV = `{
+  "id": "CVE-2024-0001",
+  "summary": "vulnlib command injection",
+  "affected": [
+    {
+      "package": {"ecosystem": "Go", "name": "example.com/vulnlib"},
+      "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.2.0"}]}]
+    }
+  ]
+}`
+
+// lazyUndecidedNegative proposes code_not_reachable with no decisive claim.
+const lazyUndecidedNegative = `{"final":{"category":"code_not_reachable","confidence":"high",` +
+	`"summary":"The call graph does not reach the vulnerable symbol.",` +
+	`"claims":[{"id":"c1","statement":"explanation only","role":"supporting",` +
+	`"check":"other","subject":"example.com/vulnlib"}],"open_questions":[]}}`
+
+// lazyAbsenceFinal proposes code_not_reachable backed by one verified absence.
+const lazyAbsenceFinal = `{"final":{"category":"code_not_reachable","confidence":"high",` +
+	`"summary":"Nothing in the build closure imports the advisory package.",` +
+	`"claims":[{"id":"c1","statement":"example.com/vulnlib is absent from all Go files",` +
+	`"role":"decisive","check":"absence","subject":"example.com/vulnlib",` +
+	`"scope":"all_go","observations":["obs-1"]}],"open_questions":[]}}`
+
+func hasCallGraphMessage(call triageScriptCall) bool {
+	for _, m := range call.Messages {
+		if strings.Contains(m.Content, `"call_graph"`) {
+			return true
+		}
+	}
+	return false
+}
+
+func claimWithCheck(claims []Claim, check CheckKind) *Claim {
+	for i := range claims {
+		if claims[i].Check == check {
+			return &claims[i]
+		}
+	}
+	return nil
+}
+
+func TestRunGovulncheckModes(t *testing.T) {
+	t.Run("off never probes the binary", func(t *testing.T) {
+		repo := leanTriageFixtureRepo(t)
+		_, client := leanAdvisoryServer(t)
+		bin, logPath := writeFakeGovulncheck(t, t.TempDir(), govulncheckLeanStream)
+		stub := &scriptedTriageCompleter{replies: []Reply{
+			{Content: `{"tool":"govulncheck","args":{"modules":["example.com/vulnlib"]},"why":"ask for the call graph"}`},
+			{Content: fallbackUncertainFinal},
+			{Content: fallbackUncertainFinal},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff, Bin: bin, Timeout: time.Minute},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if d.Error != "" {
+			t.Fatalf("decision error = %q", d.Error)
+		}
+		if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+			t.Fatalf("off mode invoked the fake govulncheck (log stat error: %v)", err)
+		}
+		if d.Timing.ScanMS != 0 {
+			t.Fatalf("scan timing = %d ms, want zero in off mode", d.Timing.ScanMS)
+		}
+		if len(stub.calls) != 3 {
+			t.Fatalf("model calls = %d, want the tool call, the final answer and the commit turn", len(stub.calls))
+		}
+		if got := lastUserMessage(t, stub.calls[1]); !strings.Contains(got, govulncheckUnavailableReason) {
+			t.Fatalf("tool observation lost the unavailable reason:\n%s", got)
+		}
+	})
+
+	t.Run("off reports a cited graph as unavailable", func(t *testing.T) {
+		repo := leanTriageFixtureRepo(t)
+		_, client := leanAdvisoryServer(t)
+		bin, logPath := writeFakeGovulncheck(t, t.TempDir(), govulncheckLeanStream)
+		final := `{"final":{"category":"vulnerable","confidence":"high",` +
+			`"summary":"The call graph reaches the vulnerable function.",` +
+			`"claims":[{"id":"c1","statement":"govulncheck reaches Run",` +
+			`"role":"decisive","check":"govulncheck_reachable","subject":"CVE-2024-0001",` +
+			`"observations":["pre-1"]}],"open_questions":[]}}`
+		stub := &scriptedTriageCompleter{replies: []Reply{{Content: final}, {Content: final}}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff, Bin: bin},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if d.Verdict != VerdictUnknown || d.Policy.Accepted {
+			t.Fatalf("verdict/policy = %s/%+v, want UNKNOWN rejected", d.Verdict, d.Policy)
+		}
+		claim := claimWithCheck(d.Claims, CheckGovulncheckReachable)
+		if claim == nil || claim.Status != StatusUnverified || claim.Reason != govulncheckUnavailableReason {
+			t.Fatalf("graph claim = %+v, want UNVERIFIED with %q", claim, govulncheckUnavailableReason)
+		}
+		if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+			t.Fatalf("off mode invoked the fake govulncheck (log stat error: %v)", err)
+		}
+		if d.Timing.ScanMS != 0 {
+			t.Fatalf("scan timing = %d ms, want zero in off mode", d.Timing.ScanMS)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		mode GovulncheckMode
+	}{
+		{name: "empty mode", mode: ""},
+		{name: "explicit lazy", mode: GovulncheckModeLazy},
+	} {
+		t.Run(tc.name+" corroborates an accepted vulnerable answer", func(t *testing.T) {
+			repo := leanTriageFixtureRepo(t)
+			_, client := leanAdvisoryServer(t)
+			bin, logPath := writeFakeGovulncheck(t, t.TempDir(), lazyGovulncheckSymbolStream)
+			stub := &scriptedTriageCompleter{replies: fallbackVulnerableReplies()}
+			d, err := Run(context.Background(), Config{
+				Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+				Completer:   stub,
+				HTTP:        client,
+				CacheDir:    t.TempDir(),
+				Govulncheck: GovulncheckConfig{Mode: tc.mode, Bin: bin, Timeout: time.Minute},
+			})
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if !d.Policy.Accepted || d.Category != CategoryVulnerable || d.Verdict != VerdictExploitable {
+				t.Fatalf("verdict/category/policy = %s/%s/%+v", d.Verdict, d.Category, d.Policy)
+			}
+			if len(stub.calls) != 3 {
+				t.Fatalf("model calls = %d, want the two tool calls and the accepted answer, no continuation", len(stub.calls))
+			}
+			for _, call := range stub.calls {
+				if hasCallGraphMessage(call) {
+					t.Fatal("an accepted answer received a call-graph continuation")
+				}
+			}
+			if prompt := stub.calls[0].Messages[0].Content; strings.Contains(prompt, "| govulncheck |") {
+				t.Fatalf("lazy mode pre-measured a scan:\n%s", prompt)
+			}
+			if n := fakeGovulncheckScanCount(t, logPath); n != 1 {
+				t.Fatalf("%s mode executed %d scans, want one best-effort scan", tc.name, n)
+			}
+			for _, check := range []CheckKind{CheckOccurrence, CheckModuleVersion} {
+				claim := claimWithCheck(d.Claims, check)
+				if claim == nil || claim.Status != StatusVerified {
+					t.Fatalf("lexical %s claim = %+v, want the original verified evidence kept", check, claim)
+				}
+			}
+			reachable := claimWithCheck(d.Claims, CheckGovulncheckReachable)
+			if reachable == nil || reachable.Status != StatusVerified ||
+				!reflect.DeepEqual(reachable.Observations, []string{"gov-1"}) {
+				t.Fatalf("reachable claim = %+v, want VERIFIED citing gov-1", reachable)
+			}
+		})
+	}
+
+	t.Run("lazy below the minimum has no time to scan", func(t *testing.T) {
+		repo := leanTriageFixtureRepo(t)
+		_, client := leanAdvisoryServer(t)
+		bin, logPath := writeFakeGovulncheck(t, t.TempDir(), govulncheckLeanStream)
+		stub := &scriptedTriageCompleter{replies: []Reply{
+			{Content: fallbackUncertainFinal},
+			{Content: fallbackUncertainFinal},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Timeout:     2 * time.Second,
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeLazy, Bin: bin},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if len(stub.calls) != 2 {
+			t.Fatalf("model calls = %d, want the final and commit turns only", len(stub.calls))
+		}
+		if n := fakeGovulncheckScanCount(t, logPath); n != 0 {
+			t.Fatalf("a lazy scan ran below the 30s minimum: %d", n)
+		}
+		if d.Timing.ScanMS != 0 {
+			t.Fatalf("scan timing = %d ms, want zero", d.Timing.ScanMS)
+		}
+	})
+
+	t.Run("always pre-measures and never continues", func(t *testing.T) {
+		repo := leanTriageFixtureRepo(t)
+		_, client := leanAdvisoryServer(t)
+		// The scan sleeps so its wall time crosses a millisecond and the
+		// eager ScanMS assertion proves the phase was measured, not rounded.
+		bin, logPath := writeGovulncheckFake(t, t.TempDir(),
+			"sleep 0.05\ncat <<'GOVULNCHECK_STREAM'\n"+govulncheckLeanStream+"GOVULNCHECK_STREAM\n")
+		stub := &scriptedTriageCompleter{replies: []Reply{{Content: lazyUndecidedNegative}}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeAlways, Bin: bin, Timeout: time.Minute},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !d.Policy.Accepted || d.Category != CategoryCodeNotReachable {
+			t.Fatalf("verdict/category/policy = %s/%s/%+v", d.Verdict, d.Category, d.Policy)
+		}
+		if len(stub.calls) != 1 {
+			t.Fatalf("model calls = %d, want the eager scan to decide without a continuation", len(stub.calls))
+		}
+		if prompt := stub.calls[0].Messages[0].Content; !strings.Contains(prompt, "pre-1 | govulncheck |") {
+			t.Fatalf("always mode did not pre-measure pre-1:\n%s", prompt)
+		}
+		if hasCallGraphMessage(stub.calls[0]) {
+			t.Fatal("always mode sent a lazy call-graph continuation")
+		}
+		if n := fakeGovulncheckScanCount(t, logPath); n != 1 {
+			t.Fatalf("scans = %d, want one eager scan", n)
+		}
+		if d.Timing.ScanMS <= 0 {
+			t.Fatalf("scan timing = %d ms, want the eager scan measured", d.Timing.ScanMS)
+		}
+	})
+}
+
+func TestRunLazyGovulncheckVerification(t *testing.T) {
+	t.Run("undecided negative is accepted by unreachable without a graph turn", func(t *testing.T) {
+		repo := leanTriageFixtureRepo(t)
+		_, client := leanAdvisoryServer(t)
+		bin, _ := writeFakeGovulncheck(t, t.TempDir(), govulncheckLeanStream)
+		stub := &scriptedTriageCompleter{replies: []Reply{
+			{Content: lazyUndecidedNegative},
+			{Content: lazyUndecidedNegative},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeLazy, Bin: bin, Timeout: time.Minute},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !d.Policy.Accepted || d.Category != CategoryCodeNotReachable {
+			t.Fatalf("verdict/category/policy = %s/%s/%+v", d.Verdict, d.Category, d.Policy)
+		}
+		if len(stub.calls) != 2 {
+			t.Fatalf("model calls = %d, want the final and commit turns, no graph turn", len(stub.calls))
+		}
+		if hasCallGraphMessage(stub.calls[1]) {
+			t.Fatal("the accepted answer received a call-graph continuation")
+		}
+		synth := claimWithCheck(d.Claims, CheckGovulncheckUnreachable)
+		if synth == nil || synth.Status != StatusVerified || !reflect.DeepEqual(synth.Observations, []string{"gov-1"}) {
+			t.Fatalf("synthesized unreachable = %+v", synth)
+		}
+	})
+
+	t.Run("accepted lexical negative is corroborated by unreachable", func(t *testing.T) {
+		repo := lazyAbsentRepo(t)
+		_, client := leanAdvisoryServer(t)
+		bin, _ := writeFakeGovulncheck(t, t.TempDir(), govulncheckLeanStream)
+		stub := &scriptedTriageCompleter{replies: []Reply{
+			{Content: `{"tool":"search","args":{"subject":"example.com/vulnlib","scope":"all_go"},"why":"prove the import absence"}`},
+			{Content: lazyAbsenceFinal},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeLazy, Bin: bin, Timeout: time.Minute},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !d.Policy.Accepted || d.Category != CategoryCodeNotReachable {
+			t.Fatalf("verdict/category/policy = %s/%s/%+v", d.Verdict, d.Category, d.Policy)
+		}
+		if len(stub.calls) != 2 {
+			t.Fatalf("model calls = %d, want no graph turn", len(stub.calls))
+		}
+		synth := claimWithCheck(d.Claims, CheckGovulncheckUnreachable)
+		if synth == nil || synth.Status != StatusVerified || !reflect.DeepEqual(synth.Observations, []string{"gov-1"}) {
+			t.Fatalf("synthesized unreachable = %+v", synth)
+		}
+		if !hasReason(d.Policy.Basis, "govulncheck_unreachable") {
+			t.Fatalf("policy basis = %v, want the unreachable corroboration", d.Policy.Basis)
+		}
+	})
+
+	t.Run("unreachable contradicts an accepted lexical vulnerable", func(t *testing.T) {
+		repo := leanTriageFixtureRepo(t)
+		_, client := leanAdvisoryServer(t)
+		bin, logPath := writeFakeGovulncheck(t, t.TempDir(), govulncheckLeanStream)
+		primary := &scriptedTriageCompleter{replies: fallbackVulnerableReplies()}
+		fallbackFinal := `{"final":{"category":"code_not_reachable","confidence":"high",` +
+			`"summary":"The measured call graph does not call the vulnerable symbol.",` +
+			`"claims":[{"id":"c1","statement":"govulncheck found no symbol-level call path",` +
+			`"role":"decisive","check":"govulncheck_unreachable","subject":"CVE-2024-0001",` +
+			`"observations":["gov-1"]}],"open_questions":[]}}`
+		fallback := &scriptedTriageCompleter{replies: []Reply{{Content: fallbackFinal}}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+			Completer:   primary,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Fallbacks:   []FallbackSpec{{Model: "fallback-model", Completer: fallback}},
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeLazy, Bin: bin, Timeout: time.Minute},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !d.Policy.Accepted || d.Category != CategoryCodeNotReachable || d.Verdict != VerdictNotAffected {
+			t.Fatalf("verdict/category/policy = %s/%s/%+v, want the fallback's NOT_AFFECTED", d.Verdict, d.Category, d.Policy)
+		}
+		if len(primary.calls) != 3 {
+			t.Fatalf("primary calls = %d, want two tools and the accepted answer, no continuation", len(primary.calls))
+		}
+		for _, call := range primary.calls {
+			if hasCallGraphMessage(call) {
+				t.Fatal("the vetoed primary answer received a call-graph continuation")
+			}
+		}
+		if len(fallback.calls) == 0 {
+			t.Fatal("the vetoed answer did not reach the second investigator")
+		}
+		if prompt := fallback.calls[0].Messages[0].Content; !strings.Contains(prompt, "gov-1 | govulncheck |") {
+			t.Fatalf("fallback's first prompt lacks gov-1:\n%s", prompt)
+		}
+		if !hasReason(d.Policy.Basis, "govulncheck_unreachable") {
+			t.Fatalf("policy basis = %v, want the fallback's unreachable claim", d.Policy.Basis)
+		}
+		if n := fakeGovulncheckScanCount(t, logPath); n != 1 {
+			t.Fatalf("scans = %d, want one best-effort scan", n)
+		}
+	})
+
+	t.Run("symbol-specific reachable vetoes the negative", func(t *testing.T) {
+		repo := lazyAbsentRepo(t)
+		_, client := leanAdvisoryServer(t)
+		bin, logPath := writeFakeGovulncheck(t, t.TempDir(), lazyGovulncheckSymbolStream)
+		primary := &scriptedTriageCompleter{replies: []Reply{
+			{Content: `{"tool":"search","args":{"subject":"example.com/vulnlib","scope":"all_go"},"why":"prove the import absence"}`},
+			{Content: lazyAbsenceFinal},
+		}}
+		fallback := &scriptedTriageCompleter{replies: []Reply{
+			{Content: fallbackUncertainFinal},
+			{Content: fallbackUncertainFinal},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+			Completer:   primary,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Fallbacks:   []FallbackSpec{{Model: "fallback-model", Completer: fallback}},
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeLazy, Bin: bin, Timeout: time.Minute},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if d.Policy.Accepted || d.Category != CategoryCodeNotReachable || d.Verdict != VerdictUnknown {
+			t.Fatalf("negative survived the reachable veto: %s/%s/%+v", d.Verdict, d.Category, d.Policy)
+		}
+		if !hasReason(d.Policy.Reasons, "govulncheck finds a reachable vulnerable symbol") {
+			t.Fatalf("policy reasons = %v", d.Policy.Reasons)
+		}
+		if len(primary.calls) != 2 {
+			t.Fatalf("primary calls = %d, want no graph continuation", len(primary.calls))
+		}
+		for _, call := range primary.calls {
+			if hasCallGraphMessage(call) {
+				t.Fatal("the vetoed primary answer received a call-graph continuation")
+			}
+		}
+		if len(fallback.calls) == 0 {
+			t.Fatal("the vetoed answer did not reach the second investigator")
+		}
+		if prompt := fallback.calls[0].Messages[0].Content; !strings.Contains(prompt, "gov-1 | govulncheck |") {
+			t.Fatalf("fallback's first prompt lacks gov-1:\n%s", prompt)
+		}
+		reachable := claimWithCheck(d.Claims, CheckGovulncheckReachable)
+		if reachable == nil || reachable.Status != StatusVerified || !reflect.DeepEqual(reachable.Observations, []string{"gov-1"}) {
+			t.Fatalf("reachable claim = %+v", reachable)
+		}
+		if n := fakeGovulncheckScanCount(t, logPath); n != 1 {
+			t.Fatalf("scans = %d, want one best-effort scan", n)
+		}
+	})
+
+	t.Run("no-advisory-symbol exception still stands", func(t *testing.T) {
+		repo := lazyAbsentRepo(t)
+		client := leanAdvisoryServerFor(t, "CVE-2024-0001", lazyNoSymbolOSV)
+		bin, _ := writeFakeGovulncheck(t, t.TempDir(), lazyGovulncheckSymbolStream)
+		stub := &scriptedTriageCompleter{replies: []Reply{
+			{Content: `{"tool":"search","args":{"subject":"example.com/vulnlib","scope":"all_go"},"why":"prove the import absence"}`},
+			{Content: lazyAbsenceFinal},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeLazy, Bin: bin, Timeout: time.Minute},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !d.Policy.Accepted || d.Category != CategoryCodeNotReachable {
+			t.Fatalf("an advisory without symbols lost its exception: %s/%+v", d.Category, d.Policy)
+		}
+		reachable := claimWithCheck(d.Claims, CheckGovulncheckReachable)
+		if reachable == nil || reachable.Status != StatusVerified {
+			t.Fatalf("reachable claim = %+v, want the measured reachable trace kept as corroboration", reachable)
+		}
+	})
+}
+
+func TestRunLazyGovulncheckContinuation(t *testing.T) {
+	t.Run("graph turn decides on unreachable", func(t *testing.T) {
+		repo := leanTriageFixtureRepo(t)
+		_, client := leanAdvisoryServer(t)
+		bin, logPath := writeFakeGovulncheck(t, t.TempDir(), govulncheckLeanStream)
+		stub := &scriptedTriageCompleter{replies: []Reply{
+			{Content: fallbackUncertainFinal},
+			{Content: fallbackUncertainFinal},
+			{Content: lazyUndecidedNegative},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:      Case{CVE: "CVE-2024-0001", RepoPath: repo},
+			Completer: stub,
+			HTTP:      client,
+			CacheDir:  t.TempDir(),
+			Govulncheck: GovulncheckConfig{
+				Mode:    GovulncheckModeLazy,
+				Bin:     bin,
+				Timeout: time.Minute,
+				// A rejected answer gets a deciding scan; the best-effort
+				// override must not constrain it.
+				bestEffortScanTimeout: time.Nanosecond,
+			},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !d.Policy.Accepted || d.Category != CategoryCodeNotReachable {
+			t.Fatalf("verdict/category/policy = %s/%s/%+v", d.Verdict, d.Category, d.Policy)
+		}
+		if len(stub.calls) != 3 {
+			t.Fatalf("model calls = %d, want one call-graph continuation", len(stub.calls))
+		}
+		var envelope callGraphFeedbackEnvelope
+		feedback := lastUserMessage(t, stub.calls[2])
+		if err := json.Unmarshal([]byte(feedback), &envelope); err != nil {
+			t.Fatalf("call-graph feedback is not JSON: %v\n%s", err, feedback)
+		}
+		if envelope.CallGraph.ID != "gov-1" || envelope.CallGraph.Instruction != callGraphInstruction {
+			t.Fatalf("call-graph feedback = %+v", envelope.CallGraph)
+		}
+		if !strings.Contains(envelope.CallGraph.Result, "govulncheck status=ok") ||
+			!strings.Contains(envelope.CallGraph.Result, "CVE-2024-0001: level=package") {
+			t.Fatalf("call-graph feedback lost the observation:\n%s", envelope.CallGraph.Result)
+		}
+		synth := claimWithCheck(d.Claims, CheckGovulncheckUnreachable)
+		if synth == nil || !reflect.DeepEqual(synth.Observations, []string{"gov-1"}) {
+			t.Fatalf("synthesized unreachable = %+v", synth)
+		}
+		if n := fakeGovulncheckScanCount(t, logPath); n != 1 {
+			t.Fatalf("scans = %d, want exactly one lazy scan", n)
+		}
+	})
+
+	t.Run("rejected replacement does not trigger a second turn", func(t *testing.T) {
+		repo := leanTriageFixtureRepo(t)
+		_, client := leanAdvisoryServer(t)
+		bin, _ := writeFakeGovulncheck(t, t.TempDir(), govulncheckLeanStream)
+		stub := &scriptedTriageCompleter{replies: []Reply{
+			{Content: fallbackUncertainFinal},
+			{Content: fallbackUncertainFinal},
+			{Content: fallbackUncertainFinal},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeLazy, Bin: bin, Timeout: time.Minute},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if d.Policy.Accepted {
+			t.Fatalf("policy = %+v, want the uncertain replacement rejected", d.Policy)
+		}
+		if len(stub.calls) != 3 {
+			t.Fatalf("model calls = %d, want exactly one graph turn", len(stub.calls))
+		}
+		if strings.Contains(d.Warning, "call-graph continuation failed") {
+			t.Fatalf("a valid rejected replacement became a warning: %q", d.Warning)
+		}
+	})
+
+	t.Run("failed continuation keeps the previous answer", func(t *testing.T) {
+		repo := leanTriageFixtureRepo(t)
+		_, client := leanAdvisoryServer(t)
+		bin, _ := writeFakeGovulncheck(t, t.TempDir(), govulncheckLeanStream)
+		stub := &scriptedTriageCompleter{replies: []Reply{
+			{Content: fallbackUncertainFinal},
+			{Content: fallbackUncertainFinal},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeLazy, Bin: bin, Timeout: time.Minute},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !strings.Contains(d.Warning, "call-graph continuation failed") || !strings.Contains(d.Warning, "script exhausted") {
+			t.Fatalf("warning = %q, want the failed continuation and its cause", d.Warning)
+		}
+		if d.Category != CategoryUncertain || d.Policy.Accepted {
+			t.Fatalf("previous answer lost: category=%s policy=%+v", d.Category, d.Policy)
+		}
+		if len(stub.calls) != 3 {
+			t.Fatalf("completer calls = %d, want the failed graph turn recorded", len(stub.calls))
+		}
+	})
+}
+
+func TestRunLazyGovulncheckBestEffortSlotWait(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	_, client := leanAdvisoryServer(t)
+	bin, logPath := writeFakeGovulncheck(t, t.TempDir(), govulncheckLeanStream)
+	cache := t.TempDir()
+	// Hold the only slot: a best-effort scan must give up instead of
+	// consuming the case deadline behind another case's scan.
+	release, err := acquireGovulncheckSlot(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("hold govulncheck slot: %v", err)
+	}
+	t.Cleanup(release)
+	stub := &scriptedTriageCompleter{replies: fallbackVulnerableReplies()}
+	cfg := Config{
+		Case:      Case{CVE: "CVE-2024-0001", RepoPath: repo},
+		Completer: stub,
+		HTTP:      client,
+		CacheDir:  cache,
+		Timeout:   10 * time.Minute,
+		Govulncheck: GovulncheckConfig{
+			Mode:                  GovulncheckModeLazy,
+			Bin:                   bin,
+			Timeout:               time.Minute,
+			MaxConcurrent:         1,
+			bestEffortSlotWait:    50 * time.Millisecond,
+			bestEffortScanTimeout: time.Minute,
+		},
+	}
+	d, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !d.Policy.Accepted || d.Category != CategoryVulnerable || d.Verdict != VerdictExploitable {
+		t.Fatalf("verdict/category/policy = %s/%s/%+v, want the accepted answer to stand", d.Verdict, d.Category, d.Policy)
+	}
+	for _, c := range d.Claims {
+		if c.Status != StatusVerified {
+			t.Fatalf("claim %s = %s (%s), want the original verification kept", c.ID, c.Status, c.Reason)
+		}
+	}
+	if len(stub.calls) != 3 {
+		t.Fatalf("primary calls = %d, want no continuation or fallback", len(stub.calls))
+	}
+	for _, call := range stub.calls {
+		if hasCallGraphMessage(call) {
+			t.Fatal("the accepted answer received a call-graph continuation")
+		}
+	}
+	if n := fakeGovulncheckScanCount(t, logPath); n != 0 {
+		t.Fatalf("a scan ran while the only slot was held: %d", n)
+	}
+	key := govulncheckTestKey(t, repo, cfg.Govulncheck, "")
+	_, failedPath := govulncheckCachePaths(cache, key)
+	if _, err := os.Stat(failedPath); !os.IsNotExist(err) {
+		t.Fatalf("a scan that never started wrote %s: %v", failedPath, err)
+	}
+	want := "gov-1: govulncheck status=timeout reason=govulncheck did not start: context deadline exceeded"
+	if !strings.Contains(d.Warning, want) {
+		t.Fatalf("warning = %q, want %q", d.Warning, want)
+	}
+}
+
+func TestRunLazyGovulncheckFallback(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	_, client := leanAdvisoryServer(t)
+	bin, logPath := writeFakeGovulncheck(t, t.TempDir(), govulncheckLeanStream)
+	primary := &scriptedTriageCompleter{replies: []Reply{
+		{Content: fallbackUncertainFinal},
+		{Content: fallbackUncertainFinal},
+		{Content: fallbackUncertainFinal},
+	}}
+	// The fallback cites gov-1 itself: the measurement must verify the
+	// fallback's own claim, not merely a synthesized one.
+	fallbackFinal := `{"final":{"category":"code_not_reachable","confidence":"high",` +
+		`"summary":"The measured call graph shows no reachable vulnerable symbol.",` +
+		`"claims":[{"id":"c1","statement":"govulncheck did not reach the vulnerable symbol",` +
+		`"role":"decisive","check":"govulncheck_unreachable","subject":"CVE-2024-0001",` +
+		`"observations":["gov-1"]}],"open_questions":[]}}`
+	fallback := &scriptedTriageCompleter{replies: []Reply{{Content: fallbackFinal}}}
+	d, err := Run(context.Background(), Config{
+		Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+		Completer:   primary,
+		HTTP:        client,
+		CacheDir:    t.TempDir(),
+		Fallbacks:   []FallbackSpec{{Model: "fallback-model", Completer: fallback}},
+		Govulncheck: GovulncheckConfig{Mode: GovulncheckModeLazy, Bin: bin, Timeout: time.Minute},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !d.Policy.Accepted || d.Category != CategoryCodeNotReachable || !strings.HasPrefix(d.Summary, "[fallback fallback-model] ") {
+		t.Fatalf("verdict/category/summary/policy = %s/%s/%q/%+v", d.Verdict, d.Category, d.Summary, d.Policy)
+	}
+	if len(fallback.calls) != 1 {
+		t.Fatalf("fallback model calls = %d, want the scan to decide on the first answer", len(fallback.calls))
+	}
+	if prompt := fallback.calls[0].Messages[0].Content; !strings.Contains(prompt, "gov-1 | govulncheck |") {
+		t.Fatalf("fallback's first prompt lacks gov-1:\n%s", prompt)
+	}
+	cited := claimWithCheck(d.Claims, CheckGovulncheckUnreachable)
+	if cited == nil || cited.ID != "c1" || cited.Status != StatusVerified ||
+		!reflect.DeepEqual(cited.Observations, []string{"gov-1"}) {
+		t.Fatalf("fallback-authored claim = %+v, want c1 VERIFIED citing gov-1", cited)
+	}
+	if n := fakeGovulncheckScanCount(t, logPath); n != 1 {
+		t.Fatalf("scans = %d, want one lazy scan reused by the fallback", n)
+	}
+}
+
+func TestRunLazyGovulncheckFailure(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	_, client := leanAdvisoryServer(t)
+	script := "printf 'govulncheck: loading packages: \\n' >&2\n" +
+		"echo 'load failed' >&2\n" +
+		"exit 1\n"
+	bin, _ := writeGovulncheckFake(t, t.TempDir(), script)
+	stub := &scriptedTriageCompleter{replies: []Reply{
+		{Content: fallbackUncertainFinal},
+		{Content: fallbackUncertainFinal},
+		{Content: `{"tool":"search","args":{"subject":"Run","scope":"first_party"},"why":"measure the call site"}`},
+		{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"},"why":"measure the version"}`},
+		{Content: `{"final":{"category":"vulnerable","confidence":"high",` +
+			`"summary":"A lexical call path exists even though the scan failed.",` +
+			`"claims":[` +
+			`{"id":"c1","statement":"Run occurs in first-party code","role":"decisive",` +
+			`"check":"occurrence","subject":"Run","scope":"first_party","observations":["obs-1"]},` +
+			`{"id":"c2","statement":"vulnlib is pinned at an affected version","role":"decisive",` +
+			`"check":"module_version","subject":"example.com/vulnlib","want":"v1.0.0","observations":["obs-2"]}` +
+			`],"open_questions":[]}}`},
+	}}
+	d, err := Run(context.Background(), Config{
+		Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+		Completer:   stub,
+		HTTP:        client,
+		CacheDir:    t.TempDir(),
+		Govulncheck: GovulncheckConfig{Mode: GovulncheckModeLazy, Bin: bin, Timeout: time.Minute},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !d.Policy.Accepted || d.Category != CategoryVulnerable {
+		t.Fatalf("a failed scan blocked a lexical answer: %s/%+v", d.Category, d.Policy)
+	}
+	if !strings.Contains(d.Warning, "gov-1: govulncheck status=failed") ||
+		!strings.Contains(d.Warning, "load failed") {
+		t.Fatalf("decision warning = %q, want the failed scan status", d.Warning)
+	}
+	if len(stub.calls) < 3 {
+		t.Fatalf("model calls = %d", len(stub.calls))
+	}
+	feedback := lastUserMessage(t, stub.calls[2])
+	if !strings.Contains(feedback, `"call_graph"`) || !strings.Contains(feedback, "status=failed") ||
+		!strings.Contains(feedback, "load failed") {
+		t.Fatalf("graph feedback lost the failed measurement:\n%s", feedback)
+	}
+	if claim := claimWithCheck(d.Claims, CheckGovulncheckReachable); claim != nil && claim.Status == StatusVerified {
+		t.Fatalf("a failed scan verified a reachable claim: %+v", claim)
+	}
+}
+
+func TestRunLazyGovulncheckFailureGraphCitation(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	_, client := leanAdvisoryServer(t)
+	script := "printf 'govulncheck: loading packages: \\n' >&2\n" +
+		"echo 'load failed' >&2\n" +
+		"exit 1\n"
+	bin, _ := writeGovulncheckFake(t, t.TempDir(), script)
+	graphFinal := `{"final":{"category":"vulnerable","confidence":"high",` +
+		`"summary":"The call graph reaches the vulnerable function.",` +
+		`"claims":[{"id":"c1","statement":"govulncheck reaches the vulnerable symbol",` +
+		`"role":"decisive","check":"govulncheck_reachable","subject":"CVE-2024-0001",` +
+		`"observations":["gov-1"]}],"open_questions":[]}}`
+	stub := &scriptedTriageCompleter{replies: []Reply{
+		{Content: fallbackUncertainFinal},
+		{Content: fallbackUncertainFinal},
+		{Content: graphFinal},
+	}}
+	d, err := Run(context.Background(), Config{
+		Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+		Completer:   stub,
+		HTTP:        client,
+		CacheDir:    t.TempDir(),
+		Govulncheck: GovulncheckConfig{Mode: GovulncheckModeLazy, Bin: bin, Timeout: time.Minute},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if d.Verdict != VerdictUnknown || d.Policy.Accepted {
+		t.Fatalf("verdict/policy = %s/%+v, want UNKNOWN rejected from a failed scan", d.Verdict, d.Policy)
+	}
+	claim := claimWithCheck(d.Claims, CheckGovulncheckReachable)
+	if claim == nil || claim.Status != StatusUnverified ||
+		!reflect.DeepEqual(claim.Observations, []string{"gov-1"}) || claim.Reason == "" {
+		t.Fatalf("failed-scan graph claim = %+v, want UNVERIFIED with a reason citing gov-1", claim)
+	}
+	if len(stub.calls) != 3 {
+		t.Fatalf("model calls = %d, want exactly one graph continuation", len(stub.calls))
+	}
+	if !strings.Contains(d.Warning, "gov-1: govulncheck status=failed") {
+		t.Fatalf("warning = %q, want the failed scan status", d.Warning)
+	}
+}
+
+func TestLazyGovulncheckDeadline(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	fakeDir := t.TempDir()
+	started := filepath.Join(fakeDir, "scan-started")
+	// The child outlives the allowed return window by far: a regression to a
+	// shell-only kill must not be masked by the child finishing naturally.
+	bin, _ := writeGovulncheckFake(t, fakeDir, fmt.Sprintf("touch %q\nsleep 60\n", started))
+	adv := &Advisory{ID: "CVE-2024-0001", Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   "example.com/vulnlib",
+		Symbols:   []string{"Run"},
+	}}}
+	env := Env{
+		Repo:        repo,
+		CacheDir:    t.TempDir(),
+		Advisory:    adv,
+		Govulncheck: GovulncheckConfig{Mode: GovulncheckModeLazy, Bin: bin, Timeout: time.Minute},
+	}
+	answer := verifiedAnswer{
+		Category: CategoryCodeNotReachable,
+		Claims: []Claim{{
+			ID: "c1", Role: RoleDecisive, Status: StatusVerified,
+			Check: CheckAbsence, Subject: "example.com/vulnlib", Scope: ScopeAllGo,
+		}},
+		Policy: PolicyResult{Accepted: true, Basis: []string{"lexical:import_absence_all_go"}},
+	}
+	completer := &scriptedTriageCompleter{}
+	cfg := Config{Case: Case{CVE: "CVE-2024-0001", RepoPath: repo}, Completer: completer, Govulncheck: env.Govulncheck}
+	res := &sessionResult{
+		session:      &session{cfg: cfg, env: env},
+		Observations: map[string]Observation{},
+		Final:        &finalAnswer{Category: CategoryCodeNotReachable},
+	}
+	pre := []Observation{{ID: "pre-1", Kind: KindModules, Args: map[string]any{"path": "example.com/vulnlib"}}}
+	d := &Decision{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	before := answer
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		applyLazyGovulncheck(ctx, cfg, &env, adv, res, &pre, &answer, d)
+	}()
+
+	// The helper must be inside the scanner when the case context ends, or
+	// the test only proves that a canceled context starts no scan.
+	waitUntil := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(waitUntil) {
+			t.Fatal("the fake scanner never wrote its start marker")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Let the started scan cross a millisecond, so the recorded duration is
+	// unambiguous rather than a rounded zero.
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+
+	returned := time.NewTimer(5 * time.Second)
+	defer returned.Stop()
+	select {
+	case <-done:
+	case <-returned.C:
+		t.Fatal("applyLazyGovulncheck did not return after the case context ended")
+	}
+
+	if !reflect.DeepEqual(answer, before) {
+		t.Fatalf("deadline-interrupted scan replaced the answer: %+v", answer)
+	}
+	if env.GovulncheckScan == nil || env.GovulncheckScan.Status != govulncheckStatusTimeout {
+		t.Fatalf("scan = %+v, want a measured timeout", env.GovulncheckScan)
+	}
+	if res.session.env.GovulncheckScan != env.GovulncheckScan {
+		t.Fatal("the live session did not receive the measured scan")
+	}
+	if d.Timing.ScanMS <= 0 {
+		t.Fatalf("scan timing = %d ms, want the lazy scan recorded", d.Timing.ScanMS)
+	}
+	if len(pre) != 2 || pre[0].ID != "gov-1" || pre[1].ID != "pre-1" {
+		t.Fatalf("seed = %+v, want gov-1 prepended without renumbering", pre)
+	}
+	if !strings.Contains(d.Warning, "gov-1: govulncheck status=timeout") {
+		t.Fatalf("warning = %q, want the timeout status", d.Warning)
+	}
+	for _, m := range res.session.messages {
+		if m.Role == "user" && strings.Contains(m.Content, `"call_graph"`) {
+			t.Fatalf("call-graph feedback was appended after the deadline:\n%s", m.Content)
+		}
+	}
+	if len(completer.calls) != 0 {
+		t.Fatalf("completer calls = %d, want no call-graph continuation after the deadline", len(completer.calls))
+	}
+	if res.Usage.LLMCalls != 0 {
+		t.Fatalf("model calls = %d, want no graph turn after the deadline", res.Usage.LLMCalls)
+	}
+	d.setAnswer(answer)
+	d.Verdict = answer.Category.Verdict()
+	if settleDeadline(d) {
+		t.Fatal("an accepted answer was discarded after the scan deadline")
+	}
+	if d.Verdict != VerdictNotAffected || !d.Policy.Accepted || !strings.Contains(d.Warning, "case deadline passed") {
+		t.Fatalf("settlement = %+v", d)
+	}
 }
 
 func TestRunReturnsReportWriteError(t *testing.T) {

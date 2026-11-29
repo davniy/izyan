@@ -119,7 +119,7 @@ func TestSessionScriptedToolThenFinal(t *testing.T) {
 		Case:      Case{CVE: "CVE-2024-0001", RepoPath: repo, Commit: "cafebabe"},
 		Completer: stub,
 	}
-	res, err := runSession(context.Background(), cfg, adv, g, nil)
+	res, err := runSession(context.Background(), cfg, Env{Repo: repo, Advisory: adv}, g, nil)
 	if err != nil {
 		t.Fatalf("runSession: %v", err)
 	}
@@ -175,7 +175,7 @@ func TestSessionUncertainWithoutClaimsIsValid(t *testing.T) {
 	res, err := runSession(context.Background(), Config{
 		Case:      Case{RepoPath: repo},
 		Completer: stub,
-	}, nil, nil, nil)
+	}, Env{Repo: repo}, nil, nil)
 	if err != nil {
 		t.Fatalf("runSession: %v", err)
 	}
@@ -225,7 +225,7 @@ func TestSessionContinueToFinal(t *testing.T) {
 	res, err := runSession(context.Background(), Config{
 		Case:      Case{CVE: "CVE-2024-0001", RepoPath: repo},
 		Completer: stub,
-	}, &Advisory{ID: "CVE-2024-0001"}, g, seed)
+	}, Env{Repo: repo, Advisory: &Advisory{ID: "CVE-2024-0001"}}, g, seed)
 	if err != nil {
 		t.Fatalf("runSession: %v", err)
 	}
@@ -304,7 +304,7 @@ func TestSessionRepairAndBudget(t *testing.T) {
 		res, err := runSession(context.Background(), Config{
 			Case:      Case{RepoPath: repo},
 			Completer: stub,
-		}, nil, nil, nil)
+		}, Env{Repo: repo}, nil, nil)
 		if err != nil {
 			t.Fatalf("runSession: %v", err)
 		}
@@ -332,7 +332,7 @@ func TestSessionRepairAndBudget(t *testing.T) {
 		_, err := runSession(context.Background(), Config{
 			Case:      Case{RepoPath: repo},
 			Completer: stub,
-		}, nil, nil, nil)
+		}, Env{Repo: repo}, nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "after 2 repairs") {
 			t.Fatalf("error = %v, want repair exhaustion", err)
 		}
@@ -350,7 +350,7 @@ func TestSessionRepairAndBudget(t *testing.T) {
 		res, err := runSession(context.Background(), Config{
 			Case:      Case{RepoPath: repo},
 			Completer: stub,
-		}, nil, nil, nil)
+		}, Env{Repo: repo}, nil, nil)
 		if err != nil {
 			t.Fatalf("runSession: %v", err)
 		}
@@ -371,7 +371,7 @@ func TestSessionRepairAndBudget(t *testing.T) {
 		res, err := runSession(context.Background(), Config{
 			Case:      Case{RepoPath: repo},
 			Completer: stub,
-		}, nil, nil, nil)
+		}, Env{Repo: repo}, nil, nil)
 		if err != nil {
 			t.Fatalf("runSession: %v", err)
 		}
@@ -394,7 +394,7 @@ func TestSessionRepairAndBudget(t *testing.T) {
 			Case:        Case{RepoPath: repo},
 			Completer:   stub,
 			MaxLLMCalls: 2,
-		}, nil, nil, nil)
+		}, Env{Repo: repo}, nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "finalization was forced") {
 			t.Fatalf("error = %v, want forced-final protocol error", err)
 		}
@@ -424,7 +424,7 @@ func TestSessionForcedFinalOnToolBudget(t *testing.T) {
 			Case:         Case{RepoPath: repo},
 			Completer:    stub,
 			MaxToolCalls: 1,
-		}, nil, nil, nil)
+		}, Env{Repo: repo}, nil, nil)
 		if err != nil {
 			t.Fatalf("runSession: %v", err)
 		}
@@ -457,7 +457,7 @@ func TestSessionForcedFinalOnToolBudget(t *testing.T) {
 			Case:         Case{RepoPath: repo},
 			Completer:    stub,
 			MaxToolCalls: 1,
-		}, nil, nil, nil)
+		}, Env{Repo: repo}, nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "finalization was forced") {
 			t.Fatalf("error = %v, want a protocol error after forced final", err)
 		}
@@ -479,7 +479,7 @@ func TestSessionRejectsDoubleAction(t *testing.T) {
 	res, err := runSession(context.Background(), Config{
 		Case:      Case{RepoPath: repo},
 		Completer: stub,
-	}, nil, nil, nil)
+	}, Env{Repo: repo}, nil, nil)
 	if err != nil {
 		t.Fatalf("runSession: %v", err)
 	}
@@ -533,7 +533,7 @@ func TestSessionFinalNeedsCategoryAndClaim(t *testing.T) {
 			res, err := runSession(context.Background(), Config{
 				Case:      Case{RepoPath: repo},
 				Completer: stub,
-			}, nil, nil, nil)
+			}, Env{Repo: repo}, nil, nil)
 			if err != nil {
 				t.Fatalf("runSession: %v", err)
 			}
@@ -559,7 +559,7 @@ func TestSessionStripsThinkBlocks(t *testing.T) {
 		res, err := runSession(context.Background(), Config{
 			Case:      Case{RepoPath: repo},
 			Completer: stub,
-		}, nil, nil, nil)
+		}, Env{Repo: repo}, nil, nil)
 		if err != nil {
 			t.Fatalf("runSession: %v", err)
 		}
@@ -686,7 +686,7 @@ func TestSessionRecoversFromLenientJSON(t *testing.T) {
 	res, err := runSession(context.Background(), Config{
 		Case:      Case{RepoPath: repo},
 		Completer: stub,
-	}, nil, nil, nil)
+	}, Env{Repo: repo}, nil, nil)
 	if err != nil {
 		t.Fatalf("runSession: %v", err)
 	}

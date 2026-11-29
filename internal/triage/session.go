@@ -303,7 +303,7 @@ func (s *session) continueToFinal(ctx context.Context, feedback string) error {
 
 		kind := ObservationKind(strings.TrimSpace(turn.Tool))
 		if !knownTool(kind) {
-			reason := fmt.Sprintf("unknown tool %q; valid tools are read, search, symbols, modules, fixcheck, releasecheck, govulncheck, fetch", turn.Tool)
+			reason := fmt.Sprintf("unknown tool %q; valid tools are read, search, symbols, modules, fixcheck, releasecheck, generated, govulncheck, fetch", turn.Tool)
 			if strings.TrimSpace(turn.Tool) == "" {
 				reason = "missing tool; reply with a tool call or a final answer"
 			}
@@ -431,7 +431,7 @@ func repairInstruction(reason string) string {
 	raw, err := json.Marshal(map[string]any{
 		"repair": reason,
 		"instruction": "Reply with exactly one JSON object and nothing else: either " +
-			`{"tool":"read|search|symbols|modules|fixcheck|releasecheck|govulncheck|fetch","args":{...},"why":"..."} ` +
+			`{"tool":"read|search|symbols|modules|fixcheck|releasecheck|generated|govulncheck|fetch","args":{...},"why":"..."} ` +
 			`or {"final":{"category":"...","confidence":"high|medium|low","summary":"...",` +
 			`"claims":[...],"open_questions":[...]}}.`,
 	})
@@ -448,7 +448,7 @@ func hasFinal(raw json.RawMessage) bool {
 
 func knownTool(k ObservationKind) bool {
 	switch k {
-	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindReleaseCheck, KindGovulncheck, KindFetch:
+	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindReleaseCheck, KindGenerated, KindGovulncheck, KindFetch:
 		return true
 	}
 	return false

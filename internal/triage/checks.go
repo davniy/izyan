@@ -117,8 +117,11 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 	case CheckReleaseCodeMatches:
 		return checkReleaseCodeMatches(ctx, env, c, subject)
 
+	case CheckGeneratedCode:
+		return checkGeneratedCode(ctx, env, c, subject)
+
 	case CheckGovulncheckReachable, CheckGovulncheckUnreachable:
-		return checkGovulncheckFinding(env, c)
+		return checkGovulncheckFinding(ctx, env, c)
 
 	case CheckModuleVersion:
 		return checkModuleVersion(env, c, subject)
@@ -917,6 +920,9 @@ func checkReleaseCodeMatches(ctx context.Context, env Env, c *Claim, subject str
 	if c.Scope != "" && c.Scope != Scope(moduleScopePrefix+subject) {
 		return StatusUnverified, fmt.Sprintf("release_code_matches scope must be empty or module:%s", subject)
 	}
+	if releaseWorkspaceUnmeasured(env.Repo) {
+		return StatusUnverified, workspaceSelectionReason
+	}
 	res, err := measureReleaseCheck(ctx, env, subject)
 	if err != nil {
 		return StatusUnverified, err.Error()
@@ -1292,6 +1298,38 @@ func fileImportEdges(path string) ([]importEdge, bool) {
 	return edges, true
 }
 
+// workspaceSelectionReason is the claim reason when the build's module
+// selection is not measured. go.mod/vendor/modules.txt cannot carry an active
+// workspace's replacements or exclusions, so every version and release-byte
+// fact that a release proof rests on is unknown.
+const workspaceSelectionReason = "go.work present: the build's module selection is not measured"
+
+// releaseWorkspaceUnmeasured reports whether the snapshot or the environment
+// selects a Go workspace. The root go.work file is the measured snapshot's
+// signal; GOWORK names a file outside it. GOWORK=off/auto do not name one.
+func releaseWorkspaceUnmeasured(repo string) bool {
+	repo = strings.TrimSpace(repo)
+	if repo != "" {
+		if info, err := os.Stat(filepath.Join(repo, "go.work")); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	gowork := strings.TrimSpace(os.Getenv("GOWORK"))
+	if gowork == "" || gowork == "off" || gowork == "auto" {
+		return false
+	}
+	candidates := []string{gowork}
+	if !filepath.IsAbs(gowork) && repo != "" {
+		candidates = append(candidates, filepath.Join(repo, gowork))
+	}
+	for _, path := range candidates {
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
 func checkModuleVersion(env Env, c *Claim, subject string) (VerifyStatus, string) {
 	c.VersionStatus = ""
 	c.ReplacedBy = ""
@@ -1301,6 +1339,9 @@ func checkModuleVersion(env Env, c *Claim, subject string) (VerifyStatus, string
 	want := strings.TrimSpace(c.Want)
 	if want == "" {
 		return StatusUnverified, "want is empty"
+	}
+	if releaseWorkspaceUnmeasured(env.Repo) {
+		return StatusUnverified, workspaceSelectionReason
 	}
 	graph, err := LoadModuleGraph(env.Repo)
 	if err != nil {

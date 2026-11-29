@@ -3,6 +3,7 @@ package triage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -356,6 +357,146 @@ func TestLoadAdvisoryCache(t *testing.T) {
 		_, err := LoadAdvisory(context.Background(), client, "CVE-2024-404", t.TempDir())
 		if err == nil || !strings.Contains(err.Error(), "404") {
 			t.Fatalf("err = %v, want a 404 status error", err)
+		}
+	})
+}
+
+// TestLoadAdvisoryIdentifiers covers ordered candidate resolution. Only a
+// primary 404 advances; every other failure stops the lookup, and a cached
+// candidate keeps its requested id.
+func TestLoadAdvisoryIdentifiers(t *testing.T) {
+	t.Run("mixed separators resolve in order and stop at the first success", func(t *testing.T) {
+		docs := map[string]string{
+			"GO-known": coreFactsGoRecord("GO-known", "example.com/list", "Vuln"),
+		}
+		log := &coreFactsRequestLog{}
+		client := coreFactsServerClient(t, docs, nil, log)
+		raw := "CVE-unknown,\n\tGO-known  GHSA-aaaa-bbbb-cccc"
+		adv, err := LoadAdvisory(context.Background(), client, raw, "")
+		if err != nil {
+			t.Fatalf("LoadAdvisory: %v", err)
+		}
+		wantRequests := []string{"CVE-unknown", "GO-known"}
+		if got := log.snapshot(); strings.Join(got, ",") != strings.Join(wantRequests, ",") {
+			t.Fatalf("requests = %v, want the first success to stop the list: %v", got, wantRequests)
+		}
+		if adv.ID != "GO-known" {
+			t.Fatalf("advisory id = %q, want the resolved candidate", adv.ID)
+		}
+		if coreFactsContains(adv.Aliases, "CVE-unknown") {
+			t.Fatalf("an unsuccessful candidate was recorded as an alias: %v", adv.Aliases)
+		}
+		wantTokens := []string{"CVE-unknown", "GO-known", "GHSA-aaaa-bbbb-cccc"}
+		if got := ParseAdvisoryIdentifiers(raw); strings.Join(got, ",") != strings.Join(wantTokens, ",") {
+			t.Fatalf("ParseAdvisoryIdentifiers(%q) = %v, want %v", raw, got, wantTokens)
+		}
+		if got := ParseAdvisoryIdentifiers(" GO-1,\tCVE-2 ,, GO-1 \n"); strings.Join(got, ",") != "GO-1,CVE-2,GO-1" {
+			t.Fatalf("ParseAdvisoryIdentifiers kept the wrong tokens: %v", got)
+		}
+	})
+
+	t.Run("document id differing from the candidate is an alias", func(t *testing.T) {
+		docs := map[string]string{
+			"GO-2024-7003": `{"id":"GO-doc-7003","summary":"aliased record"}`,
+		}
+		client := coreFactsServerClient(t, docs, nil, nil)
+		adv, err := LoadAdvisory(context.Background(), client, "GO-2024-7003", "")
+		if err != nil {
+			t.Fatalf("LoadAdvisory: %v", err)
+		}
+		if adv.ID != "GO-2024-7003" {
+			t.Fatalf("advisory id = %q, want the requested candidate", adv.ID)
+		}
+		if !coreFactsContains(adv.Aliases, "GO-doc-7003") {
+			t.Fatalf("document id is not retained as an alias: %v", adv.Aliases)
+		}
+	})
+
+	t.Run("all misses return the first 404", func(t *testing.T) {
+		log := &coreFactsRequestLog{}
+		client := coreFactsServerClient(t, map[string]string{}, nil, log)
+		_, err := LoadAdvisory(context.Background(), client, "CVE-2024-7010 CVE-2024-7011,GO-2024-7012", "")
+		if err == nil {
+			t.Fatal("LoadAdvisory resolved a list where every candidate is missing")
+		}
+		wantRequests := []string{"CVE-2024-7010", "CVE-2024-7011", "GO-2024-7012"}
+		if got := log.snapshot(); strings.Join(got, ",") != strings.Join(wantRequests, ",") {
+			t.Fatalf("requests = %v, want every candidate tried: %v", got, wantRequests)
+		}
+		var httpErr *osvHTTPError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusNotFound {
+			t.Fatalf("error = %v, want a typed 404", err)
+		}
+		if !strings.Contains(err.Error(), "CVE-2024-7010") {
+			t.Fatalf("error = %v, want the first identifier's error", err)
+		}
+	})
+
+	t.Run("a later 404 then 500 stops immediately", func(t *testing.T) {
+		docs := map[string]string{"GO-2024-7020": coreFactsGoRecord("GO-2024-7020", "example.com/ok", "Vuln")}
+		status := map[string]int{"GO-2024-7020": http.StatusInternalServerError}
+		log := &coreFactsRequestLog{}
+		client := coreFactsServerClient(t, docs, status, log)
+		_, err := LoadAdvisory(context.Background(), client, "CVE-2024-7020,GO-2024-7020,GO-2024-7021", "")
+		if err == nil || !strings.Contains(err.Error(), "500") {
+			t.Fatalf("err = %v, want the 500 to stop the lookup", err)
+		}
+		wantRequests := []string{"CVE-2024-7020", "GO-2024-7020"}
+		if got := log.snapshot(); strings.Join(got, ",") != strings.Join(wantRequests, ",") {
+			t.Fatalf("requests = %v, want no request after the 500: %v", got, wantRequests)
+		}
+	})
+
+	t.Run("a later decode failure stops immediately", func(t *testing.T) {
+		docs := map[string]string{
+			"GO-2024-7030": "{not json",
+			"GO-2024-7031": coreFactsGoRecord("GO-2024-7031", "example.com/ok", "Vuln"),
+		}
+		log := &coreFactsRequestLog{}
+		client := coreFactsServerClient(t, docs, nil, log)
+		_, err := LoadAdvisory(context.Background(), client, "CVE-2024-7030,GO-2024-7030,GO-2024-7031", "")
+		if err == nil || !strings.Contains(err.Error(), "decode") {
+			t.Fatalf("err = %v, want the decode failure to stop the lookup", err)
+		}
+		wantRequests := []string{"CVE-2024-7030", "GO-2024-7030"}
+		if got := log.snapshot(); strings.Join(got, ",") != strings.Join(wantRequests, ",") {
+			t.Fatalf("requests = %v, want no request after the decode failure: %v", got, wantRequests)
+		}
+	})
+
+	t.Run("cached candidate keeps its requested id", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		cachePath := filepath.Join(cacheDir, "advisory", "GO-2024-7040.v3.json")
+		if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cachePath, []byte(`{"schema_version":"advisory.v1","id":"GO-doc-7040","summary":"cached"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		log := &coreFactsRequestLog{}
+		client := coreFactsServerClient(t, map[string]string{}, nil, log)
+		adv, err := LoadAdvisory(context.Background(), client, "CVE-2024-7040,GO-2024-7040", cacheDir)
+		if err != nil {
+			t.Fatalf("LoadAdvisory: %v", err)
+		}
+		if got := log.snapshot(); strings.Join(got, ",") != "CVE-2024-7040" {
+			t.Fatalf("requests = %v, want only the missing first candidate", got)
+		}
+		if adv.ID != "GO-2024-7040" {
+			t.Fatalf("advisory id = %q, want the cached candidate", adv.ID)
+		}
+		if !coreFactsContains(adv.Aliases, "GO-doc-7040") {
+			t.Fatalf("cached document id is not retained as an alias: %v", adv.Aliases)
+		}
+	})
+
+	t.Run("separator-only input keeps the empty-id error", func(t *testing.T) {
+		_, err := LoadAdvisory(context.Background(), nil, " ,\t ", "")
+		if err == nil || !strings.Contains(err.Error(), "id is empty") {
+			t.Fatalf("err = %v, want the existing empty-id error", err)
+		}
+		if got := ParseAdvisoryIdentifiers(" ,\t "); len(got) != 0 {
+			t.Fatalf("ParseAdvisoryIdentifiers = %v, want no tokens", got)
 		}
 	})
 }

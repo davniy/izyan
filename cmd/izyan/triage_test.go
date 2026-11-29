@@ -163,3 +163,95 @@ func TestTriageReasoningEffortPrecedenceInRequest(t *testing.T) {
 		})
 	}
 }
+
+// TestTriageAdvisoryIdentifiers pins the CLI boundary: separator-only input
+// is rejected before model setup, and an ordered list reaches the loader and
+// the decision. The cache holds both the per-candidate entry the loader uses
+// and the concatenated key a single-id implementation would use, so this test
+// never contacts the real OSV API while still failing if the list is not
+// split.
+func TestTriageAdvisoryIdentifiers(t *testing.T) {
+	for _, raw := range []string{"", " ,\t "} {
+		t.Run(fmt.Sprintf("rejects %q", raw), func(t *testing.T) {
+			err := runTriage([]string{"--cve", raw, "--repo", t.TempDir(), "--out", t.TempDir()})
+			if err == nil || !strings.Contains(err.Error(), "requires --cve") {
+				t.Fatalf("runTriage(%q) = %v, want the required-argument error before model setup", raw, err)
+			}
+		})
+	}
+
+	t.Run("ordered list reaches the loader and the decision", func(t *testing.T) {
+		for _, key := range []string{"LLM_BASE_URL", "LLM_BUILD_MODEL", "LLM_ANALYZE_MODEL"} {
+			t.Setenv(key, "")
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+		final := `{"final":{"category":"uncertain","confidence":"low","summary":"No verified evidence.","claims":[],"open_questions":[]}}`
+		reply, err := json.Marshal(map[string]any{
+			"model": "served-model",
+			"choices": []any{map[string]any{
+				"message":       map[string]any{"content": final},
+				"finish_reason": "stop",
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(reply)
+		}))
+		t.Cleanup(srv.Close)
+
+		dotenv := filepath.Join(t.TempDir(), ".env")
+		env := fmt.Sprintf("LLM_BASE_URL=%s\nLLM_BUILD_MODEL=request-model\n", srv.URL)
+		if err := os.WriteFile(dotenv, []byte(env), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		repo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/product\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cache := t.TempDir()
+		advisoryDir := filepath.Join(cache, "advisory")
+		if err := os.MkdirAll(advisoryDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cached := []byte(`{"schema_version":"advisory.v1","id":"GO-known","summary":"cached"}`)
+		for _, name := range []string{"GO-known.v3.json", "GO-known,CVE-unknown.v3.json"} {
+			if err := os.WriteFile(filepath.Join(advisoryDir, name), cached, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out := t.TempDir()
+		if err := runTriage([]string{
+			"--cve", "GO-known,CVE-unknown", "--repo", repo, "--out", out,
+			"--cache-dir", cache, "--llm-env", dotenv, "--govulncheck-mode", "off",
+		}); err != nil {
+			t.Fatalf("runTriage: %v", err)
+		}
+
+		raw, err := os.ReadFile(filepath.Join(out, "decision.json"))
+		if err != nil {
+			t.Fatalf("decision.json: %v", err)
+		}
+		var d triage.Decision
+		if err := json.Unmarshal(raw, &d); err != nil {
+			t.Fatalf("decode decision.json: %v", err)
+		}
+		if got := strings.Join(d.Case.Identifiers, ","); got != "GO-known,CVE-unknown" {
+			t.Fatalf("case identifiers = %v, want both requested ids in order", d.Case.Identifiers)
+		}
+		if d.Case.CVE != "GO-known" {
+			t.Fatalf("case cve = %q, want the first requested id", d.Case.CVE)
+		}
+		if d.Advisory == nil || d.Advisory.ID != "GO-known" {
+			t.Fatalf("advisory = %+v, want the resolved candidate", d.Advisory)
+		}
+		if d.Error != "" {
+			t.Fatalf("decision error = %q", d.Error)
+		}
+	})
+}

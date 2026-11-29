@@ -33,7 +33,8 @@ func TestLoadBenchCases(t *testing.T) {
 	writeBenchTasks(t, tasksPath,
 		`{"task_id":"beta","repo_url":"https://github.com/acme/beta.git","commit_sha":"`+benchSHABeta+`","cve_id":"CVE-2025-2","ground_truth":"not_exploitable","ground_truth_category":"code_not_present","metadata":{"language":"GO","pr_url":"https://github.com/acme/beta/pull/2"}}`,
 		`{"task_id":"alpha","repo_url":"https://github.com/acme/alpha","commit_sha":"`+benchSHAAlpha+`","cve_id":"CVE-2025-1","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go","pr_url":"https://github.com/acme/alpha/pull/1"}}`,
-		`{"task_id":"python","repo_url":"https://github.com/acme/python","commit_sha":"`+benchSHAAlpha+`","cve_id":"CVE-2025-3","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"python","pr_url":"https://github.com/acme/python/pull/3"}}`,
+		`{"task_id":"gamma","repo_url":"https://github.com/acme/gamma","commit_sha":"`+benchSHABeta+`","cve_id":"CVE-2025-4 GO-2025-0004","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go"}}`,
+		`{"task_id":"python","repo_url":"https://github.com/acme/python","commit_sha":"`+benchSHAAlpha+`","cve_id":"","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"python","pr_url":"https://github.com/acme/python/pull/3"}}`,
 		``,
 	)
 
@@ -42,11 +43,11 @@ func TestLoadBenchCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadBenchCases: %v", err)
 	}
-	if len(cases) != 2 {
-		t.Fatalf("len(cases) = %d, want 2 (python must be filtered): %+v", len(cases), cases)
+	if len(cases) != 3 {
+		t.Fatalf("len(cases) = %d, want 3 (python must be filtered without cve validation): %+v", len(cases), cases)
 	}
-	if cases[0].TaskID != "alpha" || cases[1].TaskID != "beta" {
-		t.Fatalf("cases not sorted by TaskID: %q, %q", cases[0].TaskID, cases[1].TaskID)
+	if cases[0].TaskID != "alpha" || cases[1].TaskID != "beta" || cases[2].TaskID != "gamma" {
+		t.Fatalf("cases not sorted by TaskID: %q, %q, %q", cases[0].TaskID, cases[1].TaskID, cases[2].TaskID)
 	}
 	alpha := cases[0]
 	if alpha.RepoPath != filepath.Join(repos, "acme", "alpha", benchSHAAlpha) {
@@ -63,6 +64,27 @@ func TestLoadBenchCases(t *testing.T) {
 	}
 	if cases[1].RepoPath != filepath.Join(repos, "acme", "beta", benchSHABeta) {
 		t.Errorf("beta RepoPath = %q (trailing .git must be stripped)", cases[1].RepoPath)
+	}
+	if gamma := cases[2]; gamma.CVE != "CVE-2025-4 GO-2025-0004" {
+		t.Errorf("gamma cve_id = %q, want the list-capable request", gamma.CVE)
+	}
+
+	for _, cveID := range []string{"", " , \t, "} {
+		t.Run("rejects empty cve_id "+strconv.Quote(cveID), func(t *testing.T) {
+			dir := t.TempDir()
+			tasksPath := filepath.Join(dir, "tasks.jsonl")
+			writeBenchTasks(t, tasksPath,
+				`{"task_id":"bad","repo_url":"https://github.com/acme/bad","commit_sha":"`+benchSHAAlpha+
+					`","cve_id":`+strconv.Quote(cveID)+`,"ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go"}}`,
+			)
+			_, err := LoadBenchCases(tasksPath, dir)
+			if err == nil {
+				t.Fatalf("LoadBenchCases accepted cve_id %q", cveID)
+			}
+			if !strings.Contains(err.Error(), "cve_id") || !strings.Contains(err.Error(), ":1:") {
+				t.Fatalf("error does not name the line and field: %v", err)
+			}
+		})
 	}
 }
 
@@ -226,15 +248,16 @@ func assertRate(t *testing.T, name string, got, want float64) {
 }
 
 func TestRunBenchStubAndResume(t *testing.T) {
+	const alphaRequest = "CVE-2025-1 GO-2025-0001"
 	root := t.TempDir()
 	tasksPath := filepath.Join(root, "tasks.jsonl")
 	writeBenchTasks(t, tasksPath,
 		`{"task_id":"beta","repo_url":"https://github.com/acme/beta","commit_sha":"`+benchSHABeta+`","cve_id":"CVE-2025-2","ground_truth":"not_exploitable","ground_truth_category":"code_not_present","metadata":{"language":"go"}}`,
-		`{"task_id":"alpha","repo_url":"https://github.com/acme/alpha","commit_sha":"`+benchSHAAlpha+`","cve_id":"CVE-2025-1","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go"}}`,
+		`{"task_id":"alpha","repo_url":"https://github.com/acme/alpha","commit_sha":"`+benchSHAAlpha+`","cve_id":"`+alphaRequest+`","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go"}}`,
 	)
 	repos := filepath.Join(root, "repos")
 	snapshots := map[string]string{
-		"CVE-2025-1": filepath.Join(repos, "acme", "alpha", benchSHAAlpha),
+		alphaRequest: filepath.Join(repos, "acme", "alpha", benchSHAAlpha),
 		"CVE-2025-2": filepath.Join(repos, "acme", "beta", benchSHABeta),
 	}
 	for _, p := range snapshots {
@@ -244,7 +267,7 @@ func TestRunBenchStubAndResume(t *testing.T) {
 	}
 	out := filepath.Join(root, "out")
 	caseDirs := map[string]string{
-		"CVE-2025-1": filepath.Join(out, "cases", "alpha"),
+		alphaRequest: filepath.Join(out, "cases", "alpha"),
 		"CVE-2025-2": filepath.Join(out, "cases", "beta"),
 	}
 
@@ -271,12 +294,12 @@ func TestRunBenchStubAndResume(t *testing.T) {
 		}
 		d := &Decision{
 			SchemaVersion: SchemaVersion,
-			Case:          CaseInfo{CVE: cfg.Case.CVE, RepoPath: cfg.Case.RepoPath, Commit: cfg.Case.Commit},
+			Case:          benchCaseInfo(BenchCase{CVE: cfg.Case.CVE, RepoPath: cfg.Case.RepoPath, CommitSHA: cfg.Case.Commit}),
 			Policy:        PolicyResult{Accepted: true},
 			Usage:         Usage{ToolCalls: 2},
 			ElapsedMS:     1,
 		}
-		if cfg.Case.CVE == "CVE-2025-1" {
+		if cfg.Case.CVE == alphaRequest {
 			d.Verdict = VerdictExploitable
 			d.Category = CategoryVulnerable
 			d.Fallbacks = []FallbackResult{{Model: ModelInfo{Requested: "fallback-model"}, Category: CategoryVulnerable, Accepted: true, Verdict: VerdictExploitable}}
@@ -364,7 +387,8 @@ func TestRunBenchStubAndResume(t *testing.T) {
 		if err := json.Unmarshal(b, &d); err != nil {
 			t.Fatalf("%s decision.json decode: %v", cve, err)
 		}
-		if d.Case.CVE != cve || d.Error != "" {
+		ids := ParseAdvisoryIdentifiers(cve)
+		if d.Case.CVE != ids[0] || strings.Join(d.Case.Identifiers, ",") != strings.Join(ids, ",") || d.Error != "" {
 			t.Errorf("%s decision = %+v", cve, d)
 		}
 		if _, err := os.Stat(filepath.Join(dir, "decision.md")); err != nil {
@@ -466,7 +490,7 @@ func TestRunBenchResumeValidatesIdentity(t *testing.T) {
 	root := t.TempDir()
 	tasksPath := filepath.Join(root, "tasks.jsonl")
 	writeBenchTasks(t, tasksPath,
-		`{"task_id":"alpha","repo_url":"https://github.com/acme/alpha","commit_sha":"`+benchSHAAlpha+`","cve_id":"CVE-2025-1","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go"}}`,
+		`{"task_id":"alpha","repo_url":"https://github.com/acme/alpha","commit_sha":"`+benchSHAAlpha+`","cve_id":"CVE-2025-1 GO-2025-0001","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go"}}`,
 	)
 	repos := filepath.Join(root, "repos")
 	snapshot := filepath.Join(repos, "acme", "alpha", benchSHAAlpha)
@@ -482,7 +506,7 @@ func TestRunBenchResumeValidatesIdentity(t *testing.T) {
 		calls.Add(1)
 		return &Decision{
 			SchemaVersion: SchemaVersion,
-			Case:          CaseInfo{CVE: cfg.Case.CVE, RepoPath: cfg.Case.RepoPath, Commit: cfg.Case.Commit},
+			Case:          benchCaseInfo(BenchCase{CVE: cfg.Case.CVE, RepoPath: cfg.Case.RepoPath, CommitSHA: cfg.Case.Commit}),
 			Verdict:       VerdictExploitable,
 			Category:      CategoryVulnerable,
 			Policy:        PolicyResult{Accepted: true},
@@ -525,7 +549,8 @@ func TestRunBenchResumeValidatesIdentity(t *testing.T) {
 		if err := json.Unmarshal(raw, &d); err != nil {
 			t.Fatalf("decode decision.json after rerun: %v", err)
 		}
-		if d.Error != "" || d.SchemaVersion != SchemaVersion || d.Case.CVE != "CVE-2025-1" {
+		if d.Error != "" || d.SchemaVersion != SchemaVersion || d.Case.CVE != "CVE-2025-1" ||
+			strings.Join(d.Case.Identifiers, ",") != "CVE-2025-1,GO-2025-0001" {
 			t.Fatalf("rerun did not rewrite a fresh decision: %+v", d)
 		}
 		for _, name := range []string{decisionJSONName, decisionMDName, vexJSONName} {
@@ -562,6 +587,29 @@ func TestRunBenchResumeValidatesIdentity(t *testing.T) {
 		}
 	}
 
+	t.Run("stale secondary identifier", func(t *testing.T) {
+		mutate(t, func(d *Decision) { d.Case.Identifiers[1] = "GO-2025-9999" })
+		resume(t)
+		assertRerun(t)
+	})
+
+	t.Run("changed identifier order", func(t *testing.T) {
+		mutate(t, func(d *Decision) {
+			d.Case.Identifiers[0], d.Case.Identifiers[1] = d.Case.Identifiers[1], d.Case.Identifiers[0]
+		})
+		resume(t)
+		assertRerun(t)
+	})
+
+	t.Run("singleton shape for a list request", func(t *testing.T) {
+		mutate(t, func(d *Decision) {
+			d.Case.Identifiers = nil
+			d.Case.CVE = "CVE-2025-1"
+		})
+		resume(t)
+		assertRerun(t)
+	})
+
 	t.Run("stale cve", func(t *testing.T) {
 		mutate(t, func(d *Decision) { d.Case.CVE = "CVE-1999-0001" })
 		resume(t)
@@ -595,6 +643,20 @@ func TestRunBenchResumeValidatesIdentity(t *testing.T) {
 		}
 		resume(t)
 		assertRerun(t)
+	})
+
+	t.Run("legacy singleton report without identifiers is reused", func(t *testing.T) {
+		writeBenchTasks(t, tasksPath,
+			`{"task_id":"alpha","repo_url":"https://github.com/acme/alpha","commit_sha":"`+benchSHAAlpha+`","cve_id":"CVE-2025-1","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go"}}`,
+		)
+		mutate(t, func(d *Decision) {
+			d.Case.Identifiers = nil
+			d.Case.CVE = "CVE-2025-1"
+		})
+		resume(t)
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("runner called %d times for a legacy singleton report", got)
+		}
 	})
 }
 

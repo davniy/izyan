@@ -3,6 +3,7 @@ package triage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -89,19 +92,57 @@ type advisoryDocument struct {
 	doc    *osvDocument
 }
 
-// LoadAdvisory resolves a CVE, GHSA or GO identifier through the OSV API and
-// merges the aliases and related advisories that carry Go-ecosystem facts.
-// The normalized document is cached at <cacheDir>/advisory/<id>.v3.json; an
-// empty cacheDir disables caching. The v3 suffix invalidates caches written
-// before related advisories were merged and affected entries carried their
-// source id.
+// ParseAdvisoryIdentifiers splits an advisory request into its identifiers.
+// Commas and Unicode whitespace separate identifiers, so both
+// "CVE-2024-0001,GO-2024-0002" and a quoted "CVE-2024-0001 GO-2024-0002" are
+// accepted. The order is kept and empty tokens are dropped.
+func ParseAdvisoryIdentifiers(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || unicode.IsSpace(r)
+	})
+}
+
+// LoadAdvisory resolves one or more CVE, GHSA or GO identifiers through the
+// OSV API and merges the aliases and related advisories that carry
+// Go-ecosystem facts. The identifiers are tried in input order; a 404 moves to
+// the next one and any other error stops the lookup. The resolved document is
+// cached at <cacheDir>/advisory/<candidate>.v3.json; an empty cacheDir
+// disables caching. The v3 suffix invalidates caches written before related
+// advisories were merged and affected entries carried their source id.
 func LoadAdvisory(ctx context.Context, hc *http.Client, id, cacheDir string) (*Advisory, error) {
 	id = strings.TrimSpace(id)
-	if id == "" {
+	if len(ParseAdvisoryIdentifiers(id)) == 0 {
 		return nil, fmt.Errorf("advisory: id is empty")
 	}
 	if hc == nil {
 		hc = http.DefaultClient
+	}
+	var firstNotFound error
+	for _, candidate := range ParseAdvisoryIdentifiers(id) {
+		adv, err := loadAdvisoryID(ctx, hc, candidate, cacheDir)
+		if err == nil {
+			return adv, nil
+		}
+		var httpErr *osvHTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
+			if firstNotFound == nil {
+				firstNotFound = err
+			}
+			continue
+		}
+		return nil, err
+	}
+	return nil, firstNotFound
+}
+
+// loadAdvisoryID resolves exactly one identifier: its per-id cache entry, the
+// OSV fetch, the alias merge and the related-record merge. The normalized
+// advisory keeps the requested candidate as its ID on a fresh and a cached
+// load; a differing document ID becomes an alias.
+func loadAdvisoryID(ctx context.Context, hc *http.Client, id, cacheDir string) (*Advisory, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, fmt.Errorf("advisory: id is empty")
 	}
 	var cachePath string
 	if cacheDir != "" {
@@ -109,9 +150,7 @@ func LoadAdvisory(ctx context.Context, hc *http.Client, id, cacheDir string) (*A
 		if b, err := os.ReadFile(cachePath); err == nil {
 			var adv Advisory
 			if json.Unmarshal(b, &adv) == nil {
-				if adv.ID == "" {
-					adv.ID = id
-				}
+				normalizeAdvisoryID(&adv, id)
 				if adv.SchemaVersion == "" {
 					adv.SchemaVersion = AdvisorySchemaVersion
 				}
@@ -173,9 +212,7 @@ func LoadAdvisory(ctx context.Context, hc *http.Client, id, cacheDir string) (*A
 	}
 
 	adv := mergeAdvisories(id, docs, relatedDocs)
-	if adv.ID != id {
-		adv.Aliases = appendUniqueString(adv.Aliases, id)
-	}
+	normalizeAdvisoryID(adv, id)
 	adv.SchemaVersion = AdvisorySchemaVersion
 	if cachePath != "" {
 		if b, err := json.Marshal(adv); err == nil {
@@ -185,6 +222,48 @@ func LoadAdvisory(ctx context.Context, hc *http.Client, id, cacheDir string) (*A
 		}
 	}
 	return adv, nil
+}
+
+// osvHTTPError is a non-200 OSV response. The loader distinguishes a missing
+// candidate from every other failure by the status code.
+type osvHTTPError struct {
+	URL        string
+	StatusCode int
+	Status     string
+}
+
+func (e *osvHTTPError) Error() string {
+	if e == nil {
+		return "osv: HTTP error"
+	}
+	status := strings.TrimSpace(e.Status)
+	if status == "" {
+		status = strconv.Itoa(e.StatusCode)
+	}
+	return fmt.Sprintf("osv: GET %s: %s", e.URL, status)
+}
+
+// normalizeAdvisoryID makes the requested candidate the advisory's ID. A
+// document ID that differs from the candidate is retained as an alias, and the
+// candidate is never listed as its own alias.
+func normalizeAdvisoryID(adv *Advisory, id string) {
+	if adv == nil {
+		return
+	}
+	documentID := strings.TrimSpace(adv.ID)
+	if documentID != "" && documentID != id {
+		adv.Aliases = appendUniqueString(adv.Aliases, documentID)
+	}
+	aliases := adv.Aliases[:0]
+	for _, alias := range adv.Aliases {
+		alias = strings.TrimSpace(alias)
+		if alias == "" || alias == id {
+			continue
+		}
+		aliases = append(aliases, alias)
+	}
+	adv.Aliases = aliases
+	adv.ID = id
 }
 
 func fetchOSVDocument(ctx context.Context, hc *http.Client, id string) (*osvDocument, error) {
@@ -203,7 +282,7 @@ func fetchOSVDocument(ctx context.Context, hc *http.Client, id string) (*osvDocu
 		if status == "" {
 			status = fmt.Sprintf("%d", resp.StatusCode)
 		}
-		return nil, fmt.Errorf("osv: GET %s: %s", endpoint, status)
+		return nil, &osvHTTPError{URL: endpoint, StatusCode: resp.StatusCode, Status: status}
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, advisoryMaxBody+1))
 	if err != nil {

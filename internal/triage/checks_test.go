@@ -720,6 +720,86 @@ func Use() {
 	}
 }
 
+func TestCheckGeneratedCode(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pre-fix artifact verifies with the two paired facts", func(t *testing.T) {
+		f := newGeneratedFixture(t)
+		claim := Claim{Check: CheckGeneratedCode, Subject: f.dependency}
+		status, reason := CheckClaim(ctx, f.env, &claim)
+		if status != StatusVerified {
+			t.Fatalf("status = %s (%q), want VERIFIED", status, reason)
+		}
+		for _, want := range []string{"pre_fix", f.dependency, "artifact among", "imports", "occurrence"} {
+			if !strings.Contains(reason, want) {
+				t.Fatalf("reason = %q, want %q", reason, want)
+			}
+		}
+		if len(claim.generatedModules) != 1 || claim.generatedModules[0] != f.module {
+			t.Fatalf("generatedModules = %v, want [%s]", claim.generatedModules, f.module)
+		}
+	})
+
+	t.Run("a fixed emission refutes", func(t *testing.T) {
+		f := newGeneratedFixture(t)
+		f.writeArtifact(t, generatedFixedLine)
+		claim := Claim{Check: CheckGeneratedCode, Subject: f.dependency}
+		status, reason := CheckClaim(ctx, f.env, &claim)
+		if status != StatusRefuted || !strings.Contains(reason, "fixed") {
+			t.Fatalf("status/reason = %s (%q), want REFUTED with fixed", status, reason)
+		}
+		if len(claim.generatedModules) != 0 {
+			t.Fatalf("refuted claim carried modules: %v", claim.generatedModules)
+		}
+	})
+
+	t.Run("missing sources and artifacts are unverified", func(t *testing.T) {
+		f := newGeneratedFixture(t)
+		if err := os.RemoveAll(f.fixedDir); err != nil {
+			t.Fatal(err)
+		}
+		claim := Claim{Check: CheckGeneratedCode, Subject: f.dependency}
+		if status, reason := CheckClaim(ctx, f.env, &claim); status != StatusUnverified || !strings.Contains(reason, "unknown") {
+			t.Fatalf("missing fixed source = %s (%q), want UNVERIFIED unknown", status, reason)
+		}
+
+		f = newGeneratedFixture(t)
+		f.removeArtifact(t)
+		claim = Claim{Check: CheckGeneratedCode, Subject: f.dependency}
+		if status, reason := CheckClaim(ctx, f.env, &claim); status != StatusUnverified || !strings.Contains(reason, "unknown") {
+			t.Fatalf("missing artifact = %s (%q), want UNVERIFIED unknown", status, reason)
+		}
+	})
+
+	t.Run("mutated generator source and absent first-party use do not verify", func(t *testing.T) {
+		f := newGeneratedFixture(t)
+		writeLeanTriageFile(t, f.installedDir, "plugin/emit/emit.go", generatedEmitterBody(generatedFixedLine))
+		claim := Claim{Check: CheckGeneratedCode, Subject: f.dependency}
+		if status, reason := CheckClaim(ctx, f.env, &claim); status != StatusUnverified {
+			t.Fatalf("mutated emitter = %s (%q), want UNVERIFIED", status, reason)
+		}
+
+		f = newGeneratedFixture(t)
+		if err := os.RemoveAll(filepath.Join(f.repo, "tools")); err != nil {
+			t.Fatal(err)
+		}
+		claim = Claim{Check: CheckGeneratedCode, Subject: f.dependency}
+		if status, reason := CheckClaim(ctx, f.env, &claim); status != StatusUnverified || !strings.Contains(reason, "first-party code does not import") {
+			t.Fatalf("absent first-party use = %s (%q), want UNVERIFIED", status, reason)
+		}
+	})
+
+	t.Run("ineligible and unsafe subjects do not verify", func(t *testing.T) {
+		f := newGeneratedFixture(t)
+		for _, subject := range []string{"example.com/other", "../escape", ""} {
+			claim := Claim{Check: CheckGeneratedCode, Subject: subject}
+			if status, reason := CheckClaim(ctx, f.env, &claim); status != StatusUnverified {
+				t.Fatalf("subject %q = %s (%q), want UNVERIFIED", subject, status, reason)
+			}
+		}
+	})
+}
+
 func TestCheckFixedCodePresent(t *testing.T) {
 	const modPath = "example.com/vulnlib"
 	installedDir := t.TempDir()

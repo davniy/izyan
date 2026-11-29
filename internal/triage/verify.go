@@ -30,6 +30,13 @@ func VerifyClaims(ctx context.Context, env Env, claims []Claim, obs map[string]O
 		// them before any early return so a forged value never survives.
 		c.VersionStatus = ""
 		c.ReplacedBy = ""
+		// Bound is a measurement of this replay. The final answer's JSON tag
+		// ignores a model value, and clearing here also protects direct
+		// callers: binder.bind must never trust a pre-set flag.
+		c.Bound = false
+		// Gate classifications are measurements of this replay too; the
+		// category-aware verifier sets them after CheckClaim has run.
+		clearDerivedClaimAnnotations(&c)
 		// No measured scan is a property of the case, not a failed citation:
 		// the graph claim is UNVERIFIED for the reason the model and the report
 		// both need, before the generic replay/support errors can mask it.
@@ -169,6 +176,9 @@ func observationSupportsAdvisory(env Env, c Claim, o Observation) bool {
 	case CheckReleaseCodeMatches:
 		return o.Kind == KindReleaseCheck &&
 			strings.TrimSpace(obsStringArg(o.Args, "module")) == strings.TrimSpace(c.Subject)
+	case CheckGeneratedCode:
+		return o.Kind == KindGenerated &&
+			strings.TrimSpace(obsStringArg(o.Args, "dependency")) == strings.TrimSpace(c.Subject)
 	case CheckGovulncheckReachable, CheckGovulncheckUnreachable:
 		return o.Kind == KindGovulncheck &&
 			govulncheckResultHasLevel(o.Result, strings.TrimSpace(c.Subject))
@@ -245,21 +255,26 @@ func (b *declarationBinder) bind(ctx context.Context, c *Claim) {
 		b.scopes = advisoryDeclarationScopes(b.env, adv)
 		b.loaded = true
 	}
-	forms := []string{subject}
-	if last := lastSegment(subject, "."); last != subject && last != "" {
-		forms = append(forms, last)
-	}
 	bound := false
-	for _, scope := range b.scopes {
-		for _, form := range forms {
-			hits, _, err := DeclarationHits(ctx, b.env, scope, form)
-			if err == nil && len(hits) > 0 {
-				bound = true
+	// A declaration lookup binds a symbol, never a path. A slash-containing
+	// subject is an import/path candidate; it binds only through its exact
+	// advisory spelling or the module-level source-layout check below.
+	if !strings.Contains(subject, "/") {
+		forms := []string{subject}
+		if last := lastSegment(subject, "."); last != subject && last != "" {
+			forms = append(forms, last)
+		}
+		for _, scope := range b.scopes {
+			for _, form := range forms {
+				hits, _, err := DeclarationHits(ctx, b.env, scope, form)
+				if err == nil && len(hits) > 0 {
+					bound = true
+					break
+				}
+			}
+			if bound {
 				break
 			}
-		}
-		if bound {
-			break
 		}
 	}
 	if !bound && c.Check == CheckAbsence {
@@ -276,7 +291,8 @@ func (b *declarationBinder) bind(ctx context.Context, c *Claim) {
 // subjects: the shorter string must not occur at all, because only then does
 // its absence imply the full path's absence.
 func (b *declarationBinder) bindPackageSource(ctx context.Context, c *Claim, subject string) bool {
-	if !strings.Contains(subject, "/") || !importable(subject) || !validModulePath(subject) {
+	if !strings.Contains(subject, "/") || !importable(subject) || !validModulePath(subject) ||
+		slashDottedSubject(subject) {
 		return false
 	}
 	memoKey := string(c.Scope) + "\x00" + subject
@@ -287,13 +303,12 @@ func (b *declarationBinder) bindPackageSource(ctx context.Context, c *Claim, sub
 	// import such as example.org/m/pkg/verification still contains
 	// pkg/verification. Using the relative name as evidence of the package's
 	// absence is sound only when the raw string never occurs in this scope.
-	hits, cov, err := SearchHits(ctx, b.env, c.Scope, subject)
-	if err != nil || cov.Skipped > 0 || len(hits) > 0 {
+	if !rawAbsentInScope(ctx, b.env, c.Scope, subject) {
 		b.pkgMemo[memoKey] = false
 		return false
 	}
 	if !b.dirsLoaded {
-		b.moduleDirs = advisorySourceDirs(b.env)
+		b.moduleDirs = moduleLevelAdvisorySourceDirs(b.env)
 		b.dirsLoaded = true
 	}
 	bound := false
@@ -301,17 +316,84 @@ func (b *declarationBinder) bindPackageSource(ctx context.Context, c *Claim, sub
 		if ctx.Err() != nil {
 			break
 		}
-		if isSourceDir(filepath.Join(dir, filepath.FromSlash(subject))) {
-			bound = true
-			break
-		}
-		if dirHasSuffixPath(ctx, dir, subject) {
+		if sourceBindsRelativePackage(ctx, dir, subject) {
 			bound = true
 			break
 		}
 	}
 	b.pkgMemo[memoKey] = bound
 	return bound
+}
+
+// rawAbsentInScope reports whether the complete literal subject occurs
+// nowhere in scope and the scan skipped nothing. A relative spelling can stand
+// for the full advisory path only when the shorter string itself never occurs.
+func rawAbsentInScope(ctx context.Context, env Env, scope Scope, subject string) bool {
+	hits, cov, err := SearchHits(ctx, env, scope, subject)
+	return err == nil && cov.Skipped == 0 && len(hits) == 0
+}
+
+// sourceBindsRelativePackage reports whether dir, a dependency module's source
+// root, holds subject as a directory at the exact relative path or at a
+// path-segment suffix. The claim binder and the third-party guard share this
+// one directory test so both bind the same relative spellings.
+func sourceBindsRelativePackage(ctx context.Context, dir, subject string) bool {
+	if dir == "" || subject == "" {
+		return false
+	}
+	if isSourceDir(filepath.Join(dir, filepath.FromSlash(subject))) {
+		return true
+	}
+	return dirHasSuffixPath(ctx, dir, subject)
+}
+
+// advisoryModuleDir resolves one advisory package or import path to the
+// readable source root of the module that owns it.
+func advisoryModuleDir(env Env, graph *ModuleGraph, key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" || env.Sources == nil {
+		return ""
+	}
+	modPath := ""
+	if mod, ok := advisoryModuleFor(graph, key); ok {
+		modPath = mod.Path
+	}
+	if modPath == "" {
+		modPath = sourceModulePath(env.Sources, key)
+	}
+	if modPath == "" {
+		return ""
+	}
+	dir, _, ok := env.Sources.Resolve(modPath)
+	if !ok {
+		return ""
+	}
+	return dir
+}
+
+// moduleLevelAdvisorySourceDirs lists the readable source roots of the
+// advisory entries that name neither symbols nor import paths. Only those
+// entries admit a relative child path as an absence subject.
+func moduleLevelAdvisorySourceDirs(env Env) []string {
+	adv := env.Advisory
+	if adv == nil || env.Sources == nil {
+		return nil
+	}
+	graph, _ := LoadModuleGraph(env.Repo)
+	seen := map[string]bool{}
+	var dirs []string
+	for _, p := range adv.GoPackages() {
+		if len(p.Symbols) > 0 || len(p.ImportPaths) > 0 {
+			continue
+		}
+		dir := advisoryModuleDir(env, graph, strings.TrimSpace(p.Package))
+		if dir == "" || seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		dirs = append(dirs, dir)
+	}
+	return dirs
 }
 
 // advisorySourceDirs lists the readable source roots of the modules the
@@ -324,29 +406,18 @@ func advisorySourceDirs(env Env) []string {
 	graph, _ := LoadModuleGraph(env.Repo)
 	seen := map[string]bool{}
 	var dirs []string
-	add := func(modPath string) {
-		if modPath == "" || seen[modPath] {
-			return
-		}
-		seen[modPath] = true
-		if dir, _, ok := env.Sources.Resolve(modPath); ok {
-			dirs = append(dirs, dir)
-		}
-	}
 	for _, p := range adv.GoPackages() {
 		keys := []string{strings.TrimSpace(p.Package)}
 		for _, ip := range p.ImportPaths {
 			keys = append(keys, strings.TrimSpace(ip))
 		}
 		for _, key := range keys {
-			if key == "" {
+			dir := advisoryModuleDir(env, graph, key)
+			if dir == "" || seen[dir] {
 				continue
 			}
-			if mod, ok := advisoryModuleFor(graph, key); ok {
-				add(mod.Path)
-				continue
-			}
-			add(sourceModulePath(env.Sources, key))
+			seen[dir] = true
+			dirs = append(dirs, dir)
 		}
 	}
 	return dirs
@@ -443,14 +514,25 @@ func advisoryDeclarationScopes(env Env, adv *Advisory) []Scope {
 }
 
 // thirdPartyReachabilityRefutation applies the vendor guard to a verified
-// first-party absence of an advisory import path. When a vendored third-party
-// package imports the vulnerable package and first-party code imports that
-// third party, the absence is not a reachability fact; the claim is refuted so
-// the answer cannot become a false-safe NOT_AFFECTED. A required scan that did
-// not complete cannot establish "no refutation": it returns UNVERIFIED.
-// StatusVerified with an empty reason leaves the measured absence unchanged.
+// first-party absence of an advisory package. The subject may name the
+// advisory package exactly, by its last segment, as a child or parent path, as
+// a relative tail, or as a relative sub-package bound by source layout; each
+// denoted advisory path is searched, so a shortened spelling cannot escape the
+// guard. When a vendored third-party package imports the vulnerable package
+// and first-party code imports that third party, the absence is not a
+// reachability fact; the claim is refuted so the answer cannot become a
+// false-safe NOT_AFFECTED. A required scan that did not complete cannot
+// establish "no refutation": it returns UNVERIFIED. StatusVerified with an
+// empty reason leaves the measured absence unchanged.
 func thirdPartyReachabilityRefutation(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
-	if c == nil || c.Check != CheckAbsence || !isDecisive(*c) {
+	// A supporting absence can still carry a negative form, so the guard runs
+	// for every verified absence. The one exception is an exact R1 prose
+	// token: it is a report fact, and the parent-package guard must not turn
+	// it into a refutation.
+	if c == nil || c.Check != CheckAbsence {
+		return StatusVerified, ""
+	}
+	if isUnstructuredPrerequisiteSubject(env.Advisory, c.Subject) {
 		return StatusVerified, ""
 	}
 	if c.Scope != ScopeFirstParty && c.Scope != ScopeAllGo {
@@ -458,10 +540,6 @@ func thirdPartyReachabilityRefutation(ctx context.Context, env Env, c *Claim) (V
 	}
 	adv := env.Advisory
 	if adv == nil {
-		return StatusVerified, ""
-	}
-	subject := strings.TrimSpace(c.Subject)
-	if !advisoryPackagePaths(adv)[subject] {
 		return StatusVerified, ""
 	}
 	info, err := os.Stat(filepath.Join(env.Repo, "vendor"))
@@ -472,38 +550,101 @@ func thirdPartyReachabilityRefutation(ctx context.Context, env Env, c *Claim) (V
 	if err != nil || graph == nil {
 		return StatusVerified, ""
 	}
-	hits, cov, err := SearchHits(ctx, env, ScopeVendor, subject)
-	if err != nil {
-		return StatusUnverified, "third-party guard: " + err.Error()
-	}
-	if cov.Skipped > 0 {
-		return StatusUnverified, fmt.Sprintf("third-party guard incomplete: %d files skipped", cov.Skipped)
+	paths := guardPackagePathsWithGraph(ctx, env, graph, *c)
+	if len(paths) == 0 {
+		return StatusVerified, ""
 	}
 	excluded := advisoryVendorPrefixes(env, graph, adv)
-	for _, hit := range quotedPathHits(hits, subject) {
-		if underVendorPrefixes(hit.Path, excluded) {
-			continue
-		}
-		mod := longestGraphModule(graph, strings.TrimPrefix(hit.Path, "vendor/"))
-		if mod == "" {
-			continue
-		}
-		firstParty, fcov, err := SearchHits(ctx, env, ScopeFirstParty, mod)
+	for _, advisoryPath := range paths {
+		hits, cov, err := SearchHits(ctx, env, ScopeVendor, advisoryPath)
 		if err != nil {
 			return StatusUnverified, "third-party guard: " + err.Error()
 		}
-		if fcov.Skipped > 0 {
-			return StatusUnverified, fmt.Sprintf("third-party guard incomplete: %d files skipped", fcov.Skipped)
+		if cov.Skipped > 0 {
+			return StatusUnverified, fmt.Sprintf("third-party guard incomplete: %d files skipped", cov.Skipped)
 		}
-		uses := quotedModuleRootHits(firstParty, mod)
-		if len(uses) == 0 {
-			continue
+		for _, hit := range quotedPathHits(hits, advisoryPath) {
+			if underVendorPrefixes(hit.Path, excluded) {
+				continue
+			}
+			mod := longestGraphModule(graph, strings.TrimPrefix(hit.Path, "vendor/"))
+			if mod == "" {
+				continue
+			}
+			firstParty, fcov, err := SearchHits(ctx, env, ScopeFirstParty, mod)
+			if err != nil {
+				return StatusUnverified, "third-party guard: " + err.Error()
+			}
+			if fcov.Skipped > 0 {
+				return StatusUnverified, fmt.Sprintf("third-party guard incomplete: %d files skipped", fcov.Skipped)
+			}
+			uses := quotedModuleRootHits(firstParty, mod)
+			if len(uses) == 0 {
+				continue
+			}
+			return StatusRefuted, fmt.Sprintf(
+				"third-party %s imports %s (%s:%d) and first-party code imports %s (%s:%d): reachability through %s must be shown or excluded",
+				mod, advisoryPath, hit.Path, hit.Line, mod, uses[0].Path, uses[0].Line, mod)
 		}
-		return StatusRefuted, fmt.Sprintf(
-			"third-party %s imports %s (%s:%d) and first-party code imports %s (%s:%d): reachability through %s must be shown or excluded",
-			mod, subject, hit.Path, hit.Line, mod, uses[0].Path, uses[0].Line, mod)
 	}
 	return StatusVerified, ""
+}
+
+// guardPackagePaths lists the advisory package paths the claim's subject
+// denotes under the policy's binding: the exact path, its last segment, a
+// child or parent path, a relative tail, or a relative sub-package whose
+// directory source layout places in that candidate's owning module. The guard
+// searches these canonical paths rather than the model's spelling.
+func guardPackagePaths(ctx context.Context, env Env, c Claim) []string {
+	graph, _ := LoadModuleGraph(env.Repo)
+	return guardPackagePathsWithGraph(ctx, env, graph, c)
+}
+
+func guardPackagePathsWithGraph(ctx context.Context, env Env, graph *ModuleGraph, c Claim) []string {
+	adv := env.Advisory
+	paths := advisoryPackagePaths(adv)
+	if len(paths) == 0 {
+		return nil
+	}
+	subject := strings.TrimSpace(c.Subject)
+	if subject == "" {
+		return nil
+	}
+	moduleLevel := moduleLevelAdvisoryPaths(adv)
+	candidates := map[string]bool{}
+	for p := range paths {
+		// The exact advisory path stays guarded even when it is not
+		// importable: the policy cannot use that spelling as a negative, but
+		// the vendor fact still refutes the claimed absence.
+		if p == subject {
+			candidates[p] = true
+			continue
+		}
+		if importable(subject) && importSubjectDenotes(c, p, moduleLevel[p]) {
+			candidates[p] = true
+		}
+	}
+	// A relative sub-package bound by source layout names no advisory path
+	// textually. Map it through the owning module's source root, restricted to
+	// each candidate's own module, and only while the complete raw-zero
+	// measurement the binder required still holds. A model-supplied Bound flag
+	// alone never maps a relative subject to a path.
+	if c.Bound && importable(subject) && strings.Contains(subject, "/") && validModulePath(subject) &&
+		!slashDottedSubject(subject) && rawAbsentInScope(ctx, env, c.Scope, subject) {
+		for p := range paths {
+			if !moduleLevel[p] {
+				continue
+			}
+			dir := advisoryModuleDir(env, graph, p)
+			if dir == "" {
+				continue
+			}
+			if sourceBindsRelativePackage(ctx, dir, subject) {
+				candidates[p] = true
+			}
+		}
+	}
+	return sortedClaimSubjects(candidates)
 }
 
 // quotedModuleRootHits keeps the hits whose line quotes mod itself or a

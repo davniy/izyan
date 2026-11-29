@@ -18,7 +18,7 @@ func runTriage(args []string) error {
 		return runTriageBench(args[1:])
 	}
 	fs := flag.NewFlagSet("triage", flag.ContinueOnError)
-	cve := fs.String("cve", "", "CVE/GHSA/GO identifier")
+	cve := fs.String("cve", "", "CVE/GHSA/GO identifiers separated by commas or whitespace")
 	repo := fs.String("repo", "", "product snapshot directory")
 	commit := fs.String("commit", "", "snapshot commit (optional, recorded)")
 	ticket := fs.String("ticket", "", "ticket text file (optional context)")
@@ -45,7 +45,7 @@ func runTriage(args []string) error {
 	if err := triageApplyReasoningEffort(*reasoningEffort); err != nil {
 		return err
 	}
-	if *cve == "" || *repo == "" || *out == "" {
+	if len(triage.ParseAdvisoryIdentifiers(*cve)) == 0 || *repo == "" || *out == "" {
 		return fmt.Errorf("triage requires --cve, --repo and --out")
 	}
 	if *cacheDir == "" {

@@ -216,7 +216,30 @@ func decisionMarkdown(d *Decision) string {
 	fmt.Fprintf(&b, "- elapsed: %d ms (scan %d, model %d, second investigators %d)\n",
 		d.ElapsedMS, d.Timing.ScanMS, d.Timing.ModelMS, d.Timing.FallbackMS)
 	fmt.Fprintf(&b, "- slowest model call: %d ms\n", d.Usage.SlowestCallMS)
+	if verified, ok := measurementGateVerified(d); ok {
+		fmt.Fprintf(&b, "- gate_verified: %t\n", verified)
+	}
 	return b.String()
+}
+
+// measurementGateVerified reports the runtime gate annotation when the verdict
+// rests on a verified quote in a requires_* answer. The policy never reads the
+// annotation; this is for the human reader.
+func measurementGateVerified(d *Decision) (bool, bool) {
+	if d == nil || !d.Policy.Accepted || !requiresGate(d.Category) {
+		return false, false
+	}
+	found := false
+	for _, c := range d.Claims {
+		if c.Status != StatusVerified || c.Check != CheckQuote || !quoteSubjectOK(c.Subject) {
+			continue
+		}
+		found = true
+		if c.GateVerified {
+			return true, true
+		}
+	}
+	return false, found
 }
 
 func markdownCell(s string) string {

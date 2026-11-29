@@ -99,6 +99,8 @@ func ExecuteObservation(ctx context.Context, env Env, kind ObservationKind, args
 		text, err = executeFixCheck(ctx, env, args)
 	case KindReleaseCheck:
 		text, err = executeReleaseCheck(ctx, env, args)
+	case KindGenerated:
+		text, err = executeGenerated(ctx, env, args)
 	case KindGovulncheck:
 		text, err = executeGovulncheck(env)
 	case KindFetch:
@@ -149,7 +151,7 @@ func executeGovulncheck(env Env) (string, error) {
 // cache, so a reference that disappears from the network still verifies.
 func ReplayObservation(ctx context.Context, env Env, o Observation) (string, error) {
 	switch o.Kind {
-	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindReleaseCheck, KindGovulncheck, KindFetch:
+	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindReleaseCheck, KindGenerated, KindGovulncheck, KindFetch:
 		result, _, err := ExecuteObservation(ctx, env, o.Kind, o.Args)
 		return result, err
 	default:

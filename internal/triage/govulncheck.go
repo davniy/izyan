@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io"
 	"io/fs"
 	"os"
@@ -36,6 +38,11 @@ const (
 // govulncheckUnavailableReason is the one reason a graph claim gets when no
 // scan was measured for the case (off mode, or lazy before the scan).
 const govulncheckUnavailableReason = "govulncheck scan is unavailable"
+
+// govulncheckGeneratorReason is the reason a negative graph claim gets when
+// the advisory's plugin packages are source generators or their source is
+// unavailable: generated output does not import its generator.
+const govulncheckGeneratorReason = "the vulnerable code is a generator; its generated output is not visible to govulncheck"
 
 // govulncheckPurposeLabel names a purpose in logs; it is not a report field.
 func govulncheckPurposeLabel(purpose GovulncheckPurpose) string {
@@ -1830,7 +1837,7 @@ const govulncheckPackageLevelReason = "package-level record: govulncheck counts 
 // govulncheck_unreachable against the scan measured for this case. The subject
 // must be an OSV id the advisory covers; a scan that did not finish cannot
 // support either predicate.
-func checkGovulncheckFinding(env Env, c *Claim) (VerifyStatus, string) {
+func checkGovulncheckFinding(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 	subject := strings.TrimSpace(c.Subject)
 	if !govulncheckAdvisoryID(env.Advisory, subject) {
 		return StatusUnverified, "subject is not an id of this advisory"
@@ -1890,18 +1897,19 @@ func checkGovulncheckFinding(env Env, c *Claim) (VerifyStatus, string) {
 			// cannot see a copy of the vulnerable code in it. The guard
 			// blocks the graph fact: silence about a generator package is no
 			// evidence even when its module is outside the build graph.
-			if !govulncheckPluginOnly(env.Advisory) {
-				if module, pkg, ok := govulncheckAbsentAdvisoryModule(env); ok {
-					if module != "" {
-						return StatusVerified, fmt.Sprintf("govulncheck's build graph does not contain module %s", module)
-					}
-					return StatusVerified, fmt.Sprintf("govulncheck's build graph does not contain a module providing %s", pkg)
+			if govulncheckGeneratorOnly(ctx, env, env.Advisory) {
+				return StatusUnverified, govulncheckGeneratorReason
+			}
+			if module, pkg, ok := govulncheckAbsentAdvisoryModule(env); ok {
+				if module != "" {
+					return StatusVerified, fmt.Sprintf("govulncheck's build graph does not contain module %s", module)
 				}
+				return StatusVerified, fmt.Sprintf("govulncheck's build graph does not contain a module providing %s", pkg)
 			}
 			return StatusUnverified, "module not loaded or not affected per govulncheck"
 		}
-		if govulncheckPluginOnly(env.Advisory) {
-			return StatusUnverified, "the vulnerable code is a generator; its generated output is not visible to govulncheck"
+		if govulncheckGeneratorOnly(ctx, env, env.Advisory) {
+			return StatusUnverified, govulncheckGeneratorReason
 		}
 		level := govulncheckBestLevel(findings)
 		if level == govulncheckLevelModule || level == govulncheckLevelPackage {
@@ -2041,20 +2049,29 @@ func govulncheckEntryLabel(f GovulncheckFinding) string {
 	return govulncheckFrameLabel(f.Trace[len(f.Trace)-1])
 }
 
-// govulncheckPluginOnly reports whether every advisory import path is a plugin
-// package: generated output does not import its generator, so govulncheck
-// cannot see that code and its silence proves nothing.
-func govulncheckPluginOnly(adv *Advisory) bool {
+// govulncheckGeneratorOnly reports whether graph silence cannot prove
+// unreachability because the vulnerable code is a source generator. The
+// exclusion needs every listed advisory import path to be non-importable with
+// an exact plugin segment, and the installed source of the first such package
+// to look like a generator. An unavailable or uninspectable source keeps the
+// exclusion; readable ordinary source releases it, and the call-graph claims
+// are then evaluated like any other advisory's.
+func govulncheckGeneratorOnly(ctx context.Context, env Env, adv *Advisory) bool {
 	if adv == nil {
 		return false
 	}
-	total := 0
+	first := ""
+	paths := 0
 	for _, p := range adv.GoPackages() {
-		for _, ip := range p.ImportPaths {
-			if strings.TrimSpace(ip) == "" {
+		for _, raw := range p.ImportPaths {
+			ip := strings.TrimSpace(raw)
+			if ip == "" {
 				continue
 			}
-			total++
+			paths++
+			if importable(ip) {
+				return false
+			}
 			plugin := false
 			for _, segment := range strings.Split(ip, "/") {
 				if segment == "plugin" {
@@ -2065,9 +2082,85 @@ func govulncheckPluginOnly(adv *Advisory) bool {
 			if !plugin {
 				return false
 			}
+			if first == "" {
+				first = ip
+			}
 		}
 	}
-	return total > 0
+	if paths == 0 {
+		return false
+	}
+	// Generated output does not import its generator, so a copy of the
+	// vulnerable code in it is invisible to govulncheck. An unreadable
+	// source cannot rule that out.
+	dir, _, modPath, ok := resolveSourceModule(env.Sources, first)
+	if !ok || dir == "" || ctx.Err() != nil {
+		return true
+	}
+	rel := strings.TrimPrefix(first, modPath)
+	if rel != "" && !strings.HasPrefix(rel, "/") {
+		return true
+	}
+	rel = strings.TrimPrefix(rel, "/")
+	if rel != "" && !validModulePath(rel) {
+		return true
+	}
+	pkgDir := filepath.Join(dir, filepath.FromSlash(rel))
+	entries, err := os.ReadDir(pkgDir)
+	if err != nil {
+		return true
+	}
+	inspected := 0
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return true
+		}
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(pkgDir, name))
+		if err != nil {
+			return true
+		}
+		inspected++
+		generator, ok := goFileLooksLikeGenerator(name, body)
+		if !ok || generator {
+			return true
+		}
+	}
+	// A package with no non-test Go file has no readable ordinary source to
+	// release the exclusion.
+	return inspected == 0
+}
+
+// goFileLooksLikeGenerator reports whether one installed non-test Go file
+// carries the source of a code generator: a formatting, printing or template
+// dependency, the go/ast plus go/token pair, or a generated-file header. The
+// second result is false when the file could not be inspected completely.
+func goFileLooksLikeGenerator(name string, body []byte) (generator, ok bool) {
+	if bytes.Contains(body, []byte("Code generated by")) {
+		return true, true
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), name, body, parser.ImportsOnly)
+	if err != nil {
+		return false, false
+	}
+	imports := make(map[string]bool, len(file.Imports))
+	for _, imp := range file.Imports {
+		path, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			return false, false
+		}
+		imports[path] = true
+	}
+	if imports["go/format"] || imports["go/printer"] || imports["text/template"] {
+		return true, true
+	}
+	if imports["go/ast"] && imports["go/token"] {
+		return true, true
+	}
+	return false, true
 }
 
 // govulncheckResultHasLevel reports whether canonical text carries a line

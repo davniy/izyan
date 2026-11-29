@@ -72,7 +72,33 @@ func PreMeasure(ctx context.Context, env Env, adv *Advisory, gv GovulncheckConfi
 		out = append(out, govulncheckObservation("pre-1", adv, scan))
 	}
 	packages := preMeasurePackages(env, adv)
-	specs := preMeasureSpecs(packages)
+	var prerequisites []string
+	var reaching []preMeasureSpec
+	var generated []string
+	if len(adv.GoPackages()) > 0 {
+		prerequisites = advisoryPrerequisiteTokens(adv)
+		if sites, err := reachingSites(ctx, env, adv); err != nil {
+			if ctx.Err() == nil && log != nil {
+				log("triage: pre-measure reaching sites: %v", err)
+			}
+		} else {
+			reaching = reachingReadSpecs(sites)
+		}
+		if advisoryNeedsGenerated(adv) {
+			if edges, err := vendoredAdvisoryEdges(ctx, env, adv); err != nil {
+				if ctx.Err() == nil && log != nil {
+					log("triage: pre-measure generated dependencies: %v", err)
+				}
+			} else if deps, err := generatedDependencies(ctx, env, edges); err != nil {
+				if ctx.Err() == nil && log != nil {
+					log("triage: pre-measure generated dependencies: %v", err)
+				}
+			} else {
+				generated = deps
+			}
+		}
+	}
+	specs := preMeasureSpecs(packages, prerequisites, reaching, generated)
 	if limit := preMeasureMaxObservations - len(out); len(specs) > limit {
 		specs = specs[:limit]
 	}
@@ -212,9 +238,13 @@ func preMeasurePackages(env Env, adv *Advisory) []preMeasurePackage {
 	return out
 }
 
-// preMeasureSpecs orders the plan modules, then import paths, then symbols, so
-// the most decisive facts survive the observation cap.
-func preMeasureSpecs(packages []preMeasurePackage) []preMeasureSpec {
+// preMeasureSpecs orders the plan modules, then the advisory-named
+// prerequisites, then the reaching-site reads, then the generated-code
+// measurements, then import paths, then symbols, so the most decisive facts
+// survive the observation cap. The prerequisite searches follow the first
+// modules observation; when no module observation exists they open the
+// lexical work. A search seed is added once per subject and scope.
+func preMeasureSpecs(packages []preMeasurePackage, prerequisites []string, reaching []preMeasureSpec, generated []string) []preMeasureSpec {
 	var specs []preMeasureSpec
 	add := func(kind ObservationKind, args map[string]any) bool {
 		if len(specs) >= preMeasureMaxObservations {
@@ -223,14 +253,38 @@ func preMeasureSpecs(packages []preMeasurePackage) []preMeasureSpec {
 		specs = append(specs, preMeasureSpec{kind: kind, args: args})
 		return true
 	}
+	searchSeen := map[string]bool{}
+	addSearch := func(subject string, scope Scope) bool {
+		key := subject + "\x00" + string(scope)
+		if searchSeen[key] {
+			return true
+		}
+		if !add(KindSearch, map[string]any{"subject": subject, "scope": string(scope)}) {
+			return false
+		}
+		searchSeen[key] = true
+		return true
+	}
 	scopeFor := func(p preMeasurePackage) Scope {
 		if p.resolved {
 			return Scope(moduleScopePrefix + p.modulePath)
 		}
 		return ScopeVendor
 	}
+	prerequisitesAdded := false
+	addPrerequisites := func() {
+		if prerequisitesAdded {
+			return
+		}
+		prerequisitesAdded = true
+		for _, token := range prerequisites {
+			addSearch(token, ScopeFirstParty)
+			addSearch(token, ScopeAllGo)
+		}
+	}
 
 	comparisons := 0
+	modulesAdded := false
 	fixChecked := map[string]bool{}
 	releaseChecked := map[string]bool{}
 	for _, p := range packages {
@@ -238,6 +292,10 @@ func preMeasureSpecs(packages []preMeasurePackage) []preMeasureSpec {
 			continue
 		}
 		add(KindModules, map[string]any{"path": p.modulePath})
+		if !modulesAdded {
+			modulesAdded = true
+			addPrerequisites()
+		}
 		if comparisons >= preMeasureMaxFixChecks {
 			continue
 		}
@@ -263,13 +321,31 @@ func preMeasureSpecs(packages []preMeasurePackage) []preMeasureSpec {
 			}
 		}
 	}
+	if !modulesAdded {
+		addPrerequisites()
+	}
+	for _, spec := range reaching {
+		add(spec.kind, spec.args)
+	}
+	generatedSeen := map[string]bool{}
+	for _, dependency := range generated {
+		if dependency == "" || generatedSeen[dependency] {
+			continue
+		}
+		generatedSeen[dependency] = true
+		if !add(KindGenerated, map[string]any{"dependency": dependency}) {
+			break
+		}
+		// The paired first-party occurrence of the wrapper package.
+		addSearch(dependency, ScopeFirstParty)
+	}
 	for _, p := range packages {
 		for _, ip := range p.imports {
-			add(KindSearch, map[string]any{"subject": ip, "scope": string(ScopeFirstParty)})
-			add(KindSearch, map[string]any{"subject": ip, "scope": string(ScopeAllGo)})
+			addSearch(ip, ScopeFirstParty)
+			addSearch(ip, ScopeAllGo)
 			// Third-party references live in the vendor tree; without this
 			// scan a first-party import absence looks like unreachability.
-			add(KindSearch, map[string]any{"subject": ip, "scope": string(ScopeVendor)})
+			addSearch(ip, ScopeVendor)
 		}
 	}
 	for _, p := range packages {

@@ -284,3 +284,38 @@ func TestWriteReportNilDecision(t *testing.T) {
 		t.Fatal("empty directory must be rejected")
 	}
 }
+
+func TestReportMeasurementGateVerified(t *testing.T) {
+	base := reportFixtureDecision(VerdictNotAffected, CategoryRequiresConfiguration)
+	base.Policy.Accepted = true
+	base.Policy.Basis = []string{"lexical:quote+presence"}
+	base.Claims = []Claim{{
+		ID: "q1", Role: RoleDecisive, Check: CheckQuote, Subject: "main.go",
+		Status:       StatusVerified,
+		Reason:       "quote found verbatim in main.go; runtime: opt-in flag gate verified",
+		GateVerified: true,
+	}}
+	md := decisionMarkdown(base)
+	if !strings.Contains(md, "- gate_verified: true") {
+		t.Fatalf("decision.md lacks gate_verified true:\n%s", md)
+	}
+	if !strings.Contains(md, "runtime: opt-in flag gate verified") {
+		t.Fatalf("evidence table lost the gate reason suffix:\n%s", md)
+	}
+
+	base.Claims[0].GateVerified = false
+	base.Claims[0].Reason = "quote found verbatim in main.go; runtime: quote verified; the gate is not machine-verified"
+	md = decisionMarkdown(base)
+	if !strings.Contains(md, "- gate_verified: false") {
+		t.Fatalf("decision.md lacks gate_verified false:\n%s", md)
+	}
+	if !strings.Contains(md, "runtime: quote verified; the gate is not machine-verified") {
+		t.Fatalf("evidence table lost the unverified gate suffix:\n%s", md)
+	}
+
+	base.Policy.Accepted = false
+	base.Verdict = VerdictUnknown
+	if md := decisionMarkdown(base); strings.Contains(md, "gate_verified:") {
+		t.Fatalf("rejected answer reported a gate measurement:\n%s", md)
+	}
+}

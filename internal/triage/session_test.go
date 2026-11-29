@@ -896,6 +896,63 @@ func TestElideObservationsKeepsRecentAndIDs(t *testing.T) {
 	}
 }
 
+func TestSessionGenerated(t *testing.T) {
+	if !knownTool(KindGenerated) {
+		t.Fatal("generated is not a known tool")
+	}
+	if instr := repairInstruction("bad turn"); !strings.Contains(instr, "generated") {
+		t.Fatalf("repair instruction does not list generated: %s", instr)
+	}
+	f := newGeneratedFixture(t)
+	g, err := LoadModuleGraph(f.repo)
+	if err != nil {
+		t.Fatalf("LoadModuleGraph: %v", err)
+	}
+	stub := &scriptedTriageCompleter{replies: []Reply{
+		{Content: `{"tool":"generated","args":{"dependency":"example.com/gen/wrapper/command"},"why":"measure the checked-in generator output"}`},
+		{Content: `{"final":{"category":"vulnerable","confidence":"medium","summary":"the checked-in generated artifact carries the pre-fix emission",` +
+			`"claims":[{"id":"c1","statement":"the generated artifact carries the installed generator emission","role":"decisive",` +
+			`"check":"generated_code","subject":"example.com/gen/wrapper/command","observations":["obs-1"]}],` +
+			`"open_questions":[]}}`},
+	}}
+	res, err := runSession(context.Background(), Config{Case: Case{CVE: "CVE-2024-0099", RepoPath: f.repo}, Completer: stub}, f.env, g, nil)
+	if err != nil {
+		t.Fatalf("runSession: %v", err)
+	}
+	if res.Final == nil || len(res.Final.Claims) != 1 {
+		t.Fatalf("final = %+v", res.Final)
+	}
+	obs, ok := res.Observations["obs-1"]
+	if !ok {
+		t.Fatalf("obs-1 missing from %v", res.Observations)
+	}
+	if obs.Kind != KindGenerated || obs.Hash == "" {
+		t.Fatalf("observation not measured: %+v", obs)
+	}
+	if !strings.Contains(obs.Result, "status=pre_fix") {
+		t.Fatalf("result = %q, want pre_fix", obs.Result)
+	}
+	if got := lastUserMessage(t, stub.calls[1]); !strings.Contains(got, `"kind":"generated"`) || !strings.Contains(got, "status=pre_fix") {
+		t.Fatalf("observation turn malformed: %s", got)
+	}
+	verified := VerifyClaims(context.Background(), f.env, res.Final.Claims, res.Observations)
+	if len(verified) != 1 || verified[0].Status != StatusVerified {
+		t.Fatalf("model-requested generated measurement did not verify: %+v", verified)
+	}
+
+	// The unknown-tool diagnostic names the new tool too.
+	stub = &scriptedTriageCompleter{replies: []Reply{
+		{Content: `{"tool":"generated-code","args":{},"why":"wrong tool spelling"}`},
+		{Content: sessionMinimalFinal},
+	}}
+	if _, err := runSession(context.Background(), Config{Case: Case{CVE: "CVE-2024-0099", RepoPath: f.repo}, Completer: stub}, f.env, g, nil); err != nil {
+		t.Fatalf("runSession unknown tool: %v", err)
+	}
+	if got := lastUserMessage(t, stub.calls[1]); !strings.Contains(got, "unknown tool") || !strings.Contains(got, "generated") {
+		t.Fatalf("unknown-tool diagnostic does not name generated: %s", got)
+	}
+}
+
 func TestSessionReleaseCheckTool(t *testing.T) {
 	if !knownTool(KindReleaseCheck) {
 		t.Fatal("releasecheck is not a known tool")

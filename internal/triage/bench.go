@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -99,11 +100,17 @@ func LoadBenchCases(tasksPath, reposDir string) ([]BenchCase, error) {
 		if !isHex40(rec.CommitSHA) {
 			return nil, fmt.Errorf("bench tasks %s:%d: commit_sha %q is not 40 hex characters", tasksPath, line, rec.CommitSHA)
 		}
+		// The cve_id is an ordered identifier list, validated only for Go
+		// tasks: a non-Go task is skipped without interpretation.
+		cveID := strings.TrimSpace(rec.CVEID)
+		if len(ParseAdvisoryIdentifiers(cveID)) == 0 {
+			return nil, fmt.Errorf("bench tasks %s:%d: cve_id is empty", tasksPath, line)
+		}
 		cases = append(cases, BenchCase{
 			TaskID:              taskID,
 			RepoURL:             rec.RepoURL,
 			CommitSHA:           rec.CommitSHA,
-			CVE:                 rec.CVEID,
+			CVE:                 cveID,
 			GroundTruth:         groundTruth,
 			GroundTruthCategory: rec.GroundTruthCategory,
 			Language:            rec.Metadata.Language,
@@ -329,6 +336,23 @@ func filterBenchCases(cases []BenchCase, pattern string) ([]BenchCase, error) {
 	return out, nil
 }
 
+// benchCaseInfo is the case identity a bench-created decision records: the
+// requested identifier list in order, with its first id in the legacy cve
+// field.
+func benchCaseInfo(c BenchCase) CaseInfo {
+	requested := ParseAdvisoryIdentifiers(c.CVE)
+	first := strings.TrimSpace(c.CVE)
+	if len(requested) > 0 {
+		first = requested[0]
+	}
+	return CaseInfo{
+		CVE:         first,
+		Identifiers: requested,
+		RepoPath:    c.RepoPath,
+		Commit:      c.CommitSHA,
+	}
+}
+
 // runBenchCase produces one case decision, resuming from disk when possible.
 // Artifact write failures are folded into the decision's Error so the run
 // continues and the case is honestly counted as failed.
@@ -340,7 +364,13 @@ func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*De
 	// treatment below (UNKNOWN, error, counted as failed).
 	if info, err := os.Stat(c.RepoPath); err != nil || !info.IsDir() {
 		clearBenchArtifacts(dir)
-		d := &Decision{Error: "snapshot missing", Verdict: VerdictUnknown, Category: CategoryUncertain}
+		d := &Decision{
+			SchemaVersion: SchemaVersion,
+			Case:          benchCaseInfo(c),
+			Error:         "snapshot missing",
+			Verdict:       VerdictUnknown,
+			Category:      CategoryUncertain,
+		}
 		if werr := writeBenchDecision(dir, d); werr != nil {
 			d.Error += "; write decision.json: " + werr.Error()
 		}
@@ -372,7 +402,7 @@ func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*De
 	d, err := runner(runCtx, runCfg)
 	if err != nil {
 		if d == nil {
-			d = &Decision{SchemaVersion: SchemaVersion, Case: CaseInfo{CVE: c.CVE, RepoPath: c.RepoPath, Commit: c.CommitSHA}}
+			d = &Decision{SchemaVersion: SchemaVersion, Case: benchCaseInfo(c)}
 		}
 		if d.Error == "" {
 			d.Error = err.Error()
@@ -386,7 +416,7 @@ func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*De
 	if d == nil {
 		d = &Decision{
 			SchemaVersion: SchemaVersion,
-			Case:          CaseInfo{CVE: c.CVE, RepoPath: c.RepoPath, Commit: c.CommitSHA},
+			Case:          benchCaseInfo(c),
 			Error:         "runner returned no decision",
 		}
 		finishErrorDecision(d)
@@ -425,9 +455,9 @@ func finishErrorDecision(d *Decision) {
 var benchArtifacts = []string{decisionJSONName, decisionMDName, vexJSONName}
 
 // resumableBenchDecision returns the stored decision for one case only when
-// its report is complete and still describes this task: same schema, same CVE,
-// same commit (or an unpinned stored commit) and no error. Anything else is
-// stale and the case runs again.
+// its report is complete and still describes this task: same schema, same
+// ordered identifier list, same commit (or an unpinned stored commit) and no
+// error. Anything else is stale and the case runs again.
 func resumableBenchDecision(dir string, c BenchCase) *Decision {
 	for _, name := range benchArtifacts {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
@@ -445,7 +475,21 @@ func resumableBenchDecision(dir string, c BenchCase) *Decision {
 	if d.SchemaVersion != SchemaVersion {
 		return nil
 	}
-	if d.Case.CVE != c.CVE {
+	// The request is an ordered identifier list. A report written before
+	// identifiers existed recorded the whole singleton string in cve, so its
+	// tokens still compare; a report with identifiers also carries the first
+	// token in cve and must agree with the stored list.
+	requested := ParseAdvisoryIdentifiers(c.CVE)
+	if len(requested) == 0 {
+		return nil
+	}
+	stored := d.Case.Identifiers
+	if len(stored) == 0 {
+		stored = ParseAdvisoryIdentifiers(d.Case.CVE)
+	} else if d.Case.CVE != requested[0] {
+		return nil
+	}
+	if !slices.Equal(stored, requested) {
 		return nil
 	}
 	if d.Case.Commit != "" && d.Case.Commit != c.CommitSHA {

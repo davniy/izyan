@@ -2,6 +2,7 @@ package triage
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -348,9 +349,8 @@ func Other() {}
 		Versions: map[string]string{"example.com/upstream": "v1.0.0"},
 	}
 	adv := &Advisory{Affected: []AffectedPackage{{
-		Ecosystem:   "Go",
-		Package:     "example.com/upstream",
-		ImportPaths: []string{"example.com/upstream"},
+		Ecosystem: "Go",
+		Package:   "example.com/upstream",
 	}}}
 	env := Env{Repo: repo, Sources: sources, Advisory: adv}
 	ctx := context.Background()
@@ -448,37 +448,29 @@ func NewStream() {}
 	}}}
 	ctx := context.Background()
 
-	verify := func(t *testing.T, repo string) Claim {
+	verify := func(t *testing.T, env Env, subject string, bound bool) Claim {
 		t.Helper()
-		env := Env{Repo: repo, Advisory: adv}
-		result, hash, err := ExecuteObservation(ctx, env, KindSearch, map[string]any{
-			"subject": "github.com/moby/spdystream", "scope": string(ScopeFirstParty),
-		})
+		args := map[string]any{"subject": subject, "scope": string(ScopeFirstParty)}
+		result, hash, err := ExecuteObservation(ctx, env, KindSearch, args)
 		if err != nil {
 			t.Fatalf("ExecuteObservation: %v", err)
 		}
 		obs := map[string]Observation{
-			"obs-1": {ID: "obs-1", Kind: KindSearch, Args: map[string]any{
-				"subject": "github.com/moby/spdystream", "scope": string(ScopeFirstParty),
-			}, Result: result, Hash: hash},
+			"obs-1": {ID: "obs-1", Kind: KindSearch, Args: args, Result: result, Hash: hash},
 		}
 		claim := Claim{
 			ID: "c1", Role: RoleDecisive, Check: CheckAbsence,
-			Subject: "github.com/moby/spdystream", Scope: ScopeFirstParty, Observations: []string{"obs-1"},
+			Subject: subject, Scope: ScopeFirstParty, Observations: []string{"obs-1"}, Bound: bound,
 		}
 		return VerifyClaims(ctx, env, []Claim{claim}, obs)[0]
 	}
-
-	t.Run("backtick vendor import and a child first-party import refute", func(t *testing.T) {
-		repo := newRepo(t,
-			"package product\n\nimport \"github.com/third/tool/sub\"\n",
-			"`github.com/moby/spdystream`")
-		got := verify(t, repo)
+	assertRefutedAt := func(t *testing.T, got Claim, advisoryPath string) {
+		t.Helper()
 		if got.Status != StatusRefuted {
 			t.Fatalf("guarded absence = %s (%q), want REFUTED", got.Status, got.Reason)
 		}
 		for _, want := range []string{
-			"third-party github.com/third/tool imports github.com/moby/spdystream",
+			"third-party github.com/third/tool imports " + advisoryPath,
 			"vendor/github.com/third/tool/tool.go:3",
 			"first-party code imports github.com/third/tool",
 			"main.go:3",
@@ -488,13 +480,190 @@ func NewStream() {}
 				t.Fatalf("reason = %q, want mention of %q", got.Reason, want)
 			}
 		}
+	}
+
+	t.Run("backtick vendor import and a child first-party import refute", func(t *testing.T) {
+		repo := newRepo(t,
+			"package product\n\nimport \"github.com/third/tool/sub\"\n",
+			"`github.com/moby/spdystream`")
+		got := verify(t, Env{Repo: repo, Advisory: adv}, "github.com/moby/spdystream", false)
+		assertRefutedAt(t, got, "github.com/moby/spdystream")
+	})
+
+	t.Run("exact and last-segment spellings refute the same package", func(t *testing.T) {
+		repo := newRepo(t,
+			"package product\n\nimport \"github.com/third/tool\"\n",
+			"`github.com/moby/spdystream`")
+		env := Env{Repo: repo, Advisory: adv}
+		got := verify(t, env, "github.com/moby/spdystream", false)
+		assertRefutedAt(t, got, "github.com/moby/spdystream")
+		// The entry names an import path, so last-segment, child and parent
+		// spellings are not admissible absence subjects and the guard has no
+		// candidate.
+		for _, subject := range []string{
+			"spdystream",
+			"github.com/moby/spdystream/spdy",
+		} {
+			got := verify(t, env, subject, false)
+			if got.Status != StatusVerified {
+				t.Fatalf("structured shorthand %q = %s (%q), want the unguarded fact", subject, got.Status, got.Reason)
+			}
+		}
+	})
+
+	t.Run("a precise entry does not admit the parent of a listed import", func(t *testing.T) {
+		repo := newRepo(t,
+			"package product\n\nimport \"github.com/third/tool\"\n",
+			"`github.com/moby/spdystream/wrapper/spdy`")
+		parentAdv := &Advisory{Affected: []AffectedPackage{{
+			Ecosystem:   "Go",
+			Package:     "github.com/moby/spdystream/wrapper",
+			ImportPaths: []string{"github.com/moby/spdystream/wrapper/spdy"},
+		}}}
+		got := verify(t, Env{Repo: repo, Advisory: parentAdv}, "github.com/moby/spdystream", false)
+		if got.Status != StatusVerified {
+			t.Fatalf("precise-entry parent absence = %s (%q), want the unguarded fact", got.Status, got.Reason)
+		}
+	})
+
+	t.Run("a module-level entry admits and refutes its parent and last segment", func(t *testing.T) {
+		repo := newRepo(t,
+			"package product\n\nimport \"github.com/third/tool\"\n",
+			"`github.com/moby/spdystream/wrapper/spdy`")
+		moduleAdv := &Advisory{Affected: []AffectedPackage{{
+			Ecosystem: "Go",
+			Package:   "github.com/moby/spdystream/wrapper/spdy",
+		}}}
+		for _, subject := range []string{
+			"github.com/moby/spdystream/wrapper/spdy",
+			"spdy",
+			"github.com/moby/spdystream/wrapper",
+		} {
+			got := verify(t, Env{Repo: repo, Advisory: moduleAdv}, subject, false)
+			assertRefutedAt(t, got, "github.com/moby/spdystream/wrapper/spdy")
+		}
+	})
+
+	t.Run("a module-level entry admits and refutes a relative child", func(t *testing.T) {
+		repo := newRepo(t,
+			"package product\n\nimport \"github.com/third/tool\"\n",
+			"`github.com/moby/spdystream`")
+		moduleLevel := &Advisory{Affected: []AffectedPackage{{
+			Ecosystem: "Go",
+			Package:   "github.com/moby/spdystream",
+		}}}
+		for _, subject := range []string{
+			"github.com/moby/spdystream/spdy",
+			"spdystream/spdy",
+		} {
+			got := verify(t, Env{Repo: repo, Advisory: moduleLevel}, subject, false)
+			assertRefutedAt(t, got, "github.com/moby/spdystream")
+		}
+	})
+
+	t.Run("an ambiguous last segment refutes on the imported advisory path", func(t *testing.T) {
+		repo := newRepo(t,
+			"package product\n\nimport \"github.com/third/tool\"\n",
+			"`example.com/two/stream`")
+		twoAdv := &Advisory{Affected: []AffectedPackage{
+			{Ecosystem: "Go", Package: "example.com/one/stream"},
+			{Ecosystem: "Go", Package: "example.com/two/stream"},
+		}}
+		got := verify(t, Env{Repo: repo, Advisory: twoAdv}, "stream", false)
+		assertRefutedAt(t, got, "example.com/two/stream")
+		if strings.Contains(got.Reason, "imports example.com/one/stream") {
+			t.Fatalf("reason named the unimported advisory path: %q", got.Reason)
+		}
+	})
+
+	t.Run("a source-bound relative directory refutes through its owning module", func(t *testing.T) {
+		repo := newRepo(t,
+			"package product\n\nimport \"github.com/third/tool\"\n",
+			"`example.com/two`")
+		oneDir := t.TempDir()
+		writeLeanTriageFile(t, oneDir, "other/other.go", "package other\n\nfunc Other() {}\n")
+		twoDir := t.TempDir()
+		writeLeanTriageFile(t, twoDir, "pkg/verification/verify.go", "package verification\n\nfunc Verify() {}\n")
+		sources := &ModuleSources{
+			Dirs: map[string]string{
+				"example.com/one": oneDir,
+				"example.com/two": twoDir,
+			},
+			Versions: map[string]string{
+				"example.com/one": "v1.0.0",
+				"example.com/two": "v1.0.0",
+			},
+		}
+		twoAdv := &Advisory{Affected: []AffectedPackage{
+			{Ecosystem: "Go", Package: "example.com/one"},
+			{Ecosystem: "Go", Package: "example.com/two"},
+		}}
+		got := verify(t, Env{Repo: repo, Advisory: twoAdv, Sources: sources}, "pkg/verification", false)
+		assertRefutedAt(t, got, "example.com/two")
+		if !got.Bound {
+			t.Fatalf("the relative subject was not bound by source layout: %+v", got)
+		}
+		if strings.Contains(got.Reason, "imports example.com/one") {
+			t.Fatalf("reason named the wrong owning module: %q", got.Reason)
+		}
+	})
+
+	t.Run("a bound relative subject without source ownership refutes nothing", func(t *testing.T) {
+		repo := newRepo(t,
+			"package product\n\nimport \"github.com/third/tool\"\n",
+			"`example.com/two`")
+		oneDir := t.TempDir()
+		writeLeanTriageFile(t, oneDir, "other/other.go", "package other\n\nfunc Other() {}\n")
+		twoDir := t.TempDir()
+		writeLeanTriageFile(t, twoDir, "other/other.go", "package other\n\nfunc Other() {}\n")
+		sources := &ModuleSources{
+			Dirs: map[string]string{
+				"example.com/one": oneDir,
+				"example.com/two": twoDir,
+			},
+			Versions: map[string]string{
+				"example.com/one": "v1.0.0",
+				"example.com/two": "v1.0.0",
+			},
+		}
+		twoAdv := &Advisory{Affected: []AffectedPackage{
+			{Ecosystem: "Go", Package: "example.com/one"},
+			{Ecosystem: "Go", Package: "example.com/two"},
+		}}
+		// The model may claim a measurement the binder never made; VerifyClaims
+		// clears the decoded flag before binding, and the guard re-executes
+		// source ownership and maps no path.
+		got := verify(t, Env{Repo: repo, Advisory: twoAdv, Sources: sources}, "pkg/absent", true)
+		if got.Status != StatusVerified {
+			t.Fatalf("forged binding refuted a measured absence: %s (%q)", got.Status, got.Reason)
+		}
+		if got.Bound {
+			t.Fatalf("a model-supplied Bound survived verification: %+v", got)
+		}
+		if !strings.Contains(got.Reason, "0 quoted occurrences") {
+			t.Fatalf("reason = %q, want the measured quoted absence", got.Reason)
+		}
+	})
+
+	t.Run("an exact non-importable advisory path stays guarded", func(t *testing.T) {
+		repo := newRepo(t,
+			"package product\n\nimport \"github.com/third/tool\"\n",
+			"`github.com/moby/spdystream/plugin/gen`")
+		nonImportable := &Advisory{Affected: []AffectedPackage{{
+			Ecosystem:   "Go",
+			Package:     "github.com/moby/spdystream",
+			ImportPaths: []string{"github.com/moby/spdystream/plugin/gen"},
+		}}}
+		got := verify(t, Env{Repo: repo, Advisory: nonImportable},
+			"github.com/moby/spdystream/plugin/gen", false)
+		assertRefutedAt(t, got, "github.com/moby/spdystream/plugin/gen")
 	})
 
 	t.Run("a first-party sibling prefix is not a dependency use", func(t *testing.T) {
 		repo := newRepo(t,
 			"package product\n\nimport \"github.com/third/toolkit\"\n",
 			"`github.com/moby/spdystream`")
-		got := verify(t, repo)
+		got := verify(t, Env{Repo: repo, Advisory: adv}, "github.com/moby/spdystream", false)
 		if got.Status != StatusVerified {
 			t.Fatalf("sibling import = %s (%q), want the measured absence to stand", got.Status, got.Reason)
 		}
@@ -504,7 +673,7 @@ func NewStream() {}
 		repo := newRepo(t,
 			"package product\n\nimport \"github.com/third/tool\"\n",
 			"`github.com/moby/spdystream/stream`")
-		got := verify(t, repo)
+		got := verify(t, Env{Repo: repo, Advisory: adv}, "github.com/moby/spdystream", false)
 		if got.Status != StatusVerified {
 			t.Fatalf("vendor child import = %s (%q), want no refutation", got.Status, got.Reason)
 		}
@@ -512,7 +681,7 @@ func NewStream() {}
 
 	t.Run("without a first-party use the absence stands", func(t *testing.T) {
 		repo := newRepo(t, "package product\n", "`github.com/moby/spdystream`")
-		got := verify(t, repo)
+		got := verify(t, Env{Repo: repo, Advisory: adv}, "github.com/moby/spdystream", false)
 		if got.Status != StatusVerified {
 			t.Fatalf("absence without first-party use = %s (%q), want VERIFIED", got.Status, got.Reason)
 		}
@@ -524,7 +693,7 @@ func NewStream() {}
 			"`github.com/moby/spdystream`")
 		writeLeanTriageFile(t, repo, "vendor/github.com/third/tool/pad.go",
 			strings.Repeat("// pad\n", scanMaxFileBytes/7+10))
-		got := verify(t, repo)
+		got := verify(t, Env{Repo: repo, Advisory: adv}, "github.com/moby/spdystream", false)
 		if got.Status != StatusUnverified ||
 			!strings.Contains(got.Reason, "third-party guard incomplete: 1 files skipped") {
 			t.Fatalf("incomplete vendor scan = %s (%q), want UNVERIFIED", got.Status, got.Reason)
@@ -929,6 +1098,75 @@ func TestVerifyClaimsRecitation(t *testing.T) {
 	}
 }
 
+func TestVerifyGeneratedCodeSupport(t *testing.T) {
+	f := newGeneratedFixture(t)
+	ctx := context.Background()
+	generated, hash, err := ExecuteObservation(ctx, f.env, KindGenerated, map[string]any{"dependency": f.dependency})
+	if err != nil {
+		t.Fatalf("ExecuteObservation: %v", err)
+	}
+	search, searchHash, err := ExecuteObservation(ctx, f.env, KindSearch, map[string]any{"subject": f.dependency, "scope": string(ScopeFirstParty)})
+	if err != nil {
+		t.Fatalf("ExecuteObservation search: %v", err)
+	}
+	obs := map[string]Observation{
+		"obs-1": {Kind: KindGenerated, Args: map[string]any{"dependency": f.dependency}, Result: generated, Hash: hash},
+		"obs-2": {Kind: KindSearch, Args: map[string]any{"subject": f.dependency, "scope": string(ScopeFirstParty)}, Result: search, Hash: searchHash},
+	}
+	claims := []Claim{
+		{ID: "c1", Role: RoleDecisive, Check: CheckGeneratedCode, Subject: f.dependency, Observations: []string{"obs-1"}},
+		{ID: "c2", Role: RoleDecisive, Check: CheckGeneratedCode, Subject: "example.com/other", Observations: []string{"obs-1"}},
+		{ID: "c3", Role: RoleDecisive, Check: CheckGeneratedCode, Subject: f.dependency, Observations: []string{"obs-2"}},
+	}
+	got := VerifyClaims(ctx, f.env, claims, obs)
+	if got[0].Status != StatusVerified {
+		t.Fatalf("generated claim = %s (%q), want VERIFIED", got[0].Status, got[0].Reason)
+	}
+	if len(got[0].generatedModules) != 1 || got[0].generatedModules[0] != f.module {
+		t.Fatalf("verified claim modules = %v", got[0].generatedModules)
+	}
+	if got[1].Status != StatusUnverified || !strings.Contains(got[1].Reason, "no cited observation supports") {
+		t.Fatalf("wrong-dependency claim = %+v, want the support rejection", got[1])
+	}
+	// With no generated observation in the map there is nothing to re-cite,
+	// so the search citation stays unsupported.
+	wrongKind := VerifyClaims(ctx, f.env, []Claim{claims[2]}, map[string]Observation{"obs-2": obs["obs-2"]})
+	if len(wrongKind) != 1 || wrongKind[0].Status != StatusUnverified || !strings.Contains(wrongKind[0].Reason, "no cited observation supports") {
+		t.Fatalf("wrong-kind claim = %+v, want the support rejection", wrongKind)
+	}
+
+	// A mutated snapshot is not the measured one: the recorded hash no
+	// longer replays, so the claim cannot verify.
+	f.writeArtifact(t, generatedFixedLine)
+	got = VerifyClaims(ctx, f.env, []Claim{{ID: "c4", Role: RoleDecisive, Check: CheckGeneratedCode, Subject: f.dependency, Observations: []string{"obs-1"}}}, obs)
+	if len(got) != 1 || got[0].Status != StatusUnverified || got[0].Reason != "observation does not replay" {
+		t.Fatalf("mutated claim = %+v, want the replay failure", got)
+	}
+
+	// Category-aware verification refuses a decisive generated_code for a
+	// negative category, and still verifies it for vulnerable.
+	f = newGeneratedFixture(t)
+	generated, hash, err = ExecuteObservation(ctx, f.env, KindGenerated, map[string]any{"dependency": f.dependency})
+	if err != nil {
+		t.Fatalf("ExecuteObservation: %v", err)
+	}
+	obs = map[string]Observation{
+		"obs-1": {Kind: KindGenerated, Args: map[string]any{"dependency": f.dependency}, Result: generated, Hash: hash},
+	}
+	claim := Claim{ID: "c5", Role: RoleDecisive, Check: CheckGeneratedCode, Subject: f.dependency, Observations: []string{"obs-1"}}
+	negative := verifyClaimsForCategory(ctx, f.env, CategoryCodeNotPresent, []Claim{claim}, obs)
+	if len(negative) != 1 || negative[0].Status != StatusUnverified || negative[0].Reason != "generated_code supports no negative category" {
+		t.Fatalf("negative-category generated claim = %+v, want the category rejection", negative)
+	}
+	if len(negative[0].generatedModules) != 0 {
+		t.Fatalf("negative-category claim retained modules: %v", negative[0].generatedModules)
+	}
+	positive := verifyClaimsForCategory(ctx, f.env, CategoryVulnerable, []Claim{claim}, obs)
+	if len(positive) != 1 || positive[0].Status != StatusVerified {
+		t.Fatalf("vulnerable-category generated claim = %+v, want VERIFIED", positive)
+	}
+}
+
 func TestVerifyReleaseCheckSupport(t *testing.T) {
 	const alphaMod = "example.com/alpha"
 	const betaMod = "example.com/beta"
@@ -1026,4 +1264,906 @@ example.com/beta
 		t.Fatalf("changed snapshot = %s (%q), want a failed replay", changed[0].Status, changed[0].Reason)
 	}
 	writeLeanTriageFile(t, repo, "vendor/example.com/alpha/lib.go", alphaBody)
+}
+
+// gateFixture writes the supplied first-party files into a vendored product
+// and records one whole-file read observation for each Go file. The gate tests
+// use only literal Bool/BoolP registrations and literal GetBool conditions.
+func gateFixture(t *testing.T, files map[string]string) (Env, map[string]Observation) {
+	t.Helper()
+	repo := reachingVendoredRepo(t)
+	for path, content := range files {
+		writeLeanTriageFile(t, repo, path, content)
+	}
+	adv := reachingVulnAdvisory()
+	env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv}
+	ctx := context.Background()
+	obs := map[string]Observation{}
+	for path := range files {
+		if !strings.HasSuffix(path, ".go") {
+			continue
+		}
+		id := gateObsID(path)
+		args := map[string]any{"path": path, "start": 1, "end": 240}
+		result, hash, err := ExecuteObservation(ctx, env, KindRead, args)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		obs[id] = Observation{ID: id, Kind: KindRead, Args: args, Result: result, Hash: hash}
+	}
+	return env, obs
+}
+
+func gateObsID(path string) string {
+	return strings.TrimSuffix(strings.ReplaceAll(path, "/", "-"), ".go")
+}
+
+func gateQuoteClaim(id, path, text string) Claim {
+	return Claim{ID: id, Role: RoleDecisive, Check: CheckQuote, Subject: path, Quote: text, Observations: []string{gateObsID(path)}}
+}
+
+const gateFalseRegistration = `package product
+
+import "flag"
+
+var Enable = flag.Bool("feature", false, "")
+`
+
+func TestVerifyGateQuote(t *testing.T) {
+	ctx := context.Background()
+	gateMain := func(body string) string {
+		return `package product
+
+import "example.com/vulnlib"
+
+func Reach() {
+` + body + `
+}
+`
+	}
+	gatedBody := `	if flag.GetBool("feature") {
+		vuln.Run()
+	}`
+	cases := []struct {
+		name  string
+		files map[string]string
+		path  string
+		text  string
+		gate  bool
+	}{
+		{
+			name: "getbool condition and sibling false registration",
+			files: map[string]string{
+				"main.go":  gateMain(gatedBody),
+				"flags.go": gateFalseRegistration,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: true,
+		},
+		{
+			name: "full if header does not identify the condition expression",
+			files: map[string]string{
+				"main.go":  gateMain(gatedBody),
+				"flags.go": gateFalseRegistration,
+			},
+			path: "main.go", text: `if flag.GetBool("feature") {`, gate: false,
+		},
+		{
+			name: "registration quote",
+			files: map[string]string{
+				"main.go":  gateMain(gatedBody),
+				"flags.go": gateFalseRegistration,
+			},
+			path: "flags.go", text: `flag.Bool("feature", false, "")`, gate: true,
+		},
+		{
+			name: "registration key quote",
+			files: map[string]string{
+				"main.go":  gateMain(gatedBody),
+				"flags.go": gateFalseRegistration,
+			},
+			path: "flags.go", text: `"feature"`, gate: true,
+		},
+		{
+			name: "boolp registration",
+			files: map[string]string{
+				"main.go": gateMain(gatedBody),
+				"flags.go": `package product
+
+import "flag"
+
+var Enable = flag.BoolP("feature", "f", false, "")
+`,
+			},
+			path: "flags.go", text: `flag.BoolP("feature", "f", false, "")`, gate: true,
+		},
+		{
+			name: "config-package registration",
+			files: map[string]string{
+				"main.go": `package product
+
+import (
+	"example.com/product/config"
+	"example.com/vulnlib"
+)
+
+func Reach() {
+	if config.GetBool("feature") {
+		vuln.Run()
+	}
+}
+`,
+				"config/config.go": `package config
+
+import "flag"
+
+var Enable = flag.Bool("feature", false, "")
+`,
+			},
+			path: "main.go", text: `config.GetBool("feature")`, gate: true,
+		},
+		{
+			name: "every depth-zero function gated",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func ReachA() {
+	if flag.GetBool("feature") {
+		vuln.Run()
+	}
+}
+
+func ReachB() {
+	if flag.GetBool("feature") {
+		vuln.Run()
+	}
+}
+`,
+				"flags.go": gateFalseRegistration,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: true,
+		},
+		{
+			name: "second reaching function unconditional",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func ReachA() {
+	if flag.GetBool("feature") {
+		vuln.Run()
+	}
+}
+
+func ReachB() {
+	vuln.Run()
+}
+`,
+				"flags.go": gateFalseRegistration,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: false,
+		},
+		{
+			name: "else branch",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func Reach() {
+	if flag.GetBool("feature") {
+		_ = true
+	} else {
+		vuln.Run()
+	}
+}
+`,
+				"flags.go": gateFalseRegistration,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: false,
+		},
+		{
+			name: "call outside the if",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func Reach() {
+	if flag.GetBool("feature") {
+		_ = true
+	}
+	vuln.Run()
+}
+`,
+				"flags.go": gateFalseRegistration,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: false,
+		},
+		{
+			name: "call on the same line outside the if",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func Reach() {
+	if flag.GetBool("feature") {
+		_ = true
+	}; vuln.Run()
+}
+`,
+				"flags.go": gateFalseRegistration,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: false,
+		},
+		{
+			name: "inverted GetBool condition",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func Reach() {
+	if !flag.GetBool("feature") {
+		vuln.Run()
+	}
+}
+`,
+				"flags.go": gateFalseRegistration,
+			},
+			path: "main.go", text: `!flag.GetBool("feature")`, gate: false,
+		},
+		{
+			name: "registration quote over an inverted condition",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func Reach() {
+	if !flag.GetBool("feature") {
+		vuln.Run()
+	}
+}
+`,
+				"flags.go": gateFalseRegistration,
+			},
+			path: "flags.go", text: `flag.Bool("feature", false, "")`, gate: false,
+		},
+		{
+			name: "GetBool compared to false",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func Reach() {
+	if flag.GetBool("feature") == false {
+		vuln.Run()
+	}
+}
+`,
+				"flags.go": gateFalseRegistration,
+			},
+			path: "main.go", text: `flag.GetBool("feature") == false`, gate: false,
+		},
+		{
+			name: "GetBool conjunct with a literal",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func Reach() {
+	if flag.GetBool("feature") && true {
+		vuln.Run()
+	}
+}
+`,
+				"flags.go": gateFalseRegistration,
+			},
+			path: "main.go", text: `flag.GetBool("feature") && true`, gate: true,
+		},
+		{
+			name: "default true",
+			files: map[string]string{
+				"main.go": gateMain(gatedBody),
+				"flags.go": `package product
+
+import "flag"
+
+var Enable = flag.Bool("feature", true, "")
+`,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: false,
+		},
+		{
+			name: "unknown default",
+			files: map[string]string{
+				"main.go": gateMain(gatedBody),
+				"flags.go": `package product
+
+import "flag"
+
+var Enable = flag.Bool("feature", computedDefault(), "")
+`,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: false,
+		},
+		{
+			name: "named constant key",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func Reach() {
+	if flag.GetBool(KeyFeature) {
+		vuln.Run()
+	}
+}
+`,
+				"flags.go": `package product
+
+import "flag"
+
+const KeyFeature = "feature"
+
+var Enable = flag.Bool(KeyFeature, false, "")
+`,
+			},
+			path: "main.go", text: `flag.GetBool(KeyFeature)`, gate: false,
+		},
+		{
+			name: "parameter shadowing the flag name",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func Reach(enabled bool) {
+	if enabled {
+		vuln.Run()
+	}
+}
+`,
+				"flags.go": `package product
+
+import "flag"
+
+var enabled = flag.Bool("enabled", false, "")
+`,
+			},
+			path: "main.go", text: "enabled", gate: false,
+		},
+		{
+			name: "switch never qualifies",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func Reach() {
+	switch flag.GetBool("feature") {
+	case false:
+		fallthrough
+	case true:
+		vuln.Run()
+	}
+}
+`,
+				"flags.go": gateFalseRegistration,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: false,
+		},
+		{
+			name: "caller frame never qualifies",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func Root() {
+	vuln.Run()
+}
+
+func Caller() {
+	if flag.GetBool("feature") {
+		Root()
+	}
+}
+`,
+				"flags.go": gateFalseRegistration,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: false,
+		},
+		{
+			name: "GetBool through a variable",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func Reach() {
+	if flag.GetBool(keyVar) {
+		vuln.Run()
+	}
+}
+`,
+				"flags.go": gateFalseRegistration,
+			},
+			path: "main.go", text: `flag.GetBool(keyVar)`, gate: false,
+		},
+		{
+			name: "GetBool with more than one argument",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func Reach() {
+	if flag.GetBool("feature", true) {
+		vuln.Run()
+	}
+}
+`,
+				"flags.go": gateFalseRegistration,
+			},
+			path: "main.go", text: `flag.GetBool("feature", true)`, gate: false,
+		},
+		{
+			name: "key mismatch",
+			files: map[string]string{
+				"main.go": gateMain(gatedBody),
+				"flags.go": `package product
+
+import "flag"
+
+var Enable = flag.Bool("other", false, "")
+`,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: false,
+		},
+		{
+			name: "registration with no gating if",
+			files: map[string]string{
+				"main.go":  gateMain(`	vuln.Run()`),
+				"flags.go": gateFalseRegistration,
+			},
+			path: "flags.go", text: `flag.Bool("feature", false, "")`, gate: false,
+		},
+		{
+			name: "fourth reaching function is ungated",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func ReachA() {
+	if flag.GetBool("feature") {
+		vuln.Run()
+	}
+}
+
+func ReachB() {
+	if flag.GetBool("feature") {
+		vuln.Run()
+	}
+}
+
+func ReachC() {
+	if flag.GetBool("feature") {
+		vuln.Run()
+	}
+}
+
+func ReachD() {
+	vuln.Run()
+}
+`,
+				"flags.go": gateFalseRegistration,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: false,
+		},
+		{
+			name: "registration requires every reaching function",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func ReachA() {
+	if flag.GetBool("feature") {
+		vuln.Run()
+	}
+}
+
+func ReachB() {
+	vuln.Run()
+}
+`,
+				"flags.go": gateFalseRegistration,
+			},
+			path: "flags.go", text: `flag.Bool("feature", false, "")`, gate: false,
+		},
+		{
+			name: "named constant registration",
+			files: map[string]string{
+				"main.go": `package product
+
+import "example.com/vulnlib"
+
+func Reach() {
+	if flag.GetBool(KeyFeature) {
+		vuln.Run()
+	}
+}
+`,
+				"flags.go": `package product
+
+import "flag"
+
+const KeyFeature = "feature"
+
+var Enable = flag.Bool(KeyFeature, false, "")
+`,
+			},
+			path: "flags.go", text: `flag.Bool(KeyFeature, false, "")`, gate: false,
+		},
+		{
+			name: "same key false in one package and true in another",
+			files: map[string]string{
+				"main.go":  gateMain(gatedBody),
+				"flags.go": gateFalseRegistration,
+				"other/flags.go": `package other
+
+import "flag"
+
+var Enable = flag.Bool("feature", true, "")
+`,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: false,
+		},
+		{
+			name: "same key registration quote with a conflicting true default",
+			files: map[string]string{
+				"main.go":  gateMain(gatedBody),
+				"flags.go": gateFalseRegistration,
+				"other/flags.go": `package other
+
+import "flag"
+
+var Enable = flag.Bool("feature", true, "")
+`,
+			},
+			path: "flags.go", text: `flag.Bool("feature", false, "")`, gate: false,
+		},
+		{
+			name: "BoolP default outside the positional slot",
+			files: map[string]string{
+				"main.go": gateMain(gatedBody),
+				"flags.go": `package product
+
+import "flag"
+
+var Enable = flag.BoolP("feature", false, "usage", "")
+`,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: false,
+		},
+		{
+			name: "BoolP non-literal default",
+			files: map[string]string{
+				"main.go": gateMain(gatedBody),
+				"flags.go": `package product
+
+import "flag"
+
+var Enable = flag.BoolP("feature", "", computedDefault(), "")
+`,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: false,
+		},
+		{
+			name: "gated direct call beside ungated dependency route",
+			files: map[string]string{
+				"main.go": `package product
+
+import (
+	"flag"
+
+	"example.com/vulnlib"
+	"example.com/wrap"
+)
+
+var Enable = flag.Bool("feature", false, "")
+
+func Direct() {
+	if flag.GetBool("feature") {
+		vuln.Run()
+	}
+}
+
+func ViaDependency() {
+	wrap.Use()
+}
+`,
+				"vendor/example.com/wrap/wrap.go": `package wrap
+
+import "example.com/vulnlib"
+
+func Use() { vuln.Run() }
+`,
+			},
+			path: "main.go", text: `flag.GetBool("feature")`, gate: false,
+		},
+		{
+			name: "registration quote beside ungated dependency route",
+			files: map[string]string{
+				"main.go": `package product
+
+import (
+	"flag"
+
+	"example.com/vulnlib"
+	"example.com/wrap"
+)
+
+var Enable = flag.Bool("feature", false, "")
+
+func Direct() {
+	if flag.GetBool("feature") {
+		vuln.Run()
+	}
+}
+
+func ViaDependency() {
+	wrap.Use()
+}
+`,
+				"vendor/example.com/wrap/wrap.go": `package wrap
+
+import "example.com/vulnlib"
+
+func Use() { vuln.Run() }
+`,
+			},
+			path: "main.go", text: `flag.Bool("feature", false, "")`, gate: false,
+		},
+		{
+			name: "registration default true quote",
+			files: map[string]string{
+				"main.go": gateMain(gatedBody),
+				"flags.go": `package product
+
+import "flag"
+
+var Enable = flag.Bool("feature", true, "")
+`,
+			},
+			path: "flags.go", text: `flag.Bool("feature", true, "")`, gate: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env, obs := gateFixture(t, tc.files)
+			claims := verifyClaimsForCategory(ctx, env, CategoryRequiresConfiguration, []Claim{gateQuoteClaim(tc.name, tc.path, tc.text)}, obs)
+			if len(claims) != 1 || claims[0].Status != StatusVerified {
+				t.Fatalf("%s = %+v, want VERIFIED as text", tc.name, claims)
+			}
+			if claims[0].GateVerified != tc.gate {
+				t.Fatalf("%s GateVerified = %v, want %v (%s)", tc.name, claims[0].GateVerified, tc.gate, claims[0].Reason)
+			}
+			wantSuffix := "; runtime: quote verified; the gate is not machine-verified"
+			if tc.gate {
+				wantSuffix = "; runtime: opt-in flag gate verified"
+			}
+			if !strings.HasSuffix(claims[0].Reason, wantSuffix) {
+				t.Fatalf("%s reason = %q, want suffix %q", tc.name, claims[0].Reason, wantSuffix)
+			}
+		})
+	}
+}
+
+func TestVerifyPrerequisiteAbsenceIsSupporting(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+
+require (
+	example.com/vulnlib v1.0.0
+	github.com/third/tool v1.0.0
+)
+`)
+	writeLeanTriageFile(t, repo, "vendor/modules.txt", `# example.com/vulnlib v1.0.0
+## explicit; go 1.22
+example.com/vulnlib
+# github.com/third/tool v1.0.0
+## explicit; go 1.22
+github.com/third/tool
+`)
+	writeLeanTriageFile(t, repo, "vendor/example.com/vulnlib/vuln.go", "package vuln\n\nfunc Run() {}\n")
+	writeLeanTriageFile(t, repo, "vendor/github.com/third/tool/tool.go", `package tool
+
+import "example.com/vulnlib"
+
+func Use() { vuln.Run() }
+`)
+	writeLeanTriageFile(t, repo, "notes.go", "package product\n\nconst guard = \"example.com/vulnlib/authz\"\n")
+	writeLeanTriageFile(t, repo, "main.go", `package product
+
+import (
+	"flag"
+
+	"github.com/third/tool"
+	"example.com/vulnlib"
+)
+
+var Enable = flag.Bool("feature", false, "")
+
+var _ = tool.Use
+
+func Gate() {
+	if flag.GetBool("feature") {
+		vuln.Run()
+	}
+}
+`)
+	adv := &Advisory{
+		ID:      "CVE-2024-0777",
+		Summary: "The exploit requires `example.com/vulnlib/authz` and `example.com/vulnlib/other`.",
+		Affected: []AffectedPackage{{
+			Ecosystem:   "Go",
+			Package:     "example.com/vulnlib",
+			ImportPaths: []string{"example.com/vulnlib"},
+			Symbols:     []string{"Run"},
+			Intervals:   []VersionInterval{{Introduced: "0", Fixed: "1.2.0"}},
+		}},
+	}
+	env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv}
+	record := func(id string, kind ObservationKind, args map[string]any) Observation {
+		t.Helper()
+		result, hash, err := ExecuteObservation(ctx, env, kind, args)
+		if err != nil {
+			t.Fatalf("ExecuteObservation: %v", err)
+		}
+		return Observation{ID: id, Kind: kind, Args: args, Result: result, Hash: hash}
+	}
+	obs := map[string]Observation{
+		"read":   record("read", KindRead, map[string]any{"path": "main.go", "start": 1, "end": 30}),
+		"run":    record("run", KindSearch, map[string]any{"subject": "Run", "scope": string(ScopeFirstParty)}),
+		"failed": record("failed", KindSearch, map[string]any{"subject": "example.com/vulnlib/authz", "scope": string(ScopeAllGo)}),
+		"absent": record("absent", KindSearch, map[string]any{"subject": "example.com/vulnlib/other", "scope": string(ScopeAllGo)}),
+	}
+	claims := []Claim{
+		{ID: "gate", Role: RoleDecisive, Check: CheckQuote, Subject: "main.go", Quote: `flag.GetBool("feature")`, Observations: []string{"read"}},
+		{ID: "presence", Role: RoleDecisive, Check: CheckOccurrence, Subject: "Run", Scope: ScopeFirstParty, Observations: []string{"run"}},
+		{ID: "failed-token", Role: RoleDecisive, Check: CheckAbsence, Subject: "example.com/vulnlib/authz", Scope: ScopeAllGo, Observations: []string{"failed"}},
+		{ID: "absent-token", Role: RoleDecisive, Check: CheckAbsence, Subject: "example.com/vulnlib/other", Scope: ScopeAllGo, Observations: []string{"absent"}},
+	}
+	got := verifyClaimsForCategory(ctx, env, CategoryRequiresConfiguration, claims, obs)
+	if len(got) != 4 {
+		t.Fatalf("claims = %d", len(got))
+	}
+	if got[0].Status != StatusVerified || !got[0].GateVerified {
+		t.Fatalf("gate = %+v", got[0])
+	}
+	if got[2].Role != RoleDecisive || got[2].Status != StatusRefuted {
+		t.Fatalf("failed R1 claim = role %s status %s (%s), want the submitted decisive role and a fact-level refutation", got[2].Role, got[2].Status, got[2].Reason)
+	}
+	if got[3].Role != RoleDecisive || got[3].Status != StatusVerified {
+		t.Fatalf("absent R1 claim = role %s status %s (%s), want the submitted decisive role and a fact-level verification", got[3].Role, got[3].Status, got[3].Reason)
+	}
+	if res := decide(CategoryRequiresConfiguration, got, adv, nil); !res.Accepted {
+		t.Fatalf("a failed R1 fact vetoed a valid gate and presence: %+v", res)
+	}
+
+	// The same R1 absence is not an import-absence half of
+	// code_not_reachable: policy gives it no form.
+	guarded := verifyClaimsForCategory(ctx, env, CategoryCodeNotReachable, []Claim{got[3]}, obs)
+	if guarded[0].Status != StatusVerified || guarded[0].Role != RoleDecisive {
+		t.Fatalf("code_not_reachable R1 fact = %+v, want its role and measurement unchanged", guarded[0])
+	}
+	res := decide(CategoryCodeNotReachable, guarded, adv, nil)
+	if res.Accepted {
+		t.Fatalf("an R1 absence supplied the import-absence form: %+v", res)
+	}
+	if strings.Contains(strings.Join(res.Reasons, " "), "not named by the advisory") {
+		t.Fatalf("an R1 fact was treated as an unbound ordinary subject: %v", res.Reasons)
+	}
+}
+
+func TestVerifyBoundCannotBeForged(t *testing.T) {
+	env, obs := gateFixture(t, map[string]string{
+		"main.go": "package product\n\nfunc Inside() {}\n",
+	})
+	ctx := context.Background()
+	args := map[string]any{"subject": "func Inside", "scope": string(ScopeFirstParty)}
+	result, hash, err := ExecuteObservation(ctx, env, KindSearch, args)
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	obs["text"] = Observation{ID: "text", Kind: KindSearch, Args: args, Result: result, Hash: hash}
+	var decoded Claim
+	raw := `{"id":"p","statement":"unrelated text occurs","role":"decisive","check":"occurrence","subject":"func Inside","scope":"first_party","observations":["text"],"bound":true,"gate_verified":true}`
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		t.Fatalf("decode claim: %v", err)
+	}
+	if decoded.Bound {
+		t.Fatal("the JSON decoder accepted a model-supplied Bound")
+	}
+	if !decoded.GateVerified {
+		t.Fatal("the test fixture did not decode a model-supplied gate annotation")
+	}
+	got := VerifyClaims(ctx, env, []Claim{decoded}, obs)
+	if got[0].Bound {
+		t.Fatalf("VerifyClaims kept a model-supplied Bound: %+v", got[0])
+	}
+	if got[0].GateVerified {
+		t.Fatalf("VerifyClaims kept a model-supplied gate annotation: %+v", got[0])
+	}
+	if got[0].Status != StatusVerified {
+		t.Fatalf("unrelated occurrence = %s (%s), want verified text", got[0].Status, got[0].Reason)
+	}
+	gate := Claim{ID: "g", Role: RoleDecisive, Status: StatusVerified, Check: CheckQuote, Subject: "main.go"}
+	res := decide(CategoryRequiresConfiguration, []Claim{gate, got[0]}, env.Advisory, nil)
+	if res.Accepted {
+		t.Fatalf("a forged Bound supplied presence: %+v", res)
+	}
+	if !strings.Contains(strings.Join(res.Reasons, " "), "not named by the advisory") {
+		t.Fatalf("reasons = %v, want the binding rejection", res.Reasons)
+	}
+}
+
+// A slash-containing dotted subject (P/child.Run) is a qualified symbol, not
+// an import path. A declaration in advisory source must not bind it, and
+// neither a precise nor a module-level entry may admit it as an import subject.
+func TestVerifySlashDottedSubjectIsNotImportBinding(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	modDir := t.TempDir()
+	writeLeanTriageFile(t, modDir, "pkg/child/child.go", "package child\n\nfunc Run() {}\n")
+	sources := &ModuleSources{
+		Dirs:     map[string]string{"example.com/upstream": modDir},
+		Versions: map[string]string{"example.com/upstream": "v1.0.0"},
+	}
+	subject := "example.com/upstream/pkg/child.Run"
+	advisories := []*Advisory{
+		{Affected: []AffectedPackage{{
+			Ecosystem: "Go",
+			Package:   "example.com/upstream",
+			Symbols:   []string{"Run"},
+		}}},
+		{Affected: []AffectedPackage{{
+			Ecosystem: "Go",
+			Package:   "example.com/upstream",
+		}}},
+	}
+	for _, adv := range advisories {
+		env := Env{Repo: repo, Sources: sources, Advisory: adv}
+		args := map[string]any{"subject": subject, "scope": string(ScopeFirstParty)}
+		result, hash, err := ExecuteObservation(ctx, env, KindSearch, args)
+		if err != nil {
+			t.Fatalf("search: %v", err)
+		}
+		obs := map[string]Observation{
+			"obs": {ID: "obs", Kind: KindSearch, Args: args, Result: result, Hash: hash},
+		}
+		claim := Claim{ID: "c1", Role: RoleDecisive, Check: CheckAbsence, Subject: subject, Scope: ScopeFirstParty, Observations: []string{"obs"}}
+		got := VerifyClaims(ctx, env, []Claim{claim}, obs)
+		if got[0].Bound {
+			t.Fatalf("slash-dotted subject was bound by a declaration: %+v", got[0])
+		}
+		if got[0].Status != StatusVerified {
+			t.Fatalf("slash-dotted absence = %s (%q), want the measured absence", got[0].Status, got[0].Reason)
+		}
+		if isImportSubject(got[0], adv) {
+			t.Fatalf("slash-dotted subject was admitted as an import subject: %+v", adv)
+		}
+	}
 }

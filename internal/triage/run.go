@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,17 +51,18 @@ type evidenceFeedbackEnvelope struct {
 // a conclusion but its claims do not carry it. It names the accepted forms
 // once, briefly, so the model can restate what it already measured.
 const commitInstruction = "Your summary states a conclusion but no decisive claim. " +
-	"If your measurements support one category, answer with that category and the decisive claims in the forms the policy accepts: " +
+	"If your measurements support one category, answer with that category and the claims in the forms the policy accepts; the runtime counts every verified claim, whatever its role. " +
 	"vulnerable — module_version of a present advisory module plus a first-party occurrence of an advisory symbol or import path " +
-	"(or symbol_live with the first-party import, or transitive_import with the first-party use); " +
+	"(or symbol_live with the first-party import, or transitive_import with the first-party use, or generated_code(D) with transitive_import(D), " +
+	"a first-party occurrence of D, and an affected module_version of the module that owns the generator package); " +
 	"code_not_present — absence of an advisory import or package path over all_go/vendor/repo plus module_version want=absent " +
-	"or symbol_absent over that scope; " +
-	"code_not_reachable — absence of an importable advisory import path in first_party/all_go plus symbol_absent in first_party; " +
+	"or symbol_absent over that scope, or the complete release-not-affected form; " +
+	"code_not_reachable — on a vendored snapshot, absence of every advisory import path over all_go, or an importable advisory import path in first_party/all_go plus symbol_absent in first_party; " +
 	"vulnerable also — a verified govulncheck_reachable finding corroborating those lexical forms; code_not_reachable also — a verified govulncheck_unreachable finding " +
 	"(cite the govulncheck observation); " +
-	"requires_configuration / requires_dependency / requires_environment — quote of the gate from a first-party file " +
-	"plus an occurrence or symbol_present of advisory code. " +
-	"Otherwise keep uncertain. Reply with the complete final answer."
+	"requires_configuration / requires_dependency / requires_environment — a verified quote of the blocking condition or control from a first-party file " +
+	"plus an occurrence or symbol_present of advisory code (or a transitive_import with its first-party occurrence). " +
+	"A refuted or unverified decisive claim vetoes the answer. Otherwise keep uncertain. Reply with the complete final answer."
 
 // fallbackMinTime is how much of the case deadline must remain before the
 // second investigator runs.
@@ -75,6 +77,10 @@ type verifiedAnswer struct {
 	Claims        []Claim
 	OpenQuestions []string
 	Policy        PolicyResult
+	// RuntimeObservations are the runtime-synthesized observations cited by
+	// Claims. They travel into the published decision so a reader can resolve
+	// the rt-* citations.
+	RuntimeObservations []Observation
 }
 
 // Run executes one triage case: intake, bounded model session, replay and
@@ -106,14 +112,22 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		}
 	}
 
+	// The request is an ordered identifier list; the report keeps the whole
+	// list and the first requested id in the legacy single-id field. The
+	// loader resolves the list in order, and d.Advisory.ID names the winner.
+	requested := ParseAdvisoryIdentifiers(cfg.Case.CVE)
 	cve := strings.TrimSpace(cfg.Case.CVE)
+	if len(requested) > 0 {
+		cve = requested[0]
+	}
 	repoPath := strings.TrimSpace(cfg.Case.RepoPath)
 	d := &Decision{
 		SchemaVersion: SchemaVersion,
 		Case: CaseInfo{
-			CVE:      cve,
-			RepoPath: repoPath,
-			Commit:   strings.TrimSpace(cfg.Case.Commit),
+			CVE:         cve,
+			Identifiers: requested,
+			RepoPath:    repoPath,
+			Commit:      strings.TrimSpace(cfg.Case.Commit),
 		},
 		Verdict:  VerdictUnknown,
 		Category: CategoryUncertain,
@@ -134,7 +148,7 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		return d, reportErr
 	}
 
-	if cve == "" {
+	if len(requested) == 0 {
 		return fail(fmt.Errorf("triage: CVE is required"))
 	}
 	if repoPath == "" {
@@ -158,7 +172,7 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	adv, err := LoadAdvisory(runCtx, cfg.HTTP, cve, cfg.CacheDir)
+	adv, err := LoadAdvisory(runCtx, cfg.HTTP, cfg.Case.CVE, cfg.CacheDir)
 	if err != nil {
 		return fail(fmt.Errorf("triage: load advisory: %w", err))
 	}
@@ -235,6 +249,10 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		time.Until(deadlineOf(runCtx)) >= govulncheckMinTimeout {
 		applyLazyGovulncheck(runCtx, cfg, &env, adv, res, &pre, &answer, d)
 	}
+	// The runtime closes a complete release proof at the publication
+	// boundary: after every primary, repair, call-graph and fallback
+	// verification, and before the verdict or a fallback is considered.
+	applyReleaseClosure(runCtx, env, adv, res.Observations, &answer)
 	d.setAnswer(answer)
 	d.Usage = res.Usage
 	d.Model.Requested = firstNonEmpty(res.Model.Requested, d.Model.Requested)
@@ -489,7 +507,7 @@ func verifyAnswer(ctx context.Context, env Env, adv *Advisory, final *finalAnswe
 	if strings.TrimSpace(string(category)) == "" {
 		category = CategoryUncertain
 	}
-	claims := VerifyClaims(ctx, env, final.Claims, obs)
+	claims := verifyClaimsForCategory(ctx, env, category, final.Claims, obs)
 	claims = appendSynthesizedTransitiveClaims(ctx, env, adv, claims, obs)
 	claims = appendSynthesizedGovulncheckClaims(ctx, env, adv, claims, obs)
 	return verifiedAnswer{
@@ -502,6 +520,293 @@ func verifyAnswer(ctx context.Context, env Env, adv *Advisory, final *finalAnswe
 	}
 }
 
+// applyReleaseClosure tries the release-not-affected proof after the answer's
+// own verification. It never overrides a failed decisive claim, a verified
+// reachable trace or a technical failure with no verified answer, and it
+// replaces the model's category (including an accepted positive) only when
+// every advisory module is covered by a nonempty, fully verified proof. A
+// partial proof decides nothing and is recorded as one open question.
+func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[string]Observation, answer *verifiedAnswer) {
+	if answer == nil || ctx.Err() != nil || adv == nil || env.Graph == nil || obs == nil {
+		return
+	}
+	// A zero verifiedAnswer is a technical failure, not a proposal: there is
+	// nothing to replace. A valid abstention with no claims is exactly the
+	// case the runtime proof exists for.
+	if !answer.Category.Valid() {
+		return
+	}
+	requirements := releaseProofRequirements(adv, env.Graph)
+	if len(requirements) == 0 {
+		return
+	}
+	if releaseWorkspaceUnmeasured(env.Repo) {
+		// The loader reads vendor/modules.txt or go.mod, not go.work. An
+		// active workspace can replace or exclude modules without either file
+		// showing it, so the selected release is not measured and no release
+		// closure may publish.
+		answer.OpenQuestions = appendOpenQuestion(answer.OpenQuestions,
+			"release closure skipped: the build's module selection is not measured because a go.work workspace is active")
+		return
+	}
+	if hasFailedDecisive(answer.Claims) {
+		return
+	}
+	if completedReleaseProof(*answer) {
+		return
+	}
+	for _, c := range answer.Claims {
+		if c.Status == StatusVerified && c.Check == CheckGovulncheckReachable {
+			return
+		}
+	}
+	modules := make([]string, 0, len(requirements))
+	for module := range requirements {
+		modules = append(modules, module)
+	}
+	sort.Strings(modules)
+
+	// Synthesize only the requirements the model's eligible verified evidence
+	// does not already meet. The eligible set is exactly what decide evaluates:
+	// prose-only prerequisite facts keep their report role but supply no
+	// release fact. A supporting claim that meets a requirement is kept as it
+	// is; the runtime does not promote it just to obtain an unsuffixed basis.
+	eligibleAnswer := dropUnstructuredPrerequisiteClaims(answer.Claims, adv)
+	var candidates []Claim
+	for _, module := range modules {
+		for _, req := range requirements[module] {
+			if releaseRequirementMet(req, eligibleAnswer, env.Graph) {
+				continue
+			}
+			c := req
+			c.ID = runtimeClaimID(append(append([]Claim(nil), answer.Claims...), candidates...), len(candidates)+1)
+			c.Statement = releaseRequirementStatement(req)
+			c.Role = RoleDecisive
+			c.Observations = nil
+			id, ok := releaseMeasurementObservation(ctx, env, obs, c)
+			if !ok {
+				continue
+			}
+			c.Observations = []string{id}
+			candidates = append(candidates, c)
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	evidence := append([]Claim(nil), answer.Claims...)
+	if len(candidates) > 0 {
+		verifiedCandidates := verifyClaimsForCategory(ctx, env, CategoryCodeNotPresent, candidates, obs)
+		if ctx.Err() != nil {
+			return
+		}
+		for _, c := range verifiedCandidates {
+			if c.Status != StatusVerified {
+				continue
+			}
+			if claimDuplicate(c, dropUnstructuredPrerequisiteClaims(evidence, adv)) {
+				continue
+			}
+			evidence = append(evidence, c)
+		}
+	}
+	// Coverage is computed even with no candidates: an uncertain answer may
+	// already carry the complete proof, and an already-covered module beside
+	// an unresolved obligation still needs the partial-coverage question. The
+	// claim set is exactly the one decide evaluates.
+	coverageEvidence := dropUnstructuredPrerequisiteClaims(evidence, adv)
+	covered, uncovered := releaseProofCoverage(requirements, coverageEvidence, env.Graph)
+	if len(covered) == 0 {
+		// Nothing about the advisory's release was established; the model's
+		// outcome stands without a release open question.
+		return
+	}
+	if len(uncovered) > 0 {
+		if ctx.Err() != nil {
+			return
+		}
+		answer.OpenQuestions = appendOpenQuestion(answer.OpenQuestions,
+			"release closure incomplete: the installed release of "+
+				strings.Join(uncovered, ", ")+" is not proven outside the advisory's affected ranges")
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	policy := decide(CategoryCodeNotPresent, evidence, adv, env.Graph)
+	if !policy.Accepted || !basisHasRelease(policy.Basis) {
+		// Publish only when the policy accepted the release form itself, with
+		// the basis (and suffix) the policy computed. Never prepend a basis to
+		// a verdict another form carried.
+		return
+	}
+	answer.Category = CategoryCodeNotPresent
+	answer.Claims = evidence
+	answer.Policy = policy
+	answer.RuntimeObservations = citedRuntimeObservations(obs, evidence)
+	answer.Summary = "[runtime] every advisory module is installed at an unreplaced release " +
+		"outside the advisory's affected ranges (" + strings.Join(covered, ", ") +
+		") and the advisory code is absent from first-party code"
+}
+
+// citedRuntimeObservations returns the runtime-synthesized observations the
+// published claims cite, in stable id order. They are the only observations
+// that no pre-measurement or transcript entry otherwise carries.
+func citedRuntimeObservations(obs map[string]Observation, claims []Claim) []Observation {
+	seen := map[string]bool{}
+	var out []Observation
+	for _, c := range claims {
+		for _, id := range c.Observations {
+			id = strings.TrimSpace(id)
+			if seen[id] || !strings.HasPrefix(id, "rt-") {
+				continue
+			}
+			o, ok := obs[id]
+			if !ok {
+				continue
+			}
+			seen[id] = true
+			out = append(out, o)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// completedReleaseProof reports whether the answer already decided the case
+// through the release-not-affected form. Such an answer keeps exactly its
+// original evidence; the runtime does not add a second proof for it.
+func completedReleaseProof(answer verifiedAnswer) bool {
+	if answer.Category != CategoryCodeNotPresent || !answer.Policy.Accepted {
+		return false
+	}
+	return basisHasRelease(answer.Policy.Basis)
+}
+
+func basisHasRelease(basis []string) bool {
+	for _, b := range basis {
+		if b == "module_version:not_affected" || strings.HasPrefix(b, "module_version:not_affected ") {
+			return true
+		}
+	}
+	return false
+}
+
+// releaseMeasurementObservation returns a replayed observation that measures
+// the requirement or executes and records a fresh one under a collision-free
+// runtime id. A failed measurement is not recorded: the requirement stays
+// uncovered.
+func releaseMeasurementObservation(ctx context.Context, env Env, obs map[string]Observation, c Claim) (string, bool) {
+	if id := replayingSupportID(ctx, env, c, obs); id != "" {
+		return id, true
+	}
+	if ctx.Err() != nil {
+		return "", false
+	}
+	kind, args, ok := releaseObservation(c)
+	if !ok {
+		return "", false
+	}
+	result, hash, err := ExecuteObservation(ctx, env, kind, args)
+	if err != nil || ctx.Err() != nil {
+		return "", false
+	}
+	id := nextRuntimeObservationID(obs)
+	obs[id] = Observation{ID: id, Kind: kind, Args: args, Result: result, Hash: hash}
+	return id, true
+}
+
+// releaseObservation names the measurement primitive behind one requirement.
+func releaseObservation(c Claim) (ObservationKind, map[string]any, bool) {
+	subject := strings.TrimSpace(c.Subject)
+	if subject == "" {
+		return "", nil, false
+	}
+	switch c.Check {
+	case CheckModuleVersion:
+		return KindModules, map[string]any{"path": subject}, true
+	case CheckReleaseCodeMatches:
+		return KindReleaseCheck, map[string]any{"module": subject}, true
+	case CheckSymbolAbsent:
+		return KindSymbols, map[string]any{"subject": subject, "scope": string(c.Scope)}, true
+	case CheckAbsence:
+		return KindSearch, map[string]any{"subject": subject, "scope": string(c.Scope)}, true
+	}
+	return "", nil, false
+}
+
+// releaseRequirementStatement words a synthesized claim so the report reads
+// what the runtime measured.
+func releaseRequirementStatement(c Claim) string {
+	subject := strings.TrimSpace(c.Subject)
+	switch c.Check {
+	case CheckModuleVersion:
+		return fmt.Sprintf("%s is installed at %s, outside the advisory's affected ranges", subject, strings.TrimSpace(c.Want))
+	case CheckReleaseCodeMatches:
+		return fmt.Sprintf("the vendored %s source is byte-identical to the published release", subject)
+	case CheckSymbolAbsent:
+		return fmt.Sprintf("%s is not declared in first-party code", subject)
+	case CheckAbsence:
+		return fmt.Sprintf("%s is absent from first-party code", subject)
+	}
+	return subject
+}
+
+func runtimeClaimID(claims []Claim, index int) string {
+	used := map[string]bool{}
+	for _, c := range claims {
+		if id := strings.TrimSpace(c.ID); id != "" {
+			used[id] = true
+		}
+	}
+	for {
+		id := fmt.Sprintf("rt-c%d", index)
+		if !used[id] {
+			return id
+		}
+		index++
+	}
+}
+
+func nextRuntimeObservationID(obs map[string]Observation) string {
+	for i := 1; ; i++ {
+		id := fmt.Sprintf("rt-%d", i)
+		if _, ok := obs[id]; !ok {
+			return id
+		}
+	}
+}
+
+func appendOpenQuestion(questions []string, question string) []string {
+	for _, q := range questions {
+		if strings.TrimSpace(q) == question {
+			return questions
+		}
+	}
+	return append(questions, question)
+}
+
+// claimDuplicate reports whether the same predicate is already present. It
+// keeps the appended runtime proof free of repeated claims across modules.
+func claimDuplicate(c Claim, claims []Claim) bool {
+	for _, other := range claims {
+		// Only verified evidence can replace a freshly verified measurement.
+		// A failed supporting claim must not discard independent proof.
+		if other.Status != StatusVerified {
+			continue
+		}
+		if other.Check != c.Check ||
+			strings.TrimSpace(other.Subject) != strings.TrimSpace(c.Subject) ||
+			other.Scope != c.Scope ||
+			!versionEqual(other.Want, c.Want) ||
+			other.Quote != c.Quote {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // appendSynthesizedTransitiveClaims turns a verified first-party occurrence of
 // a vendored dependency path into the third evidence form the policy accepts:
 // when that dependency's own source imports an advisory package, the product
@@ -510,7 +815,10 @@ func verifyAnswer(ctx context.Context, env Env, adv *Advisory, final *finalAnswe
 func appendSynthesizedTransitiveClaims(ctx context.Context, env Env, adv *Advisory, claims []Claim, obs map[string]Observation) []Claim {
 	seen := map[string]bool{}
 	for _, c := range claims {
-		if isDecisive(c) && c.Check == CheckTransitiveImport {
+		// Only a verified transitive claim suppresses synthesis. An
+		// unverified or refuted supporting claim is not evidence against the
+		// independently measurable dependency edge.
+		if c.Status == StatusVerified && c.Check == CheckTransitiveImport {
 			if subject := strings.TrimSpace(c.Subject); subject != "" {
 				seen[subject] = true
 			}
@@ -577,7 +885,7 @@ func appendSynthesizedGovulncheckClaims(ctx context.Context, env Env, adv *Advis
 	}
 	covered := map[string]bool{}
 	for _, c := range claims {
-		if !isDecisive(c) || c.Status != StatusVerified {
+		if c.Status != StatusVerified {
 			continue
 		}
 		if c.Check != CheckGovulncheckReachable && c.Check != CheckGovulncheckUnreachable {
@@ -740,7 +1048,13 @@ func runFallbackInvestigators(ctx context.Context, cfg Config, env Env, adv *Adv
 		}
 		model := firstNonEmpty(out.result.Model.Requested, cfg.Fallbacks[i].Model, "unknown")
 		d.setAnswer(out.answer)
-		d.Summary = "[fallback " + model + "] " + out.answer.Summary
+		if strings.HasPrefix(out.answer.Summary, "[runtime] ") {
+			// A runtime decision keeps its marker; the fallback identity is
+			// recorded in d.Model and d.Fallbacks.
+			d.Summary = out.answer.Summary
+		} else {
+			d.Summary = "[fallback " + model + "] " + out.answer.Summary
+		}
 		d.Model = out.result.Model
 		d.Verdict = out.result.Verdict
 		logf(cfg, "triage: fallback %s decided %s", model, out.result.Category)
@@ -781,6 +1095,7 @@ func investigateFallback(ctx context.Context, cfg Config, env Env, adv *Advisory
 	if warn != "" {
 		out.result.Error = appendDecisionError(out.result.Error, warn)
 	}
+	applyReleaseClosure(fbCtx, env, adv, res.Observations, &answer)
 	if fbCtx.Err() != nil {
 		answer.Policy = PolicyResult{Reasons: []string{"deadline exceeded"}}
 		out.result.Error = appendDecisionError(out.result.Error, "deadline exceeded")
@@ -846,6 +1161,7 @@ func (d *Decision) setAnswer(a verifiedAnswer) {
 	d.Claims = a.Claims
 	d.OpenQuestions = a.OpenQuestions
 	d.Policy = a.Policy
+	d.RuntimeObservations = a.RuntimeObservations
 }
 
 // appendDecisionError adds a failure to the decision error without dropping an

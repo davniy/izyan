@@ -3,6 +3,8 @@ package triage
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -70,82 +72,105 @@ func TestPreMeasureBuildsCitableView(t *testing.T) {
 	obs, scan := PreMeasure(context.Background(), env, adv, GovulncheckConfig{Mode: GovulncheckModeAlways}, nil)
 	env.GovulncheckScan = scan
 
-	wantKinds := []ObservationKind{
-		KindGovulncheck,
-		KindModules, KindFixCheck,
-		KindSearch, KindSearch, KindSearch,
-		KindSymbols, KindSearch, KindSearch, KindSearch, KindSearch,
-		KindSymbols, KindSearch, KindSearch, KindSearch, KindSearch,
+	if len(obs) != 17 {
+		t.Fatalf("observations = %d, want 17: %+v", len(obs), obs)
 	}
-	if len(obs) != len(wantKinds) {
-		t.Fatalf("observations = %d, want %d: %+v", len(obs), len(wantKinds), obs)
+	for i, o := range obs {
+		if o.ID != fmt.Sprintf("pre-%d", i+1) {
+			t.Fatalf("observation %d id = %q", i, o.ID)
+		}
+		if o.Error != "" {
+			t.Fatalf("observation %s errored: %s", o.ID, o.Error)
+		}
 	}
-	for i, want := range wantKinds {
-		if obs[i].ID != fmt.Sprintf("pre-%d", i+1) {
-			t.Fatalf("observation %d id = %q", i, obs[i].ID)
-		}
-		if obs[i].Kind != want {
-			t.Fatalf("observation %s kind = %s, want %s", obs[i].ID, obs[i].Kind, want)
-		}
-		if obs[i].Error != "" {
-			t.Fatalf("observation %s errored: %s", obs[i].ID, obs[i].Error)
-		}
+	if obs[0].Kind != KindGovulncheck {
+		t.Fatalf("first observation kind = %s, want govulncheck", obs[0].Kind)
 	}
 	if !strings.HasPrefix(obs[0].Result, "govulncheck status=") {
 		t.Fatalf("first observation is not the govulncheck scan: %s", obs[0].Result)
 	}
 
-	// modules first, then the fixed-release comparison, then the import-path
-	// searches, then the symbols.
-	if got := obs[1].Args["path"]; got != "example.com/vulnlib" {
-		t.Fatalf("modules path = %v", got)
+	indexOf := func(match func(Observation) bool) int {
+		t.Helper()
+		for i, o := range obs {
+			if match(o) {
+				return i
+			}
+		}
+		return -1
 	}
-	if got := obs[2].Args["module"]; got != "example.com/vulnlib" {
-		t.Fatalf("fixcheck module = %v", got)
-	}
-	if !strings.Contains(obs[2].Result, "status=unknown") {
-		t.Fatalf("fixcheck without a fixed source should be unknown: %s", obs[2].Result)
-	}
-	for _, i := range []int{3, 4, 5} {
-		if got := obs[i].Args["subject"]; got != "example.com/vulnlib" {
-			t.Fatalf("import search %s subject = %v", obs[i].ID, got)
+	modules := indexOf(func(o Observation) bool { return o.Kind == KindModules && o.Args["path"] == "example.com/vulnlib" })
+	comparison := indexOf(func(o Observation) bool { return o.Kind == KindFixCheck && o.Args["module"] == "example.com/vulnlib" })
+	reachingRead := indexOf(func(o Observation) bool { return o.Kind == KindRead })
+	importFirst := indexOf(func(o Observation) bool {
+		return o.Kind == KindSearch && o.Args["subject"] == "example.com/vulnlib" && o.Args["scope"] == string(ScopeFirstParty)
+	})
+	importAllGo := indexOf(func(o Observation) bool {
+		return o.Kind == KindSearch && o.Args["subject"] == "example.com/vulnlib" && o.Args["scope"] == string(ScopeAllGo)
+	})
+	importVendor := indexOf(func(o Observation) bool {
+		return o.Kind == KindSearch && o.Args["subject"] == "example.com/vulnlib" && o.Args["scope"] == string(ScopeVendor)
+	})
+	runSymbols := indexOf(func(o Observation) bool { return o.Kind == KindSymbols && o.Args["subject"] == "Run" })
+	execSymbols := indexOf(func(o Observation) bool { return o.Kind == KindSymbols && o.Args["subject"] == "Exec" })
+	for name, index := range map[string]int{
+		"modules": modules, "fixcheck": comparison, "reaching read": reachingRead,
+		"first_party import search": importFirst, "all_go import search": importAllGo,
+		"vendor import search": importVendor, "Run symbols": runSymbols, "Exec symbols": execSymbols,
+	} {
+		if index < 0 {
+			t.Fatalf("missing %s in %+v", name, obs)
 		}
 	}
-	if got, want := obs[3].Args["scope"], string(ScopeFirstParty); got != want {
-		t.Fatalf("first import search scope = %v, want %s", got, want)
+	if !(modules < comparison && comparison < reachingRead && reachingRead < importFirst &&
+		importFirst < importAllGo && importAllGo < importVendor &&
+		importVendor < runSymbols && runSymbols < execSymbols) {
+		t.Fatalf("seed order modules=%d comparison=%d read=%d imports=(%d,%d,%d) symbols=(%d,%d)",
+			modules, comparison, reachingRead, importFirst, importAllGo, importVendor, runSymbols, execSymbols)
 	}
-	if got, want := obs[4].Args["scope"], string(ScopeAllGo); got != want {
-		t.Fatalf("all_go import search scope = %v, want %s", got, want)
+
+	// modules first, then the fixed-release comparison, then the reaching-site
+	// read, then the import-path searches, then the symbols.
+	if got := obs[modules].Args["path"]; got != "example.com/vulnlib" {
+		t.Fatalf("modules path = %v", got)
 	}
-	if got, want := obs[5].Args["scope"], string(ScopeVendor); got != want {
-		t.Fatalf("vendor import search scope = %v, want %s", got, want)
+	if !strings.Contains(obs[comparison].Result, "status=unknown") {
+		t.Fatalf("fixcheck without a fixed source should be unknown: %s", obs[comparison].Result)
 	}
-	if got := obs[6].Args["subject"]; got != "Run" {
-		t.Fatalf("first symbol = %v", got)
+	if got := obs[reachingRead].Args["path"]; got != "main.go" {
+		t.Fatalf("reaching read path = %v, want main.go", got)
 	}
-	if got, want := obs[6].Args["scope"], "module:example.com/vulnlib"; got != want {
+	if got, want := obs[reachingRead].Args["start"], 5; got != want {
+		t.Fatalf("reaching read start = %v, want %d (the declaration, because the call is inside the lookback)", got, want)
+	}
+	if got, want := obs[reachingRead].Args["end"], 7; got != want {
+		t.Fatalf("reaching read end = %v, want %d (the function end)", got, want)
+	}
+	if result := obs[reachingRead].Result; !strings.Contains(result, `vulnlib.Run("x")`) {
+		t.Fatalf("reaching read missed the call site: %s", result)
+	}
+	if got, want := obs[runSymbols].Args["scope"], "module:example.com/vulnlib"; got != want {
 		t.Fatalf("first symbol scope = %v, want %s (module source is readable)", got, want)
 	}
-	if !strings.Contains(obs[6].Result, "decls=1") {
-		t.Fatalf("symbols result did not declare Run: %s", obs[6].Result)
+	if !strings.Contains(obs[runSymbols].Result, "decls=1") {
+		t.Fatalf("symbols result did not declare Run: %s", obs[runSymbols].Result)
 	}
-	if got := obs[7].Args["subject"]; got != "Run(" {
-		t.Fatalf("call-site search subject = %v, want Run(", got)
+	callSite := obs[runSymbols+1]
+	if callSite.Kind != KindSearch || callSite.Args["subject"] != "Run(" ||
+		callSite.Args["scope"] != "module:example.com/vulnlib" {
+		t.Fatalf("call-site search = %s %v, want search Run( in the module scope", callSite.Kind, callSite.Args)
 	}
-	if got, want := obs[7].Args["scope"], "module:example.com/vulnlib"; got != want {
-		t.Fatalf("call-site search scope = %v, want %s", got, want)
+	if !strings.Contains(callSite.Result, "mod:example.com/vulnlib@v1.0.0/") {
+		t.Fatalf("call-site search used the wrong prefix: %s", callSite.Result)
 	}
-	if !strings.Contains(obs[7].Result, "mod:example.com/vulnlib@v1.0.0/") {
-		t.Fatalf("call-site search used the wrong prefix: %s", obs[7].Result)
+	if !strings.Contains(obs[runSymbols+2].Result, "main.go") {
+		t.Fatalf("first-party Run search missed the call site: %s", obs[runSymbols+2].Result)
 	}
-	if !strings.Contains(obs[8].Result, "main.go") {
-		t.Fatalf("first-party Run search missed the call site: %s", obs[8].Result)
+	if !strings.Contains(obs[runSymbols+4].Result, "mod:example.com/vulnlib@v1.0.0/") {
+		t.Fatalf("module Run search used the wrong prefix: %s", obs[runSymbols+4].Result)
 	}
-	if !strings.Contains(obs[10].Result, "mod:example.com/vulnlib@v1.0.0/") {
-		t.Fatalf("module Run search used the wrong prefix: %s", obs[10].Result)
-	}
-	if !strings.Contains(obs[1].Result, "affected") {
-		t.Fatalf("modules result lost the advisory status: %s", obs[1].Result)
+	if !strings.Contains(obs[modules].Result, "affected") {
+		t.Fatalf("modules result lost the advisory status: %s", obs[modules].Result)
 	}
 
 	for _, o := range obs {
@@ -535,6 +560,353 @@ example.com/rel/vuln
 		}
 		if releaseChecks != preMeasureMaxFixChecks {
 			t.Fatalf("releasechecks = %d, want the comparison cap %d", releaseChecks, preMeasureMaxFixChecks)
+		}
+	})
+}
+
+func TestPreMeasureGenerated(t *testing.T) {
+	t.Run("eligible wrappers seed generated observations and their occurrence", func(t *testing.T) {
+		f := newGeneratedFixture(t)
+		writeLeanTriageFile(t, f.repo, "vendor/example.com/gen/wrapper/other/other.go", `package other
+
+import _ "example.com/gen/plugin/emit"
+`)
+		writeLeanTriageFile(t, f.repo, "tools/gen2/main.go", `package main
+
+import "example.com/gen/wrapper/other"
+
+func main() {
+	_ = other.Name
+}
+`)
+		writeLeanTriageFile(t, f.repo, "pkg/generated2.go", "// Code generated by gen2. DO NOT EDIT.\n\npackage pkg\n\nfunc decode2() {\n\t"+generatedPrefixLine+"\n\t}\n}\n")
+		obs, _ := PreMeasure(context.Background(), f.env, f.adv, GovulncheckConfig{Mode: GovulncheckModeOff}, nil)
+		if len(obs) > preMeasureMaxObservations {
+			t.Fatalf("observations = %d, want <= %d", len(obs), preMeasureMaxObservations)
+		}
+		var generated []Observation
+		searchCount := 0
+		generatedIndex := -1
+		bulkIndex := -1
+		for i, o := range obs {
+			if o.Kind == KindGenerated {
+				generated = append(generated, o)
+				if generatedIndex < 0 {
+					generatedIndex = i
+				}
+			}
+			if o.Kind == KindSearch && o.Args["subject"] == f.dependency && o.Args["scope"] == string(ScopeFirstParty) {
+				searchCount++
+			}
+			if o.Kind == KindSearch && o.Args["subject"] == f.advisoryPath && o.Args["scope"] == string(ScopeFirstParty) && bulkIndex < 0 {
+				bulkIndex = i
+			}
+		}
+		if len(generated) != 2 {
+			t.Fatalf("generated observations = %d, want 2: %+v", len(generated), generated)
+		}
+		wantDeps := []string{f.dependency, "example.com/gen/wrapper/other"}
+		for i, o := range generated {
+			if got := o.Args["dependency"]; got != wantDeps[i] {
+				t.Fatalf("generated %d dependency = %v, want %s", i, got, wantDeps[i])
+			}
+			if !strings.Contains(o.Result, "status=pre_fix") {
+				t.Fatalf("generated %d result = %q", i, o.Result)
+			}
+		}
+		if searchCount != 1 {
+			t.Fatalf("companion first-party search of D = %d, want once (under the bulk scan's dedupe)", searchCount)
+		}
+		if generatedIndex < 0 || bulkIndex < 0 || generatedIndex > bulkIndex {
+			t.Fatalf("generated seeds must precede the bulk import scans: generated=%d bulk=%d", generatedIndex, bulkIndex)
+		}
+	})
+
+	t.Run("search dedupe across companion and bulk imports", func(t *testing.T) {
+		specs := preMeasureSpecs([]preMeasurePackage{{
+			imports: []string{"example.com/gen/wrapper/command"},
+		}}, nil, nil, []string{"example.com/gen/wrapper/command"})
+		searches := 0
+		generated := -1
+		companion := -1
+		for i, spec := range specs {
+			if spec.kind == KindGenerated {
+				generated = i
+			}
+			if spec.kind == KindSearch && spec.args["subject"] == "example.com/gen/wrapper/command" && spec.args["scope"] == string(ScopeFirstParty) {
+				searches++
+				if companion < 0 {
+					companion = i
+				}
+			}
+		}
+		if searches != 1 {
+			t.Fatalf("first-party searches = %d, want one: %+v", searches, specs)
+		}
+		if generated < 0 || companion != generated+1 {
+			t.Fatalf("companion search is not paired after the generated seed: %+v", specs)
+		}
+	})
+
+	t.Run("two-hop and importable paths are not triggers", func(t *testing.T) {
+		f := newGeneratedFixture(t)
+		// D2 imports D, and first-party code imports D2: a two-hop chain is
+		// not a generator trigger.
+		writeLeanTriageFile(t, f.repo, "vendor/example.com/gen/wrapper/outer/outer.go", `package outer
+
+import _ "example.com/gen/wrapper/command"
+`)
+		writeLeanTriageFile(t, f.repo, "tools/gen/main.go", `package main
+
+import "example.com/gen/wrapper/outer"
+
+func main() {
+	_ = outer.Name
+}
+`)
+		obs, _ := PreMeasure(context.Background(), f.env, f.adv, GovulncheckConfig{Mode: GovulncheckModeOff}, nil)
+		for _, o := range obs {
+			if o.Kind == KindGenerated {
+				t.Fatalf("two-hop wrapper seeded generated: %+v", o)
+			}
+		}
+
+		// The same direct edge with an importable advisory path is not a
+		// generator trigger either.
+		f = newGeneratedFixture(t)
+		f.adv.Affected[0].ImportPaths = []string{f.module + "/pkg/emit"}
+		f.env.Advisory = f.adv
+		writeLeanTriageFile(t, f.repo, "vendor/example.com/gen/wrapper/command/command.go", `package command
+
+import _ "example.com/gen/pkg/emit"
+`)
+		obs, _ = PreMeasure(context.Background(), f.env, f.adv, GovulncheckConfig{Mode: GovulncheckModeOff}, nil)
+		for _, o := range obs {
+			if o.Kind == KindGenerated {
+				t.Fatalf("importable advisory path seeded generated: %+v", o)
+			}
+		}
+	})
+
+	t.Run("no first-party import seeds nothing", func(t *testing.T) {
+		f := newGeneratedFixture(t)
+		if err := os.RemoveAll(filepath.Join(f.repo, "tools")); err != nil {
+			t.Fatal(err)
+		}
+		obs, _ := PreMeasure(context.Background(), f.env, f.adv, GovulncheckConfig{Mode: GovulncheckModeOff}, nil)
+		for _, o := range obs {
+			if o.Kind == KindGenerated {
+				t.Fatalf("unused wrapper seeded generated: %+v", o)
+			}
+		}
+	})
+}
+
+func TestPreMeasureReachingBudget(t *testing.T) {
+	t.Run("read extents and caps", func(t *testing.T) {
+		sites := []reachingSite{
+			{path: "b.go", declLine: 100, endLine: 300, depth: 0, callLines: []int{120}},
+			{path: "a.go", declLine: 10, endLine: 40, depth: 0, callLines: []int{12}},
+			{path: "c.go", declLine: 5, endLine: 500, depth: 0, callLines: []int{200}},
+			{path: "d.go", declLine: 1, endLine: 10, depth: 0, callLines: []int{2}},
+			{path: "e.go", declLine: 1, endLine: 10, depth: 1, callLines: []int{2}},
+			{path: "f.go", declLine: 1, endLine: 10, depth: 1, callLines: []int{3}},
+			{path: "g.go", declLine: 1, endLine: 10, depth: 1, callLines: []int{4}},
+			{path: "h.go", declLine: 1, endLine: 10, depth: 1, callLines: []int{5}},
+			{path: "i.go", declLine: 1, endLine: 10, depth: 2, callLines: []int{6}},
+			{path: "a.go", declLine: 10, endLine: 40, depth: 1, callLines: []int{12}},
+		}
+		specs := reachingReadSpecs(sites)
+		if len(specs) != preMeasureMaxReachingReads {
+			t.Fatalf("reads = %d, want %d: %+v", len(specs), preMeasureMaxReachingReads, specs)
+		}
+		want := []struct {
+			path       string
+			start, end int
+		}{
+			{"a.go", 10, 40},   // the declaration bounds the lookback and the end
+			{"b.go", 100, 179}, // the lookback starts at the declaration, 80 lines
+			{"c.go", 175, 254}, // the call starts the lookback, 80 lines
+			{"e.go", 1, 10},
+			{"f.go", 1, 10},
+			{"g.go", 1, 10},
+		}
+		for i, expected := range want {
+			spec := specs[i]
+			if spec.kind != KindRead {
+				t.Fatalf("read %d kind = %s, want read", i, spec.kind)
+			}
+			if len(spec.args) != 3 {
+				t.Fatalf("read %d args = %v, want only path/start/end", i, spec.args)
+			}
+			if spec.args["path"] != expected.path || spec.args["start"] != expected.start || spec.args["end"] != expected.end {
+				t.Fatalf("read %d args = %v, want %s:%d-%d", i, spec.args, expected.path, expected.start, expected.end)
+			}
+		}
+		for _, spec := range specs {
+			start, _ := spec.args["start"].(int)
+			end, _ := spec.args["end"].(int)
+			if end < start || end-start+1 > reachingReadMaxLines {
+				t.Fatalf("read %v spans %d lines, want <= %d", spec.args, end-start+1, reachingReadMaxLines)
+			}
+		}
+		if got := reachingReadSpecs([]reachingSite{{path: "frame.go", declLine: 1, endLine: 2, depth: 1}}); got != nil {
+			t.Fatalf("reads without a root = %+v, want none", got)
+		}
+		if got := reachingReadSpecs(nil); got != nil {
+			t.Fatalf("reads without sites = %+v, want none", got)
+		}
+	})
+
+	t.Run("seed order and caps in PreMeasure", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+
+require example.com/vulnlib v1.0.0
+`)
+		writeLeanTriageFile(t, repo, "vendor/modules.txt", `# example.com/vulnlib v1.0.0
+## explicit; go 1.22
+example.com/vulnlib
+`)
+		writeLeanTriageFile(t, repo, "vendor/example.com/vulnlib/vuln.go", `package vuln
+
+func Run(s string) { _ = s }
+`)
+		writeLeanTriageFile(t, repo, "a/one.go", `package a
+
+import "example.com/vulnlib"
+
+func RootA() {
+	for i := 0; i < 3; i++ {
+		_ = i
+	}
+	vuln.Run("a")
+}
+
+func CallA() {
+	RootA()
+}
+`)
+		for _, tc := range []struct{ dir, pkg, root string }{
+			{"b", "b", "RootB"},
+			{"c", "c", "RootC"},
+			{"d", "d", "RootD"},
+		} {
+			writeLeanTriageFile(t, repo, tc.dir+"/file.go", `package `+tc.pkg+`
+
+import "example.com/vulnlib"
+
+func `+tc.root+`() {
+	vuln.Run("`+tc.pkg+`")
+}
+
+func Call`+tc.pkg+`() {
+	`+tc.root+`()
+}
+`)
+		}
+		adv := &Advisory{
+			ID:      "CVE-2024-0002",
+			Summary: "The path is only protected by `example.com/mechanism/authz`.",
+			Details: "Requires `example.com/mechanism/authz` and `example.com/mechanism/audit`.",
+			Affected: []AffectedPackage{{
+				Ecosystem:   "Go",
+				Package:     "example.com/vulnlib",
+				ImportPaths: []string{"example.com/vulnlib"},
+				Symbols:     []string{"Run"},
+				Intervals:   []VersionInterval{{Introduced: "0", Fixed: "1.2.0"}},
+			}},
+		}
+		env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv}
+		obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{Mode: GovulncheckModeOff}, nil)
+
+		if len(obs) > preMeasureMaxObservations {
+			t.Fatalf("observations = %d, want <= %d", len(obs), preMeasureMaxObservations)
+		}
+		if len(obs) < 6 || obs[0].Kind != KindModules || obs[0].Args["path"] != "example.com/vulnlib" {
+			t.Fatalf("seed does not open with modules: %+v", obs)
+		}
+		wantTokens := []string{"example.com/mechanism/authz", "example.com/mechanism/audit"}
+		for i, token := range wantTokens {
+			fp := obs[1+2*i]
+			all := obs[2+2*i]
+			if fp.Kind != KindSearch || fp.Args["subject"] != token || fp.Args["scope"] != string(ScopeFirstParty) {
+				t.Fatalf("prerequisite %d first search = %s %v, want search %s first_party", i, fp.Kind, fp.Args, token)
+			}
+			if all.Kind != KindSearch || all.Args["subject"] != token || all.Args["scope"] != string(ScopeAllGo) {
+				t.Fatalf("prerequisite %d second search = %s %v, want search %s all_go", i, all.Kind, all.Args, token)
+			}
+		}
+		comparison := obs[1+2*len(wantTokens)]
+		if comparison.Kind != KindFixCheck || comparison.Args["module"] != "example.com/vulnlib" {
+			t.Fatalf("comparison after prerequisites = %s %v, want fixcheck of the advisory module", comparison.Kind, comparison.Args)
+		}
+
+		var reads []Observation
+		for _, o := range obs {
+			if o.Kind == KindRead {
+				reads = append(reads, o)
+			}
+		}
+		if len(reads) != preMeasureMaxReachingReads {
+			t.Fatalf("reaching reads = %d, want %d: %+v", len(reads), preMeasureMaxReachingReads, reads)
+		}
+		for i, wantPath := range []string{"a/one.go", "b/file.go", "c/file.go", "a/one.go", "b/file.go", "c/file.go"} {
+			if got := reads[i].Args["path"]; got != wantPath {
+				t.Fatalf("read %d path = %v, want %s (three selected roots first, then breadth-first frames)", i, got, wantPath)
+			}
+			if len(reads[i].Args) != 3 {
+				t.Fatalf("read %d args = %v, want only path/start/end", i, reads[i].Args)
+			}
+		}
+		if got, want := reads[0].Args["start"], 5; got != want {
+			t.Fatalf("RootA read start = %v, want %d (the declaration)", got, want)
+		}
+		if got, want := reads[0].Args["end"], 10; got != want {
+			t.Fatalf("RootA read end = %v, want %d (the function end)", got, want)
+		}
+		if got, want := reads[3].Args["start"], 12; got != want {
+			t.Fatalf("CallA read start = %v, want %d (the declaration)", got, want)
+		}
+		if got, want := reads[3].Args["end"], 14; got != want {
+			t.Fatalf("CallA read end = %v, want %d (the function end)", got, want)
+		}
+		for _, read := range reads {
+			if strings.Contains(fmt.Sprint(read.Args["path"]), "d/") {
+				t.Fatalf("a fourth root was read: %+v", read)
+			}
+		}
+		symbols := 0
+		for _, o := range obs {
+			if o.Kind == KindSymbols && o.Args["subject"] == "Run" {
+				symbols++
+			}
+		}
+		if symbols != 1 {
+			t.Fatalf("symbol measurements = %d, want the existing Run measurement kept", symbols)
+		}
+	})
+
+	t.Run("prerequisites open the lexical work without modules", func(t *testing.T) {
+		repo := t.TempDir()
+		adv := &Advisory{
+			Summary: "The gate is `example.com/mechanism/authz`.",
+			Affected: []AffectedPackage{{
+				Ecosystem: "Go",
+				Package:   "example.com/missing",
+			}},
+		}
+		obs, _ := PreMeasure(context.Background(), Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv}, adv, GovulncheckConfig{Mode: GovulncheckModeOff}, nil)
+		if len(obs) < 2 {
+			t.Fatalf("observations = %+v, want the prerequisite searches", obs)
+		}
+		for i, scope := range []Scope{ScopeFirstParty, ScopeAllGo} {
+			o := obs[i]
+			if o.Kind != KindSearch || o.Args["subject"] != "example.com/mechanism/authz" || o.Args["scope"] != string(scope) {
+				t.Fatalf("search %d = %s %v, want the prerequisite over %s first", i, o.Kind, o.Args, scope)
+			}
 		}
 	})
 }

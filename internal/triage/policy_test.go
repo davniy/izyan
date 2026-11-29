@@ -21,6 +21,12 @@ func claimOn(id string, role ClaimRole, status VerifyStatus, check CheckKind, sc
 	return c
 }
 
+// vendoredFormAGraph is the measured state form (a) needs: on a vendored
+// snapshot all_go covers the build closure.
+func vendoredFormAGraph() *ModuleGraph {
+	return &ModuleGraph{MainPath: "example.com/product", Source: "vendor", Vendored: true}
+}
+
 func policyAdvisory() *Advisory {
 	return &Advisory{Affected: []AffectedPackage{{
 		Ecosystem:   "Go",
@@ -47,6 +53,7 @@ func TestPolicyTable(t *testing.T) {
 	occurrence := claimOn("c1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "ServeAgent")
 	symbol := claimOn("c1", RoleDecisive, StatusVerified, CheckSymbolPresent, ScopeFirstParty, "ServeAgent")
 	quote := claimOn("c2", RoleDecisive, StatusVerified, CheckQuote, "", "internal/server.go")
+	gateQuote := quote
 	module := claimOn("c3", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
 	module.Want = "v1.0.0"
 	absentModule := module
@@ -91,10 +98,10 @@ func TestPolicyTable(t *testing.T) {
 			reason:   "unknown category",
 		},
 		{
-			name:     "no decisive claims",
+			name:     "supporting quote satisfies the form",
 			category: CategoryFalsePositive,
 			claims:   []Claim{claimOn("c1", RoleSupporting, StatusVerified, CheckQuote, "", "main.go")},
-			reason:   "no decisive claims",
+			accepted: true,
 		},
 		{
 			name:     "decisive refuted vetoes verified evidence",
@@ -228,11 +235,11 @@ func TestPolicyTable(t *testing.T) {
 			accepted: true,
 		},
 		{
-			name:     "code not reachable import absent from all_go alone",
+			name:     "code not reachable all_go absence needs a vendored snapshot",
 			category: CategoryCodeNotReachable,
 			claims:   []Claim{claimOn("i5", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib/agent")},
 			adv:      adv,
-			accepted: true,
+			reason:   "needs a vendored snapshot",
 		},
 		{
 			name:     "code not reachable import absent from first_party alone",
@@ -265,26 +272,32 @@ func TestPolicyTable(t *testing.T) {
 		{
 			name:     "requires configuration gate and code",
 			category: CategoryRequiresConfiguration,
-			claims:   []Claim{quote, occurrence},
+			claims:   []Claim{gateQuote, occurrence},
 			accepted: true,
 		},
 		{
 			name:     "requires configuration transitive presence",
 			category: CategoryRequiresConfiguration,
-			claims:   []Claim{quote, transitiveImport, transitiveUse},
+			claims:   []Claim{gateQuote, transitiveImport, transitiveUse},
 			adv:      adv,
 			accepted: true,
 		},
 		{
 			name:     "requires dependency needs code presence",
 			category: CategoryRequiresDependency,
-			claims:   []Claim{quote},
+			claims:   []Claim{gateQuote},
 			reason:   "occurrence or symbol_present",
 		},
 		{
 			name:     "requires environment symbol presence",
 			category: CategoryRequiresEnvironment,
-			claims:   []Claim{quote, symbol},
+			claims:   []Claim{gateQuote, symbol},
+			accepted: true,
+		},
+		{
+			name:     "requires configuration admits a verified quote with presence",
+			category: CategoryRequiresConfiguration,
+			claims:   []Claim{quote, occurrence},
 			accepted: true,
 		},
 		{
@@ -651,6 +664,81 @@ func TestDecideVulnerableTransitiveForm(t *testing.T) {
 	}
 }
 
+func TestDecideGeneratedCode(t *testing.T) {
+	adv := policyAdvisory()
+	adv.Affected = append(adv.Affected, AffectedPackage{
+		Ecosystem: "Go", Package: "example.com/otherlib",
+		Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.2.0"}},
+	})
+	module := claimOn("m1", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
+	module.Want = "v1.0.0"
+	module.VersionStatus = VersionAffected
+	otherModule := claimOn("m2", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/otherlib")
+	otherModule.Want = "v1.0.0"
+	otherModule.VersionStatus = VersionAffected
+	dependency := "github.com/gogo/protobuf/vanity/command"
+	transitive := claimOn("t1", RoleDecisive, StatusVerified, CheckTransitiveImport, Scope(moduleScopePrefix+"github.com/gogo/protobuf"), dependency)
+	used := claimOn("u1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, dependency)
+	generated := claimOn("g1", RoleDecisive, StatusVerified, CheckGeneratedCode, "", dependency)
+	generated.generatedModules = []string{"example.com/vulnlib"}
+
+	got := decide(CategoryVulnerable, []Claim{module, transitive, used, generated}, adv, nil)
+	if !got.Accepted {
+		t.Fatalf("generated form rejected: %+v", got)
+	}
+	basis := strings.Join(got.Basis, ",")
+	if !strings.Contains(basis, "generated_code") || strings.Contains(basis, "lexical:transitive_import") {
+		t.Fatalf("basis = %q, want generated_code without the transitive basis", basis)
+	}
+
+	// An affected module_version for a different advisory module must not
+	// pair with the generated claim: the matched generator module is the
+	// measured one.
+	got = decide(CategoryVulnerable, []Claim{otherModule, transitive, used, generated}, adv, nil)
+	if got.Accepted {
+		t.Fatalf("wrong-but-affected module carried the generated form: %+v", got)
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "generated_code form") {
+		t.Fatalf("reasons = %v, want the generated-form rejection", got.Reasons)
+	}
+
+	// A supporting generated claim does not select the quartet: the
+	// independent transitive form still decides.
+	supporting := generated
+	supporting.Role = RoleSupporting
+	got = decide(CategoryVulnerable, []Claim{module, transitive, used, supporting}, adv, nil)
+	if !got.Accepted || !strings.Contains(strings.Join(got.Basis, ","), "lexical:transitive_import") {
+		t.Fatalf("supporting generated claim suppressed the transitive form: %+v", got)
+	}
+
+	// A transitive_import for another dependency must not stand in for the
+	// generated claim's D.
+	otherDependency := "example.org/other/wrapper"
+	otherTransitive := claimOn("t2", RoleDecisive, StatusVerified, CheckTransitiveImport, Scope(moduleScopePrefix+"example.org/other"), otherDependency)
+	otherUsed := claimOn("u2", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, otherDependency)
+	got = decide(CategoryVulnerable, []Claim{module, otherTransitive, otherUsed, generated}, adv, nil)
+	if got.Accepted {
+		t.Fatalf("mismatched dependency carried the generated form: %+v", got)
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "generated_code form") {
+		t.Fatalf("reasons = %v, want the generated-form rejection", got.Reasons)
+	}
+
+	// A complete negative form must reject a decisive generated_code rather
+	// than absorb it as supporting evidence.
+	fixed := claimOn("f1", RoleDecisive, StatusVerified, CheckFixedCodePresent, Scope(moduleScopePrefix+"example.com/vulnlib"), "example.com/vulnlib")
+	if got := decide(CategoryCodeNotPresent, []Claim{fixed, module}, adv, nil); !got.Accepted {
+		t.Fatalf("fixed-code negative rejected without generated: %+v", got)
+	}
+	got = decide(CategoryCodeNotPresent, []Claim{fixed, module, generated}, adv, nil)
+	if got.Accepted {
+		t.Fatalf("negative accepted with a decisive generated_code: %+v", got)
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "generated_code supports no negative category") {
+		t.Fatalf("reasons = %v, want the negative-category rejection", got.Reasons)
+	}
+}
+
 func TestDecideRequiresConfigurationTransitivePresence(t *testing.T) {
 	adv := policyAdvisory()
 	quote := claimOn("q1", RoleDecisive, StatusVerified, CheckQuote, "", "internal/server.go")
@@ -659,7 +747,7 @@ func TestDecideRequiresConfigurationTransitivePresence(t *testing.T) {
 	used := claimOn("t2", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, dependency)
 
 	if got := decide(CategoryRequiresConfiguration, []Claim{quote, transitive, used}, adv, nil); !got.Accepted {
-		t.Fatalf("a gate quote plus a transitive dependency used in first_party should be accepted: %+v", got)
+		t.Fatalf("a quote of the gate plus a transitive dependency used in first_party should be accepted: %+v", got)
 	}
 
 	got := decide(CategoryRequiresConfiguration, []Claim{quote, used}, adv, nil)
@@ -671,6 +759,169 @@ func TestDecideRequiresConfigurationTransitivePresence(t *testing.T) {
 	}
 }
 
+func TestDecideGateQuote(t *testing.T) {
+	adv := policyAdvisory()
+	adv.Summary = "The exploit requires `example.org/guard/authz`."
+	presence := claimOn("p1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "ServeAgent")
+	supportingPresence := presence
+	supportingPresence.ID = "p2"
+	supportingPresence.Role = RoleSupporting
+	quote := claimOn("q1", RoleDecisive, StatusVerified, CheckQuote, "", "internal/server.go")
+	supportingQuote := quote
+	supportingQuote.ID = "q2"
+	supportingQuote.Role = RoleSupporting
+	annotated := quote
+	annotated.ID = "q3"
+	annotated.GateVerified = true
+	unannotated := quote
+	unannotated.ID = "q4"
+	unannotated.GateVerified = false
+	requirement := claimOn("a1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.org/guard/authz")
+	refutedRequirement := requirement
+	refutedRequirement.ID = "a2"
+	refutedRequirement.Status = StatusRefuted
+	unverifiedRequirement := requirement
+	unverifiedRequirement.ID = "a3"
+	unverifiedRequirement.Status = StatusUnverified
+	transitive := claimOn("t1", RoleDecisive, StatusVerified, CheckTransitiveImport, Scope(moduleScopePrefix+"example.org/wrapper"), "example.org/wrapper/spdy")
+	used := claimOn("t2", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "example.org/wrapper/spdy")
+	wantQuoteReason := "requires_configuration requires a verified decisive quote of the gate from a first-party or non-vendor, non-test file"
+
+	cases := []struct {
+		name     string
+		category Category
+		claims   []Claim
+		accepted bool
+		reason   string
+	}{
+		{
+			name:     "verified quote and presence",
+			category: CategoryRequiresConfiguration,
+			claims:   []Claim{quote, presence},
+			accepted: true,
+		},
+		{
+			name:     "verified quote with dependency evidence",
+			category: CategoryRequiresDependency,
+			claims:   []Claim{transitive, quote, used},
+			accepted: true,
+		},
+		{
+			name:     "verified quote without presence",
+			category: CategoryRequiresConfiguration,
+			claims:   []Claim{quote},
+			reason:   "occurrence or symbol_present",
+		},
+		{
+			name:     "supporting presence satisfies the form but not the decisive basis",
+			category: CategoryRequiresConfiguration,
+			claims:   []Claim{quote, supportingPresence},
+			accepted: true,
+		},
+		{
+			name:     "gate annotation true is not required",
+			category: CategoryRequiresConfiguration,
+			claims:   []Claim{annotated, presence},
+			accepted: true,
+		},
+		{
+			name:     "gate annotation false is not rejected",
+			category: CategoryRequiresConfiguration,
+			claims:   []Claim{unannotated, presence},
+			accepted: true,
+		},
+		{
+			name:     "supporting quote counts with a supporting basis",
+			category: CategoryRequiresConfiguration,
+			claims:   []Claim{supportingQuote, presence},
+			accepted: true,
+		},
+		{
+			name:     "prerequisite absence is not presence",
+			category: CategoryRequiresConfiguration,
+			claims:   []Claim{quote, requirement},
+			reason:   "occurrence or symbol_present",
+		},
+		{
+			name:     "refuted prerequisite absence is ignored",
+			category: CategoryRequiresConfiguration,
+			claims:   []Claim{quote, presence, refutedRequirement},
+			accepted: true,
+		},
+		{
+			name:     "unverified prerequisite absence is ignored",
+			category: CategoryRequiresConfiguration,
+			claims:   []Claim{quote, presence, unverifiedRequirement},
+			accepted: true,
+		},
+		{
+			name:     "dependency without first-party use",
+			category: CategoryRequiresConfiguration,
+			claims:   []Claim{quote, transitive},
+			reason:   "occurrence or symbol_present",
+		},
+		{
+			name:     "missing quote with presence",
+			category: CategoryRequiresConfiguration,
+			claims:   []Claim{presence},
+			reason:   wantQuoteReason,
+		},
+		{
+			name:     "protected categories keep the generic quote rule",
+			category: CategoryCompilerProtected,
+			claims:   []Claim{quote, presence},
+			accepted: true,
+		},
+		{
+			name:     "false positive keeps the generic quote rule",
+			category: CategoryFalsePositive,
+			claims:   []Claim{quote},
+			accepted: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := decide(tc.category, tc.claims, adv, nil)
+			if got.Accepted != tc.accepted {
+				t.Fatalf("accepted=%v want %v (reasons=%v)", got.Accepted, tc.accepted, got.Reasons)
+			}
+			if tc.reason != "" && !strings.Contains(strings.Join(got.Reasons, " "), tc.reason) {
+				t.Fatalf("reasons=%v do not mention %q", got.Reasons, tc.reason)
+			}
+			if tc.accepted && len(got.Basis) == 0 {
+				t.Fatalf("accepted category carries no basis: %+v", got)
+			}
+		})
+	}
+
+	// The R1 token absence is a fact: it cannot stand in for presence, and
+	// its refuted/unverified status cannot veto a verified quote.
+	if got := decide(CategoryRequiresConfiguration, []Claim{quote, presence, refutedRequirement}, adv, nil); !got.Accepted {
+		t.Fatalf("valid quote rejected by a demoted prerequisite absence: %+v", got)
+	}
+	got := decide(CategoryCodeNotReachable, []Claim{requirement}, adv, nil)
+	if got.Accepted {
+		t.Fatal("a prerequisite token must not become a general negative")
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "code_not_reachable needs") {
+		t.Fatalf("the R1 fact was not excluded from the import-absence form: %v", got.Reasons)
+	}
+	if requirement.Role != RoleDecisive {
+		t.Fatalf("decide relabelled an R1 fact: %s", requirement.Role)
+	}
+
+	for _, category := range []Category{CategoryRequiresConfiguration, CategoryRequiresDependency, CategoryRequiresEnvironment} {
+		if !requiresGate(category) {
+			t.Fatalf("%s must carry the gate annotation", category)
+		}
+	}
+	for _, category := range []Category{CategoryCompilerProtected, CategoryRuntimeProtected, CategoryPerimeterProtected, CategoryMitigatingControlProtected, CategoryFalsePositive} {
+		if requiresGate(category) {
+			t.Fatalf("%s must not carry the opt-in gate annotation", category)
+		}
+	}
+}
+
 func TestDecideBoundFlagOverridesNames(t *testing.T) {
 	adv := policyAdvisory()
 	importAbsent := claimOn("c1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.org/lookalike/lib")
@@ -678,8 +929,14 @@ func TestDecideBoundFlagOverridesNames(t *testing.T) {
 	symbolAbsent := claimOn("c2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "UnrelatedHandler")
 	symbolAbsent.Bound = true
 
-	if got := decide(CategoryCodeNotReachable, []Claim{importAbsent, symbolAbsent}, adv, nil); !got.Accepted {
-		t.Fatalf("a subject bound by measurement should satisfy binding: %+v", got)
+	// A source-bound relative path is admissible only for a module-level
+	// advisory entry; a precise entry admits only its exact paths.
+	moduleLevel := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   "example.com/vulnlib",
+	}}}
+	if got := decide(CategoryCodeNotReachable, []Claim{importAbsent, symbolAbsent}, moduleLevel, nil); !got.Accepted {
+		t.Fatalf("a subject bound by measurement should satisfy a module-level binding: %+v", got)
 	}
 
 	importAbsent.Bound = false
@@ -691,17 +948,62 @@ func TestDecideBoundFlagOverridesNames(t *testing.T) {
 	if !strings.Contains(strings.Join(got.Reasons, " "), "not named by the advisory") {
 		t.Fatalf("missing binding reason: %v", got.Reasons)
 	}
+
+	// The measured binding is role-specific: the flag does not let a bound
+	// identifier stand in for an import absence, nor a bound path for a symbol
+	// absence.
+	boundImport := importAbsent
+	boundImport.Bound = true
+	boundSymbol := symbolAbsent
+	boundSymbol.Bound = true
+	swappedImport := claimOn("c3", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "UnrelatedHandler")
+	swappedImport.Bound = true
+	swappedSymbol := claimOn("c4", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.org/lookalike/lib")
+	swappedSymbol.Bound = true
+	if isImportSubject(swappedImport, adv) {
+		t.Fatal("a bound identifier must not stand in for an import absence")
+	}
+	if isSymbolSubject(swappedSymbol, adv) {
+		t.Fatal("a bound path must not stand in for a symbol absence")
+	}
+	for _, tc := range []struct {
+		name   string
+		claims []Claim
+	}{
+		// The identifier cannot supply the import-absence role even when the
+		// other claim is a correct symbol absence.
+		{"bound identifier as import absence", []Claim{swappedImport, boundSymbol}},
+		// The path cannot supply the symbol-absence role even when the other
+		// claim is a correct import absence.
+		{"bound path as symbol absence", []Claim{boundImport, swappedSymbol}},
+	} {
+		got := decide(CategoryCodeNotReachable, tc.claims, adv, nil)
+		if got.Accepted {
+			t.Fatalf("%s roles must not satisfy a negative: %+v", tc.name, got)
+		}
+		if !strings.Contains(strings.Join(got.Reasons, " "), "code_not_reachable needs") {
+			t.Fatalf("%s missing form reason: %v", tc.name, got.Reasons)
+		}
+	}
 }
 
 func TestDecideImportBindingChildAndParent(t *testing.T) {
 	adv := policyAdvisory()
 	child := claimOn("c1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib/agent/sub")
 	symbolAbsent := claimOn("c2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "ServeAgent")
-	if !isImportSubject(child, adv) {
-		t.Fatal("a child package of an advisory package must bind")
+	if isImportSubject(child, adv) {
+		t.Fatal("a child of an entry that names symbols or import paths must not bind")
 	}
-	if got := decide(CategoryCodeNotReachable, []Claim{child, symbolAbsent}, adv, nil); !got.Accepted {
-		t.Fatalf("a child package absence should be accepted: %+v", got)
+	if got := decide(CategoryCodeNotReachable, []Claim{child, symbolAbsent}, adv, nil); got.Accepted {
+		t.Fatalf("a structured-entry child absence was accepted: %+v", got)
+	}
+
+	moduleLevel := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   "example.com/vulnlib",
+	}}}
+	if !isImportSubject(child, moduleLevel) {
+		t.Fatal("a child of a module-level advisory entry must bind")
 	}
 
 	parentAdv := &Advisory{Affected: []AffectedPackage{{
@@ -711,12 +1013,15 @@ func TestDecideImportBindingChildAndParent(t *testing.T) {
 		ImportPaths: []string{"example.com/vulnlib/agent/client"},
 	}}}
 	parent := claimOn("p1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib")
-	if !isImportSubject(parent, parentAdv) {
-		t.Fatal("a parent package of an advisory import path must bind")
+	if isImportSubject(parent, parentAdv) {
+		t.Fatal("a precise entry must not admit a parent of a listed import path")
 	}
-	parentSymbolAbsent := claimOn("p2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "ServeAgent")
-	if got := decide(CategoryCodeNotReachable, []Claim{parent, parentSymbolAbsent}, parentAdv, nil); !got.Accepted {
-		t.Fatalf("a parent package absence should be accepted: %+v", got)
+	parentModuleLevel := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   "example.com/vulnlib/agent",
+	}}}
+	if !isImportSubject(parent, parentModuleLevel) {
+		t.Fatal("a module-level entry must admit its parent package")
 	}
 
 	nearMiss := claimOn("n1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnli")
@@ -727,13 +1032,45 @@ func TestDecideImportBindingChildAndParent(t *testing.T) {
 
 func TestDecideCodeNotReachableAllGoImportAbsenceAlone(t *testing.T) {
 	adv := importPathAdvisory()
+	vendored := vendoredFormAGraph()
 	allGo := claimOn("c1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib/agent")
-	if got := decide(CategoryCodeNotReachable, []Claim{allGo}, adv, nil); !got.Accepted {
-		t.Fatalf("an import absence over all_go must be decisive on its own: %+v", got)
+	got := decide(CategoryCodeNotReachable, []Claim{allGo}, adv, vendored)
+	if got.Accepted {
+		t.Fatalf("one absent path of a two-path advisory must not decide: %+v", got)
+	}
+	want := "code_not_reachable through import absence needs every advisory import path absent from all_go; present: example.com/vulnlib, example.com/vulnlib/internal/agent"
+	if !strings.Contains(strings.Join(got.Reasons, " "), want) {
+		t.Fatalf("reasons = %v, want %q", got.Reasons, want)
+	}
+
+	// The same advisory's complete, importable path set decides.
+	completeAdv := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     "example.com/vulnlib",
+		ImportPaths: []string{"example.com/vulnlib/agent", "example.com/vulnlib/client"},
+	}}}
+	complete := []Claim{
+		claimOn("c1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib"),
+		claimOn("c2", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib/agent"),
+		claimOn("c3", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib/client"),
+	}
+	got = decide(CategoryCodeNotReachable, complete, completeAdv, vendored)
+	if !got.Accepted {
+		t.Fatalf("every advisory path absent from all_go should decide on a vendored snapshot: %+v", got)
+	}
+	if !basisContains(got.Basis, "lexical:import_absence_all_go") {
+		t.Fatalf("basis = %v, want lexical:import_absence_all_go", got.Basis)
+	}
+	got = decide(CategoryCodeNotReachable, complete, completeAdv, nil)
+	if got.Accepted {
+		t.Fatalf("the all_go form decided on an unvendored snapshot: %+v", got)
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "needs a vendored snapshot") {
+		t.Fatalf("reasons = %v, want the unvendored form-a rejection", got.Reasons)
 	}
 
 	firstParty := claimOn("c2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib/agent")
-	got := decide(CategoryCodeNotReachable, []Claim{firstParty}, adv, nil)
+	got = decide(CategoryCodeNotReachable, []Claim{firstParty}, adv, nil)
 	if got.Accepted {
 		t.Fatal("a first_party import absence with no symbol absence must not be accepted")
 	}
@@ -742,8 +1079,19 @@ func TestDecideCodeNotReachableAllGoImportAbsenceAlone(t *testing.T) {
 	}
 
 	internal := claimOn("c3", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib/internal/agent")
-	if got := decide(CategoryCodeNotReachable, []Claim{internal}, adv, nil); got.Accepted {
+	got = decide(CategoryCodeNotReachable, []Claim{internal}, adv, vendored)
+	if got.Accepted {
 		t.Fatal("absence of a non-importable path over all_go must not be decisive")
+	}
+	var internalReason []string
+	for _, r := range got.Reasons {
+		if strings.Contains(r, "needs every advisory import path absent from all_go") {
+			internalReason = append(internalReason, r)
+		}
+	}
+	if len(internalReason) != 1 ||
+		!strings.Contains(internalReason[0], "example.com/vulnlib/internal/agent") {
+		t.Fatalf("reasons = %v, want the non-importable path named as uncovered", got.Reasons)
 	}
 
 	packageAdv := &Advisory{Affected: []AffectedPackage{{
@@ -751,38 +1099,203 @@ func TestDecideCodeNotReachableAllGoImportAbsenceAlone(t *testing.T) {
 		Package:   "example.com/vulnlib",
 	}}}
 	pkgAbsence := claimOn("c4", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib")
-	if got := decide(CategoryCodeNotReachable, []Claim{pkgAbsence}, packageAdv, nil); !got.Accepted {
+	if got := decide(CategoryCodeNotReachable, []Claim{pkgAbsence}, packageAdv, vendored); !got.Accepted {
 		t.Fatalf("a package path absence over all_go must be decisive when no import paths are listed: %+v", got)
 	}
 
 	unrelated := claimOn("c5", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.org/unrelated")
-	if got := decide(CategoryCodeNotReachable, []Claim{unrelated}, packageAdv, nil); got.Accepted {
+	got = decide(CategoryCodeNotReachable, []Claim{unrelated}, packageAdv, vendored)
+	if got.Accepted {
 		t.Fatal("an absence of an unnamed package must not be decisive")
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "present: example.com/vulnlib") {
+		t.Fatalf("missing uncovered-path reason: %v", got.Reasons)
 	}
 }
 
+func TestClosingPolicyEvidence(t *testing.T) {
+	adv := releaseNotAffectedAdvisory()
+	release := claimOn("r1", RoleDecisive, StatusVerified, CheckReleaseCodeMatches, "", "example.com/vulnlib")
+	supportingVersion := releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected)
+	supportingVersion.Role = RoleSupporting
+	supportingSymbol1 := releaseSymbolClaim("s1", "ServeAgent")
+	supportingSymbol1.Role = RoleSupporting
+	supportingSymbol2 := releaseSymbolClaim("s2", "Handler")
+	supportingSymbol2.Role = RoleSupporting
+
+	t.Run("complete supporting proof carries the suffix", func(t *testing.T) {
+		got := decide(CategoryCodeNotPresent, []Claim{supportingVersion, supportingSymbol1, supportingSymbol2},
+			adv, releaseNotAffectedGraph(false))
+		if !got.Accepted {
+			t.Fatalf("a complete supporting-only form rejected: %+v", got)
+		}
+		if len(got.Basis) != 1 || got.Basis[0] != "module_version:not_affected (supporting claims)" {
+			t.Fatalf("basis = %v, want one suffixed release basis", got.Basis)
+		}
+		if got.DecisiveVerified != 0 {
+			t.Fatalf("supporting claims inflated the decisive counter: %+v", got)
+		}
+	})
+
+	t.Run("refuting a required supporting claim fails the form", func(t *testing.T) {
+		refuted := supportingSymbol2
+		refuted.Status = StatusRefuted
+		got := decide(CategoryCodeNotPresent, []Claim{supportingVersion, supportingSymbol1, refuted},
+			adv, releaseNotAffectedGraph(false))
+		if got.Accepted {
+			t.Fatalf("a refuted supporting requirement was accepted: %+v", got)
+		}
+		if !strings.Contains(strings.Join(got.Reasons, " "), "code_not_present requires") {
+			t.Fatalf("missing unmet-form reason: %v", got.Reasons)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		status VerifyStatus
+		want   string
+	}{
+		{name: "refuted", status: StatusRefuted, want: "decisive claims refuted: veto"},
+		{name: "unverified", status: StatusUnverified, want: "decisive claims unverified: veto"},
+	} {
+		t.Run(tc.name+" decisive claim vetoes supporting proof", func(t *testing.T) {
+			veto := claimOn("veto", RoleDecisive, tc.status, CheckOccurrence, ScopeFirstParty, "ServeAgent")
+			got := decide(CategoryCodeNotPresent,
+				[]Claim{supportingVersion, supportingSymbol1, supportingSymbol2, veto},
+				adv, releaseNotAffectedGraph(false))
+			if got.Accepted {
+				t.Fatalf("a failed decisive claim did not veto: %+v", got)
+			}
+			if !strings.Contains(strings.Join(got.Reasons, " "), tc.want) {
+				t.Fatalf("reasons = %v, want %q", got.Reasons, tc.want)
+			}
+		})
+	}
+
+	t.Run("mixed transitive pair and supporting version carry the suffix", func(t *testing.T) {
+		dependency := "example.org/wrapper/spdy"
+		module := claimOn("m1", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
+		module.Want = "v1.0.0"
+		edge := claimOn("t1", RoleSupporting, StatusVerified, CheckTransitiveImport,
+			Scope(moduleScopePrefix+"example.org/wrapper"), dependency)
+		use := claimOn("u1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, dependency)
+		got := decide(CategoryVulnerable, []Claim{module, edge, use}, adv, nil)
+		if !got.Accepted {
+			t.Fatalf("a mixed transitive pair should still be a form: %+v", got)
+		}
+		if !basisContains(got.Basis, "lexical:transitive_import (supporting claims)") {
+			t.Fatalf("basis = %v, want the supporting suffix on the transitive form", got.Basis)
+		}
+
+		supportingModule := claimOn("m2", RoleSupporting, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
+		supportingModule.Want = "v1.0.0"
+		presence := claimOn("p1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "ServeAgent")
+		got = decide(CategoryVulnerable, []Claim{presence, supportingModule}, adv, nil)
+		if !got.Accepted {
+			t.Fatalf("a supporting module version should satisfy the mandatory module fact: %+v", got)
+		}
+		if !basisContains(got.Basis, "lexical:symbol_occurrence (supporting claims)") {
+			t.Fatalf("basis = %v, want the suffix for the supporting-only version", got.Basis)
+		}
+	})
+
+	t.Run("supporting quote records the suffix on its own basis", func(t *testing.T) {
+		supportingQuote := claimOn("q1", RoleSupporting, StatusVerified, CheckQuote, "", "internal/server.go")
+		presence := claimOn("p1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "ServeAgent")
+		got := decide(CategoryRequiresConfiguration, []Claim{supportingQuote, presence}, policyAdvisory(), nil)
+		if !got.Accepted {
+			t.Fatalf("a verified supporting gate quote should count: %+v", got)
+		}
+		if len(got.Basis) != 1 || got.Basis[0] != "lexical:quote+presence (supporting claims)" {
+			t.Fatalf("basis = %v, want one suffixed gate basis", got.Basis)
+		}
+	})
+
+	t.Run("irrelevant supporting claim keeps the decisive basis", func(t *testing.T) {
+		irrelevant := claimOn("extra", RoleSupporting, StatusVerified, CheckOther, "", "notes")
+		got := decide(CategoryCodeNotPresent, []Claim{
+			releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected),
+			releaseSymbolClaim("s1", "ServeAgent"),
+			releaseSymbolClaim("s2", "Handler"),
+			release,
+			irrelevant,
+		}, adv, releaseNotAffectedGraph(true))
+		if !got.Accepted {
+			t.Fatalf("decisive proof rejected beside an irrelevant supporting claim: %+v", got)
+		}
+		if !basisContains(got.Basis, "module_version:not_affected") {
+			t.Fatalf("basis = %v, want the unsuffixed release basis", got.Basis)
+		}
+		for _, b := range got.Basis {
+			if strings.Contains(b, "supporting claims") {
+				t.Fatalf("an irrelevant supporting claim changed the basis: %v", got.Basis)
+			}
+		}
+	})
+
+	t.Run("partial all-path set fails and names the missing path", func(t *testing.T) {
+		pathAdv := &Advisory{Affected: []AffectedPackage{{
+			Ecosystem:   "Go",
+			Package:     "example.com/vulnlib",
+			ImportPaths: []string{"example.com/vulnlib/agent", "example.com/vulnlib/client"},
+		}}}
+		got := decide(CategoryCodeNotReachable, []Claim{
+			claimOn("p1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib"),
+			claimOn("p2", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib/agent"),
+		}, pathAdv, vendoredFormAGraph())
+		if got.Accepted {
+			t.Fatalf("a partial path set was accepted: %+v", got)
+		}
+		if !strings.Contains(strings.Join(got.Reasons, " "), "present: example.com/vulnlib/client") {
+			t.Fatalf("reasons = %v, want the missing path named", got.Reasons)
+		}
+	})
+
+	t.Run("a separate complete form still decides", func(t *testing.T) {
+		pathAdv := &Advisory{Affected: []AffectedPackage{{
+			Ecosystem:   "Go",
+			Package:     "example.com/vulnlib",
+			ImportPaths: []string{"example.com/vulnlib/agent", "example.com/vulnlib/client"},
+			Symbols:     []string{"ServeAgent"},
+		}}}
+		got := decide(CategoryCodeNotReachable, []Claim{
+			claimOn("p1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib"),
+			claimOn("p2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib/agent"),
+			claimOn("s1", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, "ServeAgent"),
+		}, pathAdv, nil)
+		if !got.Accepted {
+			t.Fatalf("the import-plus-symbol form was vetoed by the incomplete path set: %+v", got)
+		}
+		if !basisContains(got.Basis, "lexical:import_absence+symbol_absence") {
+			t.Fatalf("basis = %v, want the import-plus-symbol form", got.Basis)
+		}
+	})
+}
+
 func TestDecideRelativeChildPathAbsenceBinding(t *testing.T) {
-	// moby shape: the advisory names the module, the model quotes a
-	// sub-package path relative to it.
+	// A relative child of an entry that names a symbol is not admissible.
 	moby := &Advisory{Affected: []AffectedPackage{{
 		Ecosystem: "Go",
 		Package:   "github.com/sigstore/timestamp-authority/v2",
 		Symbols:   []string{"Verify"},
 	}}}
 	relativeChild := claimOn("m1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "timestamp-authority/v2/pkg/verification")
-	if !isImportSubject(relativeChild, moby) {
-		t.Fatal("a relative child path of an advisory package must bind an absence")
-	}
-	symbolAbsent := claimOn("m2", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, "Verify")
-	if got := decide(CategoryCodeNotReachable, []Claim{relativeChild, symbolAbsent}, moby, nil); !got.Accepted {
-		t.Fatalf("a relative child absence plus a symbol absence should be accepted: %+v", got)
-	}
-	firstPartyChild := claimOn("m3", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "timestamp-authority/v2/pkg/verification")
-	if got := decide(CategoryCodeNotReachable, []Claim{firstPartyChild}, moby, nil); got.Accepted {
-		t.Fatal("a relative child absence over first_party alone is not decisive")
+	if isImportSubject(relativeChild, moby) {
+		t.Fatal("a structured entry must not admit a relative child path")
 	}
 
-	// docker shape: the subject is a suffix of an advisory import path.
+	// The same path is admissible when the entry names neither symbols nor
+	// import paths.
+	mobyModule := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   "github.com/sigstore/timestamp-authority/v2",
+	}}}
+	if !isImportSubject(relativeChild, mobyModule) {
+		t.Fatal("a module-level entry must admit a relative child path")
+	}
+
+	// A suffix of a listed import path is not the exact path; an entry that
+	// names import paths admits no shorthand child.
 	docker := &Advisory{Affected: []AffectedPackage{{
 		Ecosystem:   "Go",
 		Package:     "github.com/docker/docker",
@@ -790,23 +1303,19 @@ func TestDecideRelativeChildPathAbsenceBinding(t *testing.T) {
 		Symbols:     []string{"OSL"},
 	}}}
 	suffix := claimOn("d1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "libnetwork/osl")
-	if !isImportSubject(suffix, docker) {
-		t.Fatal("a subject that is a suffix of an advisory import path must bind an absence")
-	}
-	dockerSymbolAbsent := claimOn("d2", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, "OSL")
-	if got := decide(CategoryCodeNotReachable, []Claim{suffix, dockerSymbolAbsent}, docker, nil); !got.Accepted {
-		t.Fatalf("a suffix-of-import-path absence plus a symbol absence should be accepted: %+v", got)
+	if isImportSubject(suffix, docker) {
+		t.Fatal("a structured entry must not admit a suffix child path")
 	}
 
-	// A relative child that starts with a tail of the package path also
-	// binds even when the advisory lists no import paths.
+	// A relative child that starts with a tail of the package path binds for
+	// a module-level entry.
 	packageOnly := &Advisory{Affected: []AffectedPackage{{
 		Ecosystem: "Go",
 		Package:   "github.com/docker/docker",
 	}}}
 	tailChild := claimOn("d3", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "docker/libnetwork/osl")
 	if !isImportSubject(tailChild, packageOnly) {
-		t.Fatal("a relative child starting with an advisory path tail must bind")
+		t.Fatal("a relative child starting with an advisory path tail must bind a module-level entry")
 	}
 
 	unrelated := claimOn("u1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "libnetwork/other")
@@ -1005,7 +1514,7 @@ func TestDecideReleaseNotAffected(t *testing.T) {
 		}
 	})
 
-	t.Run("supporting symbol absence is not decisive", func(t *testing.T) {
+	t.Run("supporting symbol absence counts", func(t *testing.T) {
 		supporting := releaseSymbolClaim("s2", "Handler")
 		supporting.Role = RoleSupporting
 		got := decide(CategoryCodeNotPresent, []Claim{
@@ -1013,8 +1522,11 @@ func TestDecideReleaseNotAffected(t *testing.T) {
 			releaseSymbolClaim("s1", "ServeAgent"),
 			supporting,
 		}, adv, releaseNotAffectedGraph(false))
-		if got.Accepted {
-			t.Fatalf("a supporting claim carried a decisive requirement: %+v", got)
+		if !got.Accepted {
+			t.Fatalf("a verified supporting requirement should count: %+v", got)
+		}
+		if !basisContains(got.Basis, "module_version:not_affected (supporting claims)") {
+			t.Fatalf("basis = %v, want the supporting provenance suffix", got.Basis)
 		}
 	})
 
@@ -1045,7 +1557,7 @@ func TestDecideReleaseNotAffected(t *testing.T) {
 		}
 	})
 
-	t.Run("vendored release match is supporting only", func(t *testing.T) {
+	t.Run("vendored supporting release match counts", func(t *testing.T) {
 		release := claimOn("r1", RoleSupporting, StatusVerified, CheckReleaseCodeMatches, "", "example.com/vulnlib")
 		got := decide(CategoryCodeNotPresent, []Claim{
 			releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected),
@@ -1053,8 +1565,11 @@ func TestDecideReleaseNotAffected(t *testing.T) {
 			releaseSymbolClaim("s2", "Handler"),
 			release,
 		}, adv, releaseNotAffectedGraph(true))
-		if got.Accepted {
-			t.Fatalf("a supporting release match carried the form: %+v", got)
+		if !got.Accepted {
+			t.Fatalf("a verified supporting release match should count: %+v", got)
+		}
+		if !basisContains(got.Basis, "module_version:not_affected (supporting claims)") {
+			t.Fatalf("basis = %v, want the supporting provenance suffix", got.Basis)
 		}
 	})
 
@@ -1387,15 +1902,16 @@ func TestDecideVulnerableOutsideRanges(t *testing.T) {
 		}
 	})
 
-	t.Run("a supporting claim does not qualify", func(t *testing.T) {
+	t.Run("a supporting claim qualifies", func(t *testing.T) {
 		supporting := releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected)
 		supporting.Role = RoleSupporting
 		got := decide(CategoryVulnerable, []Claim{positive, supporting}, adv, releaseNotAffectedGraph(false))
 		if got.Accepted {
-			t.Fatalf("vulnerable accepted without a decisive module claim: %+v", got)
+			t.Fatalf("vulnerable accepted for an outside-range release: %+v", got)
 		}
-		if strings.Contains(strings.Join(got.Reasons, " "), reason) {
-			t.Fatalf("a supporting claim fired the outside-range veto: %v", got.Reasons)
+		want := "the installed release of example.com/vulnlib is outside the advisory's affected ranges"
+		if !strings.Contains(strings.Join(got.Reasons, " "), want) {
+			t.Fatalf("reasons = %v, want the outside-range veto from the supporting claim", got.Reasons)
 		}
 	})
 }

@@ -276,6 +276,93 @@ func TestRunWithStubCompleter(t *testing.T) {
 	})
 }
 
+const generatedTestOSV = `{
+  "id": "CVE-2024-0099",
+  "summary": "the generator emits vulnerable code",
+  "details": "The generated output must be regenerated with the fixed release.",
+  "affected": [
+    {
+      "package": {"ecosystem": "Go", "name": "example.com/gen"},
+      "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.3.2"}]}],
+      "ecosystem_specific": {"imports": [{"path": "example.com/gen/plugin/emit", "symbols": ["emit.Generate"]}]}
+    }
+  ],
+  "references": []
+}`
+
+func TestRunGeneratedCode(t *testing.T) {
+	const dependency = "example.com/gen/wrapper/command"
+	const module = "example.com/gen"
+	run := func(t *testing.T, artifactLine string) *Decision {
+		t.Helper()
+		f := newGeneratedFixture(t)
+		// Run materializes the installed generator from the vendored tree and
+		// the fixed release from the cache layout.
+		writeLeanTriageFile(t, f.repo, "vendor/example.com/gen/plugin/emit/emit.go", generatedEmitterBody(generatedPrefixLine))
+		f.writeArtifact(t, artifactLine)
+		cacheDir := t.TempDir()
+		fixedDir := moduleCacheDir(filepath.Join(cacheDir, "gomod"), module, f.fixedVersion)
+		writeLeanTriageFile(t, fixedDir, "plugin/emit/emit.go", generatedEmitterBody(generatedFixedLine))
+		client := leanAdvisoryServerFor(t, "CVE-2024-0099", generatedTestOSV)
+		stub := &scriptedTriageCompleter{replies: []Reply{
+			{Content: `{"tool":"generated","args":{"dependency":"` + dependency + `"},"why":"measure the generator output"}`},
+			{Content: `{"tool":"modules","args":{"path":"` + module + `"},"why":"confirm the affected version"}`},
+			{Content: `{"tool":"search","args":{"subject":"` + dependency + `","scope":"first_party"},"why":"find the wrapper use"}`},
+			{Content: `{"final":{"category":"vulnerable","confidence":"medium",` +
+				`"summary":"The checked-in generated artifact carries the installed generator emission.",` +
+				`"claims":[` +
+				`{"id":"c1","statement":"the generator module is affected","role":"decisive","check":"module_version",` +
+				`"subject":"` + module + `","want":"v1.3.1","observations":["obs-2"]},` +
+				`{"id":"c2","statement":"the wrapper imports the generator package","role":"decisive","check":"transitive_import",` +
+				`"subject":"` + dependency + `","observations":["obs-3"]},` +
+				`{"id":"c3","statement":"first-party code imports the wrapper","role":"decisive","check":"occurrence",` +
+				`"subject":"` + dependency + `","scope":"first_party","observations":["obs-3"]},` +
+				`{"id":"c4","statement":"the artifact carries the pre-fix emission","role":"decisive","check":"generated_code",` +
+				`"subject":"` + dependency + `","observations":["obs-1"]}` +
+				`],"open_questions":[]}}`},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-0099", RepoPath: f.repo},
+			Completer:   stub,
+			HTTP:        client,
+			Model:       "test-model",
+			CacheDir:    cacheDir,
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if d.Error != "" {
+			t.Fatalf("decision error = %q", d.Error)
+		}
+		return d
+	}
+
+	d := run(t, generatedPrefixLine)
+	if d.Verdict != VerdictExploitable || d.Category != CategoryVulnerable || !d.Policy.Accepted {
+		t.Fatalf("verdict/category/policy = %s/%s/%+v, want EXPLOITABLE", d.Verdict, d.Category, d.Policy)
+	}
+	if !strings.Contains(strings.Join(d.Policy.Basis, ","), "generated_code") {
+		t.Fatalf("basis = %v, want generated_code", d.Policy.Basis)
+	}
+	for _, c := range d.Claims {
+		if c.Status != StatusVerified {
+			t.Fatalf("claim %s = %s (%s), want VERIFIED", c.ID, c.Status, c.Reason)
+		}
+	}
+
+	// A fixed emission refutes the generated claim. The product cannot be
+	// cleared by that fact either: the answer becomes UNKNOWN, never a
+	// negative category.
+	d = run(t, generatedFixedLine)
+	if d.Verdict != VerdictUnknown || d.Policy.Accepted {
+		t.Fatalf("fixed artifact verdict/policy = %s/%+v, want UNKNOWN", d.Verdict, d.Policy)
+	}
+	if !strings.Contains(strings.Join(d.Policy.Reasons, " "), "decisive claims refuted") {
+		t.Fatalf("reasons = %v, want the refuted generated claim", d.Policy.Reasons)
+	}
+}
+
 func TestRunSeedsObservations(t *testing.T) {
 	repo := leanTriageFixtureRepo(t)
 	_, client := leanAdvisoryServer(t)
@@ -718,6 +805,42 @@ func TestRunSynthesizesTransitiveClaim(t *testing.T) {
 	}
 }
 
+// A failed supporting transitive claim is not evidence against the
+// independently measurable dependency edge: it must not suppress synthesis.
+func TestAppendSynthesizedTransitiveIgnoresUnverifiedEdge(t *testing.T) {
+	repo := transitiveFixtureRepo(t)
+	adv := &Advisory{ID: "CVE-2024-0002", Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     "github.com/moby/spdystream",
+		ImportPaths: []string{"github.com/moby/spdystream"},
+		Symbols:     []string{"NewStream"},
+	}}}
+	env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv}
+	ctx := context.Background()
+	args := map[string]any{"subject": "github.com/third/tool", "scope": string(ScopeFirstParty)}
+	result, hash, err := ExecuteObservation(ctx, env, KindSearch, args)
+	if err != nil {
+		t.Fatalf("search observation: %v", err)
+	}
+	obs := map[string]Observation{
+		"obs-1": {ID: "obs-1", Kind: KindSearch, Args: args, Result: result, Hash: hash},
+	}
+	claims := []Claim{
+		{ID: "occ", Role: RoleDecisive, Status: StatusVerified, Check: CheckOccurrence,
+			Subject: "github.com/third/tool", Scope: ScopeFirstParty, Observations: []string{"obs-1"}},
+		{ID: "bad", Role: RoleSupporting, Status: StatusUnverified, Check: CheckTransitiveImport,
+			Subject: "github.com/third/tool", Scope: ScopeVendor},
+	}
+	got := appendSynthesizedTransitiveClaims(ctx, env, adv, claims, obs)
+	for _, c := range got {
+		if c.Check == CheckTransitiveImport && c.Status == StatusVerified &&
+			strings.TrimSpace(c.Subject) == "github.com/third/tool" {
+			return
+		}
+	}
+	t.Fatalf("a failed supporting transitive claim suppressed synthesis: %+v", got)
+}
+
 func TestRunCommitContinuation(t *testing.T) {
 	repo := leanTriageFixtureRepo(t)
 	_, client := leanAdvisoryServer(t)
@@ -948,6 +1071,31 @@ const fallbackUncertainFinal = `{"final":{"category":"uncertain","confidence":"l
 	`"summary":"I could not settle the reachability question.",` +
 	`"claims":[],"open_questions":[]}}`
 
+// leanTriageGatedFixtureRepo is the fallback fixture for the requires_*
+// answer: a vendored advisory package reached inside a false-default opt-in
+// condition, so the runtime can verify both the gate and the call.
+func leanTriageGatedFixtureRepo(t *testing.T) string {
+	t.Helper()
+	repo := reachingVendoredRepo(t)
+	writeLeanTriageFile(t, repo, "main.go", `package product
+
+import (
+	"flag"
+
+	"example.com/vulnlib"
+)
+
+var enableBeta = flag.Bool("enable-beta", false, "")
+
+func ServeAgent() {
+	if flag.GetBool("enable-beta") {
+		vuln.Run()
+	}
+}
+`)
+	return repo
+}
+
 // fallbackVulnerableReplies measures a present advisory module and a
 // first-party occurrence, the evidence the vulnerable policy form needs.
 func fallbackVulnerableReplies() []Reply {
@@ -975,7 +1123,7 @@ func fallbackRequiresConfigurationReplies() []Reply {
 			`"summary":"The call site is gated by first-party configuration.",` +
 			`"claims":[` +
 			`{"id":"c1","statement":"main.go states the gate","role":"decisive",` +
-			`"check":"quote","subject":"main.go","quote":"func ServeAgent","observations":["obs-1"]},` +
+			`"check":"quote","subject":"main.go","quote":"flag.GetBool(\"enable-beta\")","observations":["obs-1"]},` +
 			`{"id":"c2","statement":"Run occurs in first-party code","role":"decisive",` +
 			`"check":"occurrence","subject":"Run","scope":"first_party","observations":["obs-2"]}` +
 			`],"open_questions":[]}}`},
@@ -1083,7 +1231,7 @@ func TestRunFallbacksParallelFirstAccepted(t *testing.T) {
 func TestRunFallbacksOrderMatters(t *testing.T) {
 	run := func(t *testing.T, specs []FallbackSpec) *Decision {
 		t.Helper()
-		repo := leanTriageFixtureRepo(t)
+		repo := leanTriageGatedFixtureRepo(t)
 		_, client := leanAdvisoryServer(t)
 		primary := &scriptedTriageCompleter{replies: []Reply{
 			{Content: fallbackUncertainFinal},
@@ -1176,6 +1324,70 @@ func TestRunFallbacksNoneAccepted(t *testing.T) {
 	if d.Usage.LLMCalls != 6 {
 		t.Fatalf("usage = %+v, want the primary and both fallbacks counted", d.Usage)
 	}
+}
+
+// TestRunAdvisoryIdentifiers carries the ordered request through intake: the
+// decision records every given id on success and on failure, keeps the first
+// id in the legacy cve field, and names the resolved record in advisory.id.
+func TestRunAdvisoryIdentifiers(t *testing.T) {
+	const goID = "GO-2024-0002"
+	final := `{"final":{"category":"uncertain","confidence":"low",` +
+		`"summary":"No verified evidence.","claims":[],"open_questions":[]}}`
+	repo := leanTriageFixtureRepo(t)
+
+	t.Run("success records the request and the resolving id", func(t *testing.T) {
+		client := leanAdvisoryServerFor(t, goID, `{"id":"GO-2024-0002","summary":"list candidate"}`)
+		stub := &scriptedTriageCompleter{replies: []Reply{{Content: final}}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-9999, " + goID, RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if d.Error != "" {
+			t.Fatalf("decision error = %q", d.Error)
+		}
+		wantIDs := []string{"CVE-2024-9999", goID}
+		if got := strings.Join(d.Case.Identifiers, ","); got != strings.Join(wantIDs, ",") {
+			t.Fatalf("case identifiers = %v, want %v", d.Case.Identifiers, wantIDs)
+		}
+		if d.Case.CVE != "CVE-2024-9999" {
+			t.Fatalf("case cve = %q, want the first requested id", d.Case.CVE)
+		}
+		if d.Advisory == nil || d.Advisory.ID != goID {
+			t.Fatalf("advisory = %+v, want the resolving id %s", d.Advisory, goID)
+		}
+	})
+
+	t.Run("failure still records every requested identifier", func(t *testing.T) {
+		client := leanAdvisoryServerFor(t, "CVE-2024-0001", leanTestOSV)
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-9999,CVE-2024-9998", RepoPath: repo},
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !strings.Contains(d.Error, "load advisory") || !strings.Contains(d.Error, "CVE-2024-9999") {
+			t.Fatalf("decision error = %q, want the first identifier's failure", d.Error)
+		}
+		wantIDs := []string{"CVE-2024-9999", "CVE-2024-9998"}
+		if got := strings.Join(d.Case.Identifiers, ","); got != strings.Join(wantIDs, ",") {
+			t.Fatalf("case identifiers = %v, want %v", d.Case.Identifiers, wantIDs)
+		}
+		if d.Case.CVE != "CVE-2024-9999" {
+			t.Fatalf("case cve = %q, want the first requested id", d.Case.CVE)
+		}
+		if d.Advisory != nil {
+			t.Fatalf("advisory = %+v, want none on a failed lookup", d.Advisory)
+		}
+	})
 }
 
 func TestRunRejectsEmptyCVE(t *testing.T) {
@@ -1387,9 +1599,9 @@ func (c delayedCompleter) Complete(ctx context.Context, system string, messages 
 	return c.inner.Complete(ctx, system, messages)
 }
 
-// lazyAbsentRepo is a snapshot whose module graph requires the advisory module
-// but whose Go files never import it: an all_go absence is a verified lexical
-// negative there.
+// lazyAbsentRepo is a vendored snapshot whose module graph requires the
+// advisory module but whose Go files never import it: all_go covers the build
+// closure and the absence is a verified lexical negative there.
 func lazyAbsentRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -1398,6 +1610,10 @@ func lazyAbsentRepo(t *testing.T) string {
 go 1.22
 
 require example.com/vulnlib v1.0.0
+`)
+	writeLeanTriageFile(t, dir, "vendor/modules.txt", `# example.com/vulnlib v1.0.0
+## explicit; go 1.22
+example.com/vulnlib
 `)
 	writeLeanTriageFile(t, dir, "main.go", `package product
 
@@ -2380,4 +2596,1010 @@ func ServeAgent() {}
 	if d.Claims[0].VersionStatus != VersionNotAffected || d.Claims[0].ReplacedBy != "" {
 		t.Fatalf("version annotation = %q/%q, want not_affected/empty", d.Claims[0].VersionStatus, d.Claims[0].ReplacedBy)
 	}
+	if strings.HasPrefix(d.Summary, "[runtime] ") {
+		t.Fatalf("an established model release proof was replaced by the runtime: %q", d.Summary)
+	}
+	for _, c := range d.Claims {
+		if strings.HasPrefix(c.ID, "rt-") {
+			t.Fatalf("an established model release proof gained runtime claim %s", c.ID)
+		}
+	}
+}
+
+// releaseClosureAdvisory is one Go affected entry at v1.3.0, outside the
+// advisory's fixed range, with the requested symbol list.
+func releaseClosureAdvisory(symbols ...string) *Advisory {
+	return &Advisory{
+		SchemaVersion: AdvisorySchemaVersion,
+		ID:            "CVE-2024-0001",
+		Summary:       "vulnlib command injection",
+		Affected: []AffectedPackage{{
+			Ecosystem: "Go",
+			Package:   "example.com/vulnlib",
+			Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.2.0"}},
+			Symbols:   symbols,
+		}},
+	}
+}
+
+func releaseClosureRepo(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+
+require example.com/vulnlib v1.3.0
+`)
+	writeLeanTriageFile(t, repo, "main.go", `package product
+
+import "example.com/vulnlib"
+
+func ServeAgent() {
+	vulnlib.Run("x")
+}
+`)
+	return repo
+}
+
+func releaseClosureVendoredRepo(t *testing.T, body string) string {
+	t.Helper()
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+
+require example.com/vulnlib v1.3.0
+`)
+	writeLeanTriageFile(t, repo, "vendor/modules.txt", `# example.com/vulnlib v1.3.0
+## explicit; go 1.22
+example.com/vulnlib
+`)
+	writeLeanTriageFile(t, repo, "main.go", `package product
+
+import "example.com/vulnlib"
+
+func ServeAgent() {
+	vulnlib.Run("x")
+}
+`)
+	writeLeanTriageFile(t, repo, "vendor/example.com/vulnlib/vuln.go", body)
+	return repo
+}
+
+func cacheReleaseClosureAdvisory(t *testing.T, cacheDir string, adv *Advisory) {
+	t.Helper()
+	raw, err := json.Marshal(adv)
+	if err != nil {
+		t.Fatalf("marshal advisory: %v", err)
+	}
+	path := filepath.Join(cacheDir, "advisory", advisoryFileID(adv.ID)+advisoryCacheSuffix)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("advisory cache dir: %v", err)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatalf("advisory cache: %v", err)
+	}
+}
+
+func runReleaseClosure(t *testing.T, repo, cacheDir string, adv *Advisory, replies []Reply, cfg Config) *Decision {
+	t.Helper()
+	cacheReleaseClosureAdvisory(t, cacheDir, adv)
+	cfg.Case = Case{CVE: adv.ID, RepoPath: repo, OutDir: cfg.Case.OutDir}
+	cfg.Completer = &scriptedTriageCompleter{replies: replies}
+	cfg.CacheDir = cacheDir
+	if cfg.Govulncheck.Mode == "" {
+		cfg.Govulncheck.Mode = GovulncheckModeOff
+	}
+	d, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if d.Error != "" {
+		t.Fatalf("decision error = %q", d.Error)
+	}
+	return d
+}
+
+func claimForSubject(d *Decision, check CheckKind, subject string) *Claim {
+	for i := range d.Claims {
+		if d.Claims[i].Check == check && strings.TrimSpace(d.Claims[i].Subject) == subject {
+			return &d.Claims[i]
+		}
+	}
+	return nil
+}
+
+// TestRunReleaseClosure covers the runtime release proof at the publication
+// boundary: the model may answer uncertain, code_not_reachable or an accepted
+// vulnerable, but a complete verified release proof replaces the category and
+// a partial one records the uncovered module without publishing anything.
+func TestRunReleaseClosure(t *testing.T) {
+	uncertain := []Reply{{Content: fallbackUncertainFinal}, {Content: fallbackUncertainFinal}}
+
+	t.Run("uncertain answer closes", func(t *testing.T) {
+		adv := releaseClosureAdvisory("Run")
+		d := runReleaseClosure(t, releaseClosureRepo(t), t.TempDir(), adv, uncertain, Config{})
+		if d.Verdict != VerdictNotAffected || d.Category != CategoryCodeNotPresent || !d.Policy.Accepted {
+			t.Fatalf("verdict/category/policy = %s/%s/%+v, want NOT_AFFECTED code_not_present", d.Verdict, d.Category, d.Policy)
+		}
+		if !strings.HasPrefix(d.Summary, "[runtime] ") {
+			t.Fatalf("summary = %q, want the runtime prefix", d.Summary)
+		}
+		if !basisContains(d.Policy.Basis, "module_version:not_affected") {
+			t.Fatalf("basis = %v, want module_version:not_affected", d.Policy.Basis)
+		}
+		version := claimForSubject(d, CheckModuleVersion, "example.com/vulnlib")
+		if version == nil || version.Status != StatusVerified || version.Want != "v1.3.0" ||
+			version.VersionStatus != VersionNotAffected {
+			t.Fatalf("runtime module_version = %+v", version)
+		}
+		symbol := claimForSubject(d, CheckSymbolAbsent, "Run")
+		if symbol == nil || symbol.Status != StatusVerified || symbol.Scope != ScopeFirstParty {
+			t.Fatalf("runtime symbol_absent = %+v", symbol)
+		}
+	})
+
+	t.Run("accepted code_not_reachable is replaced", func(t *testing.T) {
+		adv := releaseClosureAdvisory("Run")
+		repo := releaseClosureRepo(t)
+		writeLeanTriageFile(t, repo, "main.go", "package product\n\nfunc ServeAgent() {}\n")
+		replies := []Reply{
+			{Content: `{"tool":"search","args":{"subject":"example.com/vulnlib","scope":"all_go"},"why":"show the package is absent"}`},
+			{Content: `{"final":{"category":"code_not_reachable","confidence":"high",` +
+				`"summary":"Nothing in the build closure imports the package.",` +
+				`"claims":[{"id":"c1","statement":"example.com/vulnlib is absent from all Go files",` +
+				`"role":"decisive","check":"absence","subject":"example.com/vulnlib",` +
+				`"scope":"all_go","observations":["obs-1"]}],"open_questions":[]}}`},
+		}
+		d := runReleaseClosure(t, repo, t.TempDir(), adv, replies, Config{})
+		if d.Verdict != VerdictNotAffected || d.Category != CategoryCodeNotPresent {
+			t.Fatalf("verdict/category = %s/%s (policy %+v, warning %q), want the release replacement", d.Verdict, d.Category, d.Policy, d.Warning)
+		}
+		if !strings.HasPrefix(d.Summary, "[runtime] ") {
+			t.Fatalf("summary = %q, want the runtime prefix", d.Summary)
+		}
+		if !basisContains(d.Policy.Basis, "module_version:not_affected") {
+			t.Fatalf("basis = %v, want the release basis", d.Policy.Basis)
+		}
+	})
+
+	t.Run("vendored identical bytes close", func(t *testing.T) {
+		const body = "package vuln\n\nfunc Run(s string) {\n\t_ = s\n}\n"
+		repo := releaseClosureVendoredRepo(t, body)
+		cacheDir := t.TempDir()
+		writeLeanTriageFile(t, cacheDir, "gomod/example.com/vulnlib@v1.3.0/vuln.go", body)
+		d := runReleaseClosure(t, repo, cacheDir, releaseClosureAdvisory("Run"), uncertain, Config{})
+		if d.Category != CategoryCodeNotPresent || d.Verdict != VerdictNotAffected {
+			t.Fatalf("verdict/category = %s/%s, want the vendored release proof", d.Verdict, d.Category)
+		}
+		release := claimForSubject(d, CheckReleaseCodeMatches, "example.com/vulnlib")
+		if release == nil || release.Status != StatusVerified {
+			t.Fatalf("runtime release_code_matches = %+v", release)
+		}
+	})
+
+	t.Run("vendored different bytes do not close", func(t *testing.T) {
+		repo := releaseClosureVendoredRepo(t, "package vuln\n\nfunc Run(s string) {\n\t_ = s\n}\n")
+		cacheDir := t.TempDir()
+		writeLeanTriageFile(t, cacheDir, "gomod/example.com/vulnlib@v1.3.0/vuln.go",
+			"package vuln\n\nfunc Run(s string) {\n\t_ = s + s\n}\n")
+		d := runReleaseClosure(t, repo, cacheDir, releaseClosureAdvisory("Run"), uncertain, Config{})
+		if d.Category != CategoryUncertain || d.Verdict != VerdictUnknown {
+			t.Fatalf("verdict/category = %s/%s, want the original abstention", d.Verdict, d.Category)
+		}
+		if strings.HasPrefix(d.Summary, "[runtime] ") {
+			t.Fatalf("patched vendor tree closed the case: %q", d.Summary)
+		}
+		if claimForSubject(d, CheckReleaseCodeMatches, "example.com/vulnlib") != nil {
+			t.Fatal("a failed release measurement became evidence")
+		}
+	})
+
+	t.Run("replaced module does not close", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+
+require example.com/vulnlib v1.3.0
+
+replace example.com/vulnlib => ../vulnlib
+`)
+		writeLeanTriageFile(t, repo, "main.go", "package product\n\nfunc ServeAgent() {}\n")
+		d := runReleaseClosure(t, repo, t.TempDir(), releaseClosureAdvisory("Run"), uncertain, Config{})
+		if d.Category != CategoryUncertain || d.Verdict != VerdictUnknown {
+			t.Fatalf("a replaced module closed the case: %s/%s", d.Verdict, d.Category)
+		}
+	})
+
+	t.Run("present vulnerable symbol blocks the code proof", func(t *testing.T) {
+		repo := releaseClosureRepo(t)
+		writeLeanTriageFile(t, repo, "run.go", "package product\n\nfunc Run() {}\n")
+		d := runReleaseClosure(t, repo, t.TempDir(), releaseClosureAdvisory("Run"), uncertain, Config{})
+		if d.Category != CategoryUncertain || d.Verdict != VerdictUnknown {
+			t.Fatalf("a present symbol closed the release form: %s/%s", d.Verdict, d.Category)
+		}
+	})
+
+	t.Run("package-qualified symbol cannot hide a bare declaration", func(t *testing.T) {
+		repo := releaseClosureRepo(t)
+		writeLeanTriageFile(t, repo, "run.go", "package product\n\nfunc ServeAgent() {}\n")
+		d := runReleaseClosure(t, repo, t.TempDir(), releaseClosureAdvisory("vulnlib.ServeAgent"), uncertain, Config{})
+		if d.Category != CategoryUncertain || d.Verdict != VerdictUnknown {
+			t.Fatalf("a qualified symbol spelling closed over the bare declaration: %s/%s", d.Verdict, d.Category)
+		}
+	})
+
+	t.Run("partial coverage records the uncovered module", func(t *testing.T) {
+		adv := releaseClosureAdvisory("Run")
+		adv.Affected = append(adv.Affected, AffectedPackage{
+			Ecosystem: "Go",
+			Package:   "example.com/affected",
+			Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.0.0"}},
+		})
+		d := runReleaseClosure(t, releaseClosureRepo(t), t.TempDir(), adv, uncertain, Config{})
+		if d.Category != CategoryUncertain || d.Verdict != VerdictUnknown {
+			t.Fatalf("a partial release proof decided the case: %s/%s", d.Verdict, d.Category)
+		}
+		if d.Policy.Accepted || len(d.Policy.Reasons) == 0 {
+			t.Fatalf("original policy was not preserved: %+v", d.Policy)
+		}
+		found := false
+		for _, q := range d.OpenQuestions {
+			if strings.Contains(q, "example.com/affected") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("open questions = %v, want the uncovered module named", d.OpenQuestions)
+		}
+	})
+
+	t.Run("an unresolved named path blocks closure and is named", func(t *testing.T) {
+		adv := releaseClosureAdvisory("Run")
+		adv.Affected[0].ImportPaths = []string{"example.com/unresolved/pkg"}
+		d := runReleaseClosure(t, releaseClosureRepo(t), t.TempDir(), adv, uncertain, Config{})
+		if d.Category != CategoryUncertain || d.Verdict != VerdictUnknown {
+			t.Fatalf("an unresolved import path was dropped: %s/%s", d.Verdict, d.Category)
+		}
+		found := false
+		for _, q := range d.OpenQuestions {
+			if strings.Contains(q, "example.com/unresolved/pkg") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("open questions = %v, want the unresolved path named", d.OpenQuestions)
+		}
+	})
+
+	t.Run("a go.work snapshot is not closed", func(t *testing.T) {
+		repo := releaseClosureRepo(t)
+		writeLeanTriageFile(t, repo, "go.work", "go 1.22\n\nuse .\n")
+		d := runReleaseClosure(t, repo, t.TempDir(), releaseClosureAdvisory("Run"), uncertain, Config{})
+		if d.Category != CategoryUncertain || d.Verdict != VerdictUnknown {
+			t.Fatalf("a go.work snapshot was closed: %s/%s", d.Verdict, d.Category)
+		}
+		found := false
+		for _, q := range d.OpenQuestions {
+			if strings.Contains(q, "go.work") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("open questions = %v, want the workspace reason", d.OpenQuestions)
+		}
+	})
+
+	t.Run("a GOWORK file blocks closure", func(t *testing.T) {
+		workspace := filepath.Join(t.TempDir(), "go.work")
+		if err := os.WriteFile(workspace, []byte("go 1.22\n"), 0o644); err != nil {
+			t.Fatalf("write go.work: %v", err)
+		}
+		t.Setenv("GOWORK", workspace)
+		d := runReleaseClosure(t, releaseClosureRepo(t), t.TempDir(), releaseClosureAdvisory("Run"), uncertain, Config{})
+		if d.Category != CategoryUncertain || d.Verdict != VerdictUnknown {
+			t.Fatalf("a GOWORK snapshot was closed: %s/%s", d.Verdict, d.Category)
+		}
+		found := false
+		for _, q := range d.OpenQuestions {
+			if strings.Contains(q, "go.work") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("open questions = %v, want the workspace reason", d.OpenQuestions)
+		}
+	})
+
+	t.Run("a model release proof on go.work is rejected", func(t *testing.T) {
+		repo := releaseClosureRepo(t)
+		writeLeanTriageFile(t, repo, "go.work", "go 1.22\n\nuse .\n")
+		proof := `{"final":{"category":"code_not_present","confidence":"high",` +
+			`"summary":"the installed release is outside the affected ranges",` +
+			`"claims":[` +
+			`{"id":"c1","statement":"vulnlib is installed at v1.3.0",` +
+			`"role":"decisive","check":"module_version","subject":"example.com/vulnlib",` +
+			`"want":"v1.3.0","observations":["obs-1"]},` +
+			`{"id":"c2","statement":"Run is not declared in first-party code",` +
+			`"role":"decisive","check":"symbol_absent","subject":"Run",` +
+			`"scope":"first_party","observations":["obs-2"]}` +
+			`],"open_questions":[]}}`
+		replies := []Reply{
+			{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"},"why":"measure the version"}`},
+			{Content: `{"tool":"symbols","args":{"subject":"Run","scope":"first_party"},"why":"measure the symbol"}`},
+			{Content: proof},
+			{Content: proof},
+		}
+		d := runReleaseClosure(t, repo, t.TempDir(), releaseClosureAdvisory("Run"), replies, Config{})
+		if d.Policy.Accepted || d.Verdict != VerdictUnknown || d.Category != CategoryCodeNotPresent {
+			t.Fatalf("a workspace release proof was accepted: %s/%s/%+v", d.Verdict, d.Category, d.Policy)
+		}
+		version := claimForSubject(d, CheckModuleVersion, "example.com/vulnlib")
+		if version == nil || version.Status != StatusUnverified || version.Reason != workspaceSelectionReason {
+			t.Fatalf("workspace module_version = %+v, want UNVERIFIED with %q", version, workspaceSelectionReason)
+		}
+		if !hasReason(d.Policy.Reasons, "decisive claims unverified") {
+			t.Fatalf("policy reasons = %v, want the unverified veto", d.Policy.Reasons)
+		}
+		found := false
+		for _, q := range d.OpenQuestions {
+			if strings.Contains(q, "go.work") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("open questions = %v, want the workspace reason", d.OpenQuestions)
+		}
+	})
+
+	t.Run("an uncertain answer with the complete proof is closed", func(t *testing.T) {
+		proofFinal := `{"final":{"category":"uncertain","confidence":"low",` +
+			`"summary":"the release proof is already measured",` +
+			`"claims":[` +
+			`{"id":"c1","statement":"vulnlib is installed at v1.3.0, outside the affected ranges",` +
+			`"role":"decisive","check":"module_version","subject":"example.com/vulnlib",` +
+			`"want":"v1.3.0","observations":["obs-1"]},` +
+			`{"id":"c2","statement":"Run is not declared in first-party code",` +
+			`"role":"decisive","check":"symbol_absent","subject":"Run",` +
+			`"scope":"first_party","observations":["obs-2"]}` +
+			`],"open_questions":[]}}`
+		replies := []Reply{
+			{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"},"why":"measure the version"}`},
+			{Content: `{"tool":"symbols","args":{"subject":"Run","scope":"first_party"},"why":"measure the symbol"}`},
+			{Content: proofFinal},
+			{Content: proofFinal},
+		}
+		d := runReleaseClosure(t, releaseClosureRepo(t), t.TempDir(), releaseClosureAdvisory("Run"), replies, Config{})
+		if d.Category != CategoryCodeNotPresent || !strings.HasPrefix(d.Summary, "[runtime] ") {
+			t.Fatalf("an already-complete proof was not published: %s %q", d.Category, d.Summary)
+		}
+		if len(d.Claims) != 2 {
+			t.Fatalf("claims = %d, want the original two and no synthesized duplicate", len(d.Claims))
+		}
+	})
+
+	t.Run("an already-proven partial set still records the question", func(t *testing.T) {
+		adv := releaseClosureAdvisory("Run")
+		adv.Affected[0].ImportPaths = []string{"example.com/unresolved/pkg"}
+		proofFinal := `{"final":{"category":"uncertain","confidence":"low",` +
+			`"summary":"one module is proven, one path is unresolved",` +
+			`"claims":[` +
+			`{"id":"c1","statement":"vulnlib is installed at v1.3.0, outside the affected ranges",` +
+			`"role":"decisive","check":"module_version","subject":"example.com/vulnlib",` +
+			`"want":"v1.3.0","observations":["obs-1"]},` +
+			`{"id":"c2","statement":"Run is not declared in first-party code",` +
+			`"role":"decisive","check":"symbol_absent","subject":"Run",` +
+			`"scope":"first_party","observations":["obs-2"]}` +
+			`],"open_questions":[]}}`
+		replies := []Reply{
+			{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"},"why":"measure the version"}`},
+			{Content: `{"tool":"symbols","args":{"subject":"Run","scope":"first_party"},"why":"measure the symbol"}`},
+			{Content: proofFinal},
+			{Content: proofFinal},
+		}
+		d := runReleaseClosure(t, releaseClosureRepo(t), t.TempDir(), adv, replies, Config{})
+		if d.Category != CategoryUncertain || d.Verdict != VerdictUnknown {
+			t.Fatalf("a zero-candidate partial proof decided: %s/%s", d.Verdict, d.Category)
+		}
+		if len(d.Claims) != 2 {
+			t.Fatalf("original claims changed: %+v", d.Claims)
+		}
+		found := false
+		for _, q := range d.OpenQuestions {
+			if strings.Contains(q, "example.com/unresolved/pkg") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("open questions = %v, want the partial-coverage question", d.OpenQuestions)
+		}
+	})
+
+	t.Run("decision.json carries the runtime observations", func(t *testing.T) {
+		symbols := make([]string, 12)
+		for i := range symbols {
+			symbols[i] = fmt.Sprintf("RuntimeSymbol%02d", i)
+		}
+		out := filepath.Join(t.TempDir(), "out")
+		d := runReleaseClosure(t, releaseClosureRepo(t), t.TempDir(), releaseClosureAdvisory(symbols...),
+			uncertain, Config{Case: Case{OutDir: out}})
+		if d.Category != CategoryCodeNotPresent {
+			t.Fatalf("category = %s, want the runtime release proof", d.Category)
+		}
+		raw, err := os.ReadFile(filepath.Join(out, "decision.json"))
+		if err != nil {
+			t.Fatalf("read decision.json: %v", err)
+		}
+		var reread Decision
+		if err := json.Unmarshal(raw, &reread); err != nil {
+			t.Fatalf("decision.json: %v", err)
+		}
+		if len(reread.RuntimeObservations) == 0 {
+			t.Fatalf("decision.json carries no runtime observations: %s", raw)
+		}
+		cited := map[string]bool{}
+		for _, c := range reread.Claims {
+			for _, id := range c.Observations {
+				cited[id] = true
+			}
+		}
+		for _, o := range reread.RuntimeObservations {
+			if !strings.HasPrefix(o.ID, "rt-") || o.Kind == "" || o.Hash == "" || o.Args == nil {
+				t.Fatalf("incomplete runtime observation = %+v", o)
+			}
+			if !cited[o.ID] {
+				t.Fatalf("runtime observation %s is not cited by a claim", o.ID)
+			}
+		}
+	})
+
+	t.Run("capped seeds do not cap the runtime proof", func(t *testing.T) {
+		symbols := make([]string, 12)
+		for i := range symbols {
+			symbols[i] = fmt.Sprintf("Symbol%02d", i)
+		}
+		d := runReleaseClosure(t, releaseClosureRepo(t), t.TempDir(), releaseClosureAdvisory(symbols...), uncertain, Config{})
+		if d.Category != CategoryCodeNotPresent || d.Verdict != VerdictNotAffected {
+			t.Fatalf("verdict/category = %s/%s, want the complete runtime proof", d.Verdict, d.Category)
+		}
+		for _, symbol := range symbols {
+			c := claimForSubject(d, CheckSymbolAbsent, symbol)
+			if c == nil || c.Status != StatusVerified {
+				t.Fatalf("symbol %s missing from the runtime proof: %+v", symbol, c)
+			}
+		}
+	})
+
+	t.Run("package cap does not omit an advisory module", func(t *testing.T) {
+		repo := t.TempDir()
+		var requires strings.Builder
+		adv := &Advisory{SchemaVersion: AdvisorySchemaVersion, ID: "CVE-2024-0001", Summary: "multi-module"}
+		modules := []string{"example.com/vulnlib"}
+		for i := 2; i <= 5; i++ {
+			modules = append(modules, fmt.Sprintf("example.com/dep%d", i))
+		}
+		for _, module := range modules {
+			fmt.Fprintf(&requires, "require %s v1.3.0\n", module)
+			adv.Affected = append(adv.Affected, AffectedPackage{
+				Ecosystem: "Go",
+				Package:   module,
+				Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.2.0"}},
+				Symbols:   []string{"Run"},
+			})
+		}
+		writeLeanTriageFile(t, repo, "go.mod", "module example.com/product\n\ngo 1.22\n\n"+requires.String())
+		writeLeanTriageFile(t, repo, "main.go", "package product\n\nfunc ServeAgent() {}\n")
+		d := runReleaseClosure(t, repo, t.TempDir(), adv, uncertain, Config{})
+		if d.Category != CategoryCodeNotPresent || d.Verdict != VerdictNotAffected {
+			t.Fatalf("verdict/category = %s/%s, want every advisory module covered", d.Verdict, d.Category)
+		}
+		for _, module := range modules {
+			c := claimForSubject(d, CheckModuleVersion, module)
+			if c == nil || c.Status != StatusVerified || c.Want != "v1.3.0" {
+				t.Fatalf("module %s missing from the runtime proof: %+v", module, c)
+			}
+		}
+	})
+
+	t.Run("a lazy reachable trace blocks the closure", func(t *testing.T) {
+		bin, _ := writeFakeGovulncheck(t, t.TempDir(), lazyGovulncheckSymbolStream)
+		replies := []Reply{{Content: fallbackUncertainFinal}, {Content: fallbackUncertainFinal}, {Content: fallbackUncertainFinal}}
+		d := runReleaseClosure(t, releaseClosureRepo(t), t.TempDir(), releaseClosureAdvisory("Run"), replies,
+			Config{Govulncheck: GovulncheckConfig{Mode: GovulncheckModeLazy, Bin: bin, Timeout: time.Minute}})
+		if d.Category != CategoryUncertain || d.Verdict != VerdictUnknown {
+			t.Fatalf("a reachable trace was overridden: %s/%s", d.Verdict, d.Category)
+		}
+		reachable := claimForSubject(d, CheckGovulncheckReachable, "CVE-2024-0001")
+		if reachable == nil || reachable.Status != StatusVerified {
+			t.Fatalf("reachable claim = %+v, want the late verified trace", reachable)
+		}
+	})
+
+	t.Run("a repaired answer still closes", func(t *testing.T) {
+		const failed = `{"final":{"category":"uncertain","confidence":"low",` +
+			`"summary":"evidence did not verify",` +
+			`"claims":[{"id":"bad","statement":"Run is declared","role":"decisive",` +
+			`"check":"symbol_present","subject":"Run","scope":"first_party","observations":[]}],` +
+			`"open_questions":[]}}`
+		replies := []Reply{{Content: failed}, {Content: fallbackUncertainFinal}, {Content: fallbackUncertainFinal}}
+		d := runReleaseClosure(t, releaseClosureRepo(t), t.TempDir(), releaseClosureAdvisory("Run"), replies, Config{})
+		if d.Category != CategoryCodeNotPresent || !strings.HasPrefix(d.Summary, "[runtime] ") {
+			t.Fatalf("repaired answer was not closed: %s %q", d.Category, d.Summary)
+		}
+	})
+
+	t.Run("a fallback publishes the runtime decision", func(t *testing.T) {
+		const failed = `{"final":{"category":"uncertain","confidence":"low",` +
+			`"summary":"no verified evidence",` +
+			`"claims":[{"id":"bad","statement":"Run is declared","role":"decisive",` +
+			`"check":"symbol_present","subject":"Run","scope":"first_party","observations":[]}],` +
+			`"open_questions":[]}}`
+		primary := &scriptedTriageCompleter{replies: []Reply{{Content: failed}, {Content: failed}}}
+		fallback := &scriptedTriageCompleter{replies: uncertain}
+		cacheDir := t.TempDir()
+		cacheReleaseClosureAdvisory(t, cacheDir, releaseClosureAdvisory("Run"))
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-0001", RepoPath: releaseClosureRepo(t)},
+			Completer:   primary,
+			CacheDir:    cacheDir,
+			Fallbacks:   []FallbackSpec{{Model: "fallback-model", Completer: fallback}},
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if d.Error != "" {
+			t.Fatalf("decision error = %q", d.Error)
+		}
+		if d.Verdict != VerdictNotAffected || d.Category != CategoryCodeNotPresent || !d.Policy.Accepted {
+			t.Fatalf("fallback did not publish the runtime decision: %s/%s/%+v", d.Verdict, d.Category, d.Policy)
+		}
+		if !strings.HasPrefix(d.Summary, "[runtime] ") {
+			t.Fatalf("summary = %q, want the runtime marker before any fallback marker", d.Summary)
+		}
+		if d.Model.Requested != "fallback-model" {
+			t.Fatalf("published model = %q, want the fallback that decided", d.Model.Requested)
+		}
+		if len(d.Fallbacks) != 1 || !d.Fallbacks[0].Accepted {
+			t.Fatalf("fallbacks = %+v, want the accepted runtime decision", d.Fallbacks)
+		}
+	})
+
+	t.Run("a failed supporting duplicate does not discard fresh proof", func(t *testing.T) {
+		repo := releaseClosureRepo(t)
+		adv := releaseClosureAdvisory("Run")
+		graph, err := LoadModuleGraph(repo)
+		if err != nil {
+			t.Fatalf("LoadModuleGraph: %v", err)
+		}
+		env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv, Graph: graph}
+		failed := Claim{
+			ID: "failed", Role: RoleSupporting, Status: StatusUnverified,
+			Check: CheckModuleVersion, Subject: "example.com/vulnlib", Want: "v1.3.0",
+		}
+		answer := verifiedAnswer{
+			Category: CategoryUncertain,
+			Summary:  "abstained",
+			Claims:   []Claim{failed},
+			Policy:   PolicyResult{Reasons: []string{"uncertain"}},
+		}
+		applyReleaseClosure(context.Background(), env, adv, map[string]Observation{}, &answer)
+		if answer.Category != CategoryCodeNotPresent {
+			t.Fatalf("a failed supporting duplicate discarded the runtime proof: %s %+v", answer.Category, answer.Policy)
+		}
+		kept, fresh := false, false
+		for _, c := range answer.Claims {
+			if c.ID == "failed" && c.Status == StatusUnverified {
+				kept = true
+			}
+			if c.Check == CheckModuleVersion && c.Status == StatusVerified {
+				fresh = true
+			}
+		}
+		if !kept || !fresh {
+			t.Fatalf("claims = %+v, want the failed claim kept beside the fresh proof", answer.Claims)
+		}
+	})
+
+	t.Run("prose-only version evidence cannot carry coverage", func(t *testing.T) {
+		repo := releaseClosureRepo(t)
+		adv := &Advisory{
+			SchemaVersion: AdvisorySchemaVersion,
+			ID:            "CVE-2024-0001",
+			Summary:       "prose-only module path",
+			Details:       "The exploit requires `example.com/prose-token`.",
+			Affected: []AffectedPackage{{
+				Ecosystem:   "Go",
+				Package:     "example.com/prose-token/sub",
+				Intervals:   []VersionInterval{{Introduced: "0", Fixed: "1.2.0"}},
+				ImportPaths: []string{"example.com/prose-token/structured"},
+				Symbols:     []string{"Run"},
+			}},
+		}
+		graph := &ModuleGraph{
+			MainPath: "example.com/product",
+			Source:   "gomod",
+			Modules:  []Module{{Path: "example.com/prose-token", Version: "v1.3.0"}},
+		}
+		env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv, Graph: graph}
+		proseVersion := Claim{
+			ID: "prose", Role: RoleDecisive, Status: StatusVerified,
+			Check: CheckModuleVersion, Subject: "example.com/prose-token", Want: "v1.3.0",
+			VersionStatus: VersionNotAffected,
+		}
+		symbol := Claim{
+			ID: "symbol", Role: RoleDecisive, Status: StatusVerified,
+			Check: CheckSymbolAbsent, Subject: "Run", Scope: ScopeAllGo,
+		}
+		absence := Claim{
+			ID: "absence", Role: RoleDecisive, Status: StatusVerified,
+			Check: CheckAbsence, Subject: "example.com/prose-token/structured", Scope: ScopeAllGo,
+		}
+		answer := verifiedAnswer{
+			Category: CategoryUncertain,
+			Summary:  "abstained",
+			Claims:   []Claim{proseVersion, symbol, absence},
+			Policy:   PolicyResult{Reasons: []string{"uncertain"}},
+		}
+		applyReleaseClosure(context.Background(), env, adv, map[string]Observation{}, &answer)
+		if answer.Category != CategoryUncertain || answer.Policy.Accepted ||
+			strings.HasPrefix(answer.Summary, "[runtime] ") {
+			t.Fatalf("a prose-only version claim satisfied coverage: %s %+v", answer.Category, answer.Policy)
+		}
+	})
+
+	t.Run("runtime publishes exactly the policy release basis", func(t *testing.T) {
+		repo := releaseClosureRepo(t)
+		adv := releaseClosureAdvisory("Run")
+		graph, err := LoadModuleGraph(repo)
+		if err != nil {
+			t.Fatalf("LoadModuleGraph: %v", err)
+		}
+		env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv, Graph: graph}
+		version := Claim{
+			ID: "v", Role: RoleSupporting, Status: StatusVerified,
+			Check: CheckModuleVersion, Subject: "example.com/vulnlib", Want: "v1.3.0",
+			VersionStatus: VersionNotAffected,
+		}
+		symbol := Claim{
+			ID: "s", Role: RoleSupporting, Status: StatusVerified,
+			Check: CheckSymbolAbsent, Subject: "Run", Scope: ScopeFirstParty,
+		}
+		answer := verifiedAnswer{
+			Category: CategoryUncertain,
+			Summary:  "abstained",
+			Claims:   []Claim{version, symbol},
+			Policy:   PolicyResult{Reasons: []string{"uncertain"}},
+		}
+		applyReleaseClosure(context.Background(), env, adv, map[string]Observation{}, &answer)
+		want := []string{"module_version:not_affected (supporting claims)"}
+		if answer.Category != CategoryCodeNotPresent || !answer.Policy.Accepted ||
+			!reflect.DeepEqual(answer.Policy.Basis, want) {
+			t.Fatalf("runtime policy = %s %+v, want basis %v", answer.Category, answer.Policy, want)
+		}
+	})
+
+	t.Run("accepted positive is replaced", func(t *testing.T) {
+		repo := releaseClosureRepo(t)
+		adv := releaseClosureAdvisory("Run")
+		graph, err := LoadModuleGraph(repo)
+		if err != nil {
+			t.Fatalf("LoadModuleGraph: %v", err)
+		}
+		env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv, Graph: graph}
+		ctx := context.Background()
+		obs := map[string]Observation{}
+		record := func(id string, kind ObservationKind, args map[string]any) {
+			result, hash, err := ExecuteObservation(ctx, env, kind, args)
+			if err != nil {
+				t.Fatalf("ExecuteObservation(%s): %v", kind, err)
+			}
+			obs[id] = Observation{ID: id, Kind: kind, Args: args, Result: result, Hash: hash}
+		}
+		record("s1", KindSearch, map[string]any{"subject": "Run", "scope": string(ScopeFirstParty)})
+		record("m1", KindModules, map[string]any{"path": "example.com/vulnlib"})
+		claims := verifyClaimsForCategory(ctx, env, CategoryVulnerable, []Claim{
+			{ID: "occ", Role: RoleDecisive, Check: CheckOccurrence, Subject: "Run", Scope: ScopeFirstParty, Observations: []string{"s1"}},
+			{ID: "ver", Role: RoleDecisive, Check: CheckModuleVersion, Subject: "example.com/vulnlib", Want: "v1.3.0", Observations: []string{"m1"}},
+		}, obs)
+		answer := verifiedAnswer{
+			Category: CategoryVulnerable,
+			Summary:  "first-party code calls the vulnerable symbol",
+			Claims:   claims,
+			Policy:   decide(CategoryVulnerable, claims, adv, nil),
+		}
+		if !answer.Policy.Accepted {
+			t.Fatalf("the positive fixture is not accepted before closure: %+v", answer.Policy)
+		}
+		applyReleaseClosure(ctx, env, adv, obs, &answer)
+		if answer.Category != CategoryCodeNotPresent || !answer.Policy.Accepted {
+			t.Fatalf("accepted positive was not replaced: %s %+v", answer.Category, answer.Policy)
+		}
+		if !strings.HasPrefix(answer.Summary, "[runtime] ") {
+			t.Fatalf("summary = %q, want the runtime prefix", answer.Summary)
+		}
+		if !basisContains(answer.Policy.Basis, "module_version:not_affected") {
+			t.Fatalf("basis = %v, want the release basis", answer.Policy.Basis)
+		}
+		if len(answer.Claims) < 3 {
+			t.Fatalf("runtime proof not appended: %+v", answer.Claims)
+		}
+	})
+
+	t.Run("interrupted or blocked closure leaves the answer intact", func(t *testing.T) {
+		repo := releaseClosureRepo(t)
+		adv := releaseClosureAdvisory("Run")
+		graph, err := LoadModuleGraph(repo)
+		if err != nil {
+			t.Fatalf("LoadModuleGraph: %v", err)
+		}
+		env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv, Graph: graph}
+		obs := map[string]Observation{}
+		base := verifiedAnswer{
+			Category: CategoryUncertain,
+			Summary:  "abstained",
+			Claims: []Claim{{
+				ID: "probe", Role: RoleDecisive, Check: CheckModuleVersion,
+				Subject: "example.com/vulnlib", Want: "v1.3.0", Status: StatusVerified,
+				VersionStatus: VersionNotAffected,
+			}},
+			Policy: PolicyResult{Reasons: []string{"uncertain"}},
+		}
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+		got := base
+		got.Claims = append([]Claim(nil), base.Claims...)
+		applyReleaseClosure(cancelled, env, adv, obs, &got)
+		if !reflect.DeepEqual(got, base) {
+			t.Fatalf("an interrupted closure mutated the answer:\n got %+v\nwant %+v", got, base)
+		}
+		blocked := base
+		blocked.Claims = append([]Claim{{
+			ID: "reach", Role: RoleSupporting, Status: StatusVerified,
+			Check: CheckGovulncheckReachable, Subject: "CVE-2024-0001",
+		}}, base.Claims...)
+		got = blocked
+		got.Claims = append([]Claim(nil), blocked.Claims...)
+		applyReleaseClosure(context.Background(), env, adv, obs, &got)
+		if !reflect.DeepEqual(got, blocked) {
+			t.Fatalf("a supporting reachable trace did not block closure:\n got %+v\nwant %+v", got, blocked)
+		}
+	})
+}
+
+// gateRunRepo writes a vendored product whose only reaching call sits inside
+// a condition testing an opt-in flag with the requested literal default.
+func gateRunRepo(t *testing.T, defaultOn bool) string {
+	t.Helper()
+	repo := reachingVendoredRepo(t)
+	value := "false"
+	if defaultOn {
+		value = "true"
+	}
+	writeLeanTriageFile(t, repo, "main.go", fmt.Sprintf(`package product
+
+import "example.com/vulnlib"
+
+var enableBeta = flag.Bool("enable-beta", %s, "")
+
+func ServeAgent() {
+	if flag.GetBool("enable-beta") {
+		vuln.Run()
+	}
+}
+`, value))
+	return repo
+}
+
+// configGateRunRepo places the false-default flag registration in a config
+// package; the condition in main reads it through the import alias.
+func configGateRunRepo(t *testing.T) string {
+	t.Helper()
+	repo := reachingVendoredRepo(t)
+	writeLeanTriageFile(t, repo, "config/config.go", `package config
+
+import "flag"
+
+var EnableBeta = flag.Bool("enable-beta", false, "")
+`)
+	writeLeanTriageFile(t, repo, "main.go", `package product
+
+import (
+	"example.com/product/config"
+	"example.com/vulnlib"
+)
+
+func ServeAgent() {
+	if config.GetBool("enable-beta") {
+		vuln.Run()
+	}
+}
+`)
+	return repo
+}
+
+// prerequisiteRunRepo writes a vendored product with a reaching function and
+// no opt-in condition. Its reaching-function line is never a gate.
+func prerequisiteRunRepo(t *testing.T) string {
+	t.Helper()
+	repo := reachingVendoredRepo(t)
+	writeLeanTriageFile(t, repo, "main.go", `package product
+
+import "example.com/vulnlib"
+
+func ServeAgent() {
+	vuln.Run()
+}
+`)
+	return repo
+}
+
+// gateTestOSV names the advisory package and a required mechanism in prose.
+const gateTestOSV = `{
+  "id": "CVE-2024-0001",
+  "summary": "vulnlib command injection",
+  "details": "The exploit requires ` + "`example.com/mechanism/authz`" + `.",
+  "affected": [
+    {
+      "package": {"ecosystem": "Go", "name": "example.com/vulnlib"},
+      "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.2.0"}]}],
+      "ecosystem_specific": {"imports": [{"path": "example.com/vulnlib", "symbols": ["Run"]}]}
+    }
+  ]
+}`
+
+func runGateCase(t *testing.T, repo, osv string, replies []Reply) *Decision {
+	t.Helper()
+	client := leanAdvisoryServerFor(t, "CVE-2024-0001", osv)
+	d, err := Run(context.Background(), Config{
+		Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+		Completer:   &scriptedTriageCompleter{replies: replies},
+		HTTP:        client,
+		CacheDir:    t.TempDir(),
+		Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	return d
+}
+
+func TestRunGateVerdicts(t *testing.T) {
+	readMain := `{"tool":"read","args":{"path":"main.go","start":1,"end":30},"why":"read the gate site"}`
+	searchRun := `{"tool":"search","args":{"subject":"Run","scope":"first_party"},"why":"find the vulnerable call"}`
+	modules := `{"tool":"modules","args":{"path":"example.com/vulnlib"},"why":"measure the version"}`
+	searchPrerequisite := `{"tool":"search","args":{"subject":"example.com/mechanism/authz","scope":"all_go"},"why":"measure the prerequisite"}`
+	gatedFinal := `{"final":{"category":"requires_configuration","confidence":"high",` +
+		`"summary":"The only reaching call is behind a false-default option.",` +
+		`"claims":[` +
+		`{"id":"c1","statement":"the option encloses the vulnerable call","role":"decisive",` +
+		`"check":"quote","subject":"main.go","quote":"flag.GetBool(\"enable-beta\")","observations":["obs-1"]},` +
+		`{"id":"c2","statement":"Run occurs in first-party code","role":"decisive",` +
+		`"check":"occurrence","subject":"Run","scope":"first_party","observations":["obs-2"]}` +
+		`],"open_questions":[]}}`
+	vulnerableFinal := `{"final":{"category":"vulnerable","confidence":"high",` +
+		`"summary":"First-party code calls the affected vulnlib.Run and no gate disables it.",` +
+		`"claims":[` +
+		`{"id":"c1","statement":"Run occurs in first-party code","role":"decisive",` +
+		`"check":"occurrence","subject":"Run","scope":"first_party","observations":["obs-1"]},` +
+		`{"id":"c2","statement":"vulnlib is installed at an affected version","role":"decisive",` +
+		`"check":"module_version","subject":"example.com/vulnlib","want":"v1.0.0","observations":["obs-2"]}` +
+		`],"open_questions":[]}}`
+	reachingFinal := `{"final":{"category":"requires_dependency","confidence":"high",` +
+		`"summary":"The reaching function requires a mechanism the build closure does not contain.",` +
+		`"claims":[` +
+		`{"id":"c1","statement":"ServeAgent is the reaching function","role":"decisive",` +
+		`"check":"quote","subject":"main.go","quote":"func ServeAgent() {","observations":["obs-1"]},` +
+		`{"id":"c2","statement":"Run occurs in first-party code","role":"decisive",` +
+		`"check":"occurrence","subject":"Run","scope":"first_party","observations":["obs-2"]},` +
+		`{"id":"c3","statement":"the advisory prerequisite has no occurrence","role":"decisive",` +
+		`"check":"absence","subject":"example.com/mechanism/authz","scope":"all_go","observations":["obs-3"]}` +
+		`],"open_questions":[]}}`
+	quoteClaim := func(d *Decision, id string) Claim {
+		t.Helper()
+		for _, c := range d.Claims {
+			if c.ID == id {
+				return c
+			}
+		}
+		t.Fatalf("claim %s missing from %+v", id, d.Claims)
+		return Claim{}
+	}
+
+	t.Run("false-default opt-in gate closes", func(t *testing.T) {
+		d := runGateCase(t, gateRunRepo(t, false), leanTestOSV, []Reply{
+			{Content: readMain}, {Content: searchRun}, {Content: gatedFinal},
+		})
+		if d.Verdict != VerdictNotAffected || d.Category != CategoryRequiresConfiguration || !d.Policy.Accepted {
+			t.Fatalf("decision = %s/%s accepted=%v reasons=%v", d.Verdict, d.Category, d.Policy.Accepted, d.Policy.Reasons)
+		}
+		if c := quoteClaim(d, "c1"); !c.GateVerified || !strings.HasSuffix(c.Reason, "; runtime: opt-in flag gate verified") {
+			t.Fatalf("gate claim = %+v, want the verified narrow-gate annotation", c)
+		}
+	})
+
+	t.Run("config-package opt-in gate closes", func(t *testing.T) {
+		final := `{"final":{"category":"requires_configuration","confidence":"high",` +
+			`"summary":"The only reaching call is behind a false-default config flag.",` +
+			`"claims":[` +
+			`{"id":"c1","statement":"the config flag encloses the vulnerable call","role":"decisive",` +
+			`"check":"quote","subject":"main.go","quote":"config.GetBool(\"enable-beta\")","observations":["obs-1"]},` +
+			`{"id":"c2","statement":"Run occurs in first-party code","role":"decisive",` +
+			`"check":"occurrence","subject":"Run","scope":"first_party","observations":["obs-2"]}` +
+			`],"open_questions":[]}}`
+		d := runGateCase(t, configGateRunRepo(t), leanTestOSV, []Reply{
+			{Content: readMain}, {Content: searchRun}, {Content: final},
+		})
+		if d.Verdict != VerdictNotAffected || d.Category != CategoryRequiresConfiguration || !d.Policy.Accepted {
+			t.Fatalf("decision = %s/%s accepted=%v reasons=%v", d.Verdict, d.Category, d.Policy.Accepted, d.Policy.Reasons)
+		}
+		if c := quoteClaim(d, "c1"); !c.GateVerified || !strings.HasSuffix(c.Reason, "; runtime: opt-in flag gate verified") {
+			t.Fatalf("gate claim = %+v, want the verified narrow-gate annotation", c)
+		}
+	})
+
+	t.Run("true-default feature stays exploitable", func(t *testing.T) {
+		d := runGateCase(t, gateRunRepo(t, true), leanTestOSV, []Reply{
+			{Content: searchRun}, {Content: modules}, {Content: vulnerableFinal},
+		})
+		if d.Verdict != VerdictExploitable || d.Category != CategoryVulnerable || !d.Policy.Accepted {
+			t.Fatalf("decision = %s/%s accepted=%v reasons=%v", d.Verdict, d.Category, d.Policy.Accepted, d.Policy.Reasons)
+		}
+	})
+
+	t.Run("forced gate on a true default is annotated, not rejected", func(t *testing.T) {
+		d := runGateCase(t, gateRunRepo(t, true), leanTestOSV, []Reply{
+			{Content: readMain}, {Content: searchRun}, {Content: gatedFinal},
+		})
+		if d.Verdict != VerdictNotAffected || d.Category != CategoryRequiresConfiguration || !d.Policy.Accepted {
+			t.Fatalf("decision = %s/%s accepted=%v reasons=%v", d.Verdict, d.Category, d.Policy.Accepted, d.Policy.Reasons)
+		}
+		if c := quoteClaim(d, "c1"); c.GateVerified || !strings.HasSuffix(c.Reason, "; runtime: quote verified; the gate is not machine-verified") {
+			t.Fatalf("gate claim = %+v, want the unverified gate annotation and admission", c)
+		}
+	})
+
+	t.Run("failed R1 fact does not veto a valid gate", func(t *testing.T) {
+		repo := gateRunRepo(t, false)
+		writeLeanTriageFile(t, repo, "notes.go", "package product\n\nconst guard = \"example.com/mechanism/authz\"\n")
+		final := `{"final":{"category":"requires_configuration","confidence":"high",` +
+			`"summary":"The opt-in gate blocks the call; the R1 search is a report fact.",` +
+			`"claims":[` +
+			`{"id":"c1","statement":"the flag condition encloses the call","role":"decisive",` +
+			`"check":"quote","subject":"main.go","quote":"flag.GetBool(\"enable-beta\")","observations":["obs-1"]},` +
+			`{"id":"c2","statement":"Run occurs in first-party code","role":"decisive",` +
+			`"check":"occurrence","subject":"Run","scope":"first_party","observations":["obs-2"]},` +
+			`{"id":"c3","statement":"the advisory prerequisite has no occurrence","role":"decisive",` +
+			`"check":"absence","subject":"example.com/mechanism/authz","scope":"all_go","observations":["obs-3"]}` +
+			`],"open_questions":[]}}`
+		d := runGateCase(t, repo, gateTestOSV, []Reply{
+			{Content: readMain}, {Content: searchRun}, {Content: searchPrerequisite}, {Content: final},
+		})
+		if d.Verdict != VerdictNotAffected || d.Category != CategoryRequiresConfiguration || !d.Policy.Accepted {
+			t.Fatalf("decision = %s/%s accepted=%v reasons=%v", d.Verdict, d.Category, d.Policy.Accepted, d.Policy.Reasons)
+		}
+		if c := quoteClaim(d, "c3"); c.Role != RoleDecisive || c.Status != StatusRefuted {
+			t.Fatalf("R1 fact = role %s status %s, want the submitted role and the fact-level refutation", c.Role, c.Status)
+		}
+		if d.Error != "" {
+			t.Fatalf("a failed R1 fact triggered repair/error: %q", d.Error)
+		}
+	})
+
+	t.Run("non-gate quote and prerequisite absence are admitted with annotation", func(t *testing.T) {
+		d := runGateCase(t, prerequisiteRunRepo(t), gateTestOSV, []Reply{
+			{Content: readMain}, {Content: searchRun}, {Content: searchPrerequisite}, {Content: reachingFinal},
+		})
+		if d.Verdict != VerdictNotAffected || d.Category != CategoryRequiresDependency || !d.Policy.Accepted {
+			t.Fatalf("decision = %s/%s accepted=%v reasons=%v", d.Verdict, d.Category, d.Policy.Accepted, d.Policy.Reasons)
+		}
+		if c := quoteClaim(d, "c1"); c.GateVerified || !strings.HasSuffix(c.Reason, "; runtime: quote verified; the gate is not machine-verified") {
+			t.Fatalf("quote claim = %+v, want the unverified gate annotation and admission", c)
+		}
+		if c := quoteClaim(d, "c3"); c.Role != RoleDecisive {
+			t.Fatalf("prerequisite absence role = %s, want the submitted decisive role", c.Role)
+		}
+	})
 }

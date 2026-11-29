@@ -62,6 +62,10 @@ type Env struct {
 	// GovulncheckScan is the scan measured before the session. The two
 	// govulncheck checks read it; observations re-execute through the cache.
 	GovulncheckScan *GovulncheckScan
+	// Graph is the module graph loaded once before the session. The policy
+	// reads vendoring and module ownership from it; it is never reconstructed
+	// per policy call.
+	Graph *ModuleGraph
 }
 
 // Coverage reports how many files a scan attempted and how many it could not
@@ -93,6 +97,8 @@ func ExecuteObservation(ctx context.Context, env Env, kind ObservationKind, args
 		text, err = executeModules(env.Repo, env.Advisory, args)
 	case KindFixCheck:
 		text, err = executeFixCheck(ctx, env, args)
+	case KindReleaseCheck:
+		text, err = executeReleaseCheck(ctx, env, args)
 	case KindGovulncheck:
 		text, err = executeGovulncheck(env)
 	case KindFetch:
@@ -143,7 +149,7 @@ func executeGovulncheck(env Env) (string, error) {
 // cache, so a reference that disappears from the network still verifies.
 func ReplayObservation(ctx context.Context, env Env, o Observation) (string, error) {
 	switch o.Kind {
-	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindGovulncheck, KindFetch:
+	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindReleaseCheck, KindGovulncheck, KindFetch:
 		result, _, err := ExecuteObservation(ctx, env, o.Kind, o.Args)
 		return result, err
 	default:
@@ -864,7 +870,7 @@ func measureFixCheck(ctx context.Context, env Env, module string) (fixCheckResul
 		res.note = fmt.Sprintf("advisory names no import path or declared symbol for %s", module)
 		return res, nil
 	}
-	compared, differing, missing := 0, 0, 0
+	compared, differing, missing, unreadable := 0, 0, 0, 0
 	for _, rel := range packages {
 		if err := ctx.Err(); err != nil {
 			return fixCheckResult{}, err
@@ -874,14 +880,22 @@ func measureFixCheck(ctx context.Context, env Env, module string) (fixCheckResul
 		line := fixCheckSymbolResult{symbol: fixCheckDisplay(module, rel)}
 		switch {
 		case installedOK && fixedOK:
-			compared++
-			if changed := fixCheckPackageDiff(installedDir, fixedDir, rel, installedFiles, fixedFiles); len(changed) == 0 {
-				line.status = fixCheckIdentical
-				line.file = fmt.Sprintf("%d files", len(installedFiles))
-			} else {
+			changed, complete := fixCheckPackageDiff(installedDir, fixedDir, rel, installedFiles, fixedFiles)
+			switch {
+			case len(changed) > 0:
 				line.status = fixCheckDiffers
 				line.file = strings.Join(changed, ", ")
 				differing++
+			case complete:
+				line.status = fixCheckIdentical
+				line.file = fmt.Sprintf("%d files", len(installedFiles))
+				compared++
+			default:
+				// A package whose files could not all be read was not
+				// measured; it can never count as identical.
+				line.status = fixCheckUnknown
+				line.file = "unreadable file"
+				unreadable++
 			}
 		case installedOK:
 			missing++
@@ -900,16 +914,176 @@ func measureFixCheck(ctx context.Context, env Env, module string) (fixCheckResul
 	switch {
 	case differing > 0:
 		res.status = fixCheckDiffers
-	case compared > 0 && missing == 0:
+	case compared > 0 && missing == 0 && unreadable == 0:
 		res.status = fixCheckIdentical
 	default:
-		if compared == 0 {
+		switch {
+		case unreadable > 0:
+			res.note = fmt.Sprintf("%d of %d vulnerable packages could not be read", unreadable, len(packages))
+		case compared == 0:
 			res.note = "no vulnerable package of the advisory was found in both the installed and the fixed source"
-		} else {
+		default:
 			res.note = fmt.Sprintf("%d of %d vulnerable packages are missing from one of the two versions", missing, len(packages))
 		}
 	}
 	return res, nil
+}
+
+// executeReleaseCheck compares every advisory package of one module between
+// the snapshot's vendor tree and the published release at the installed
+// version. Only a copy the module author published counts: the vendor tree,
+// the advisory module sources and a replacement are never the comparison.
+func executeReleaseCheck(ctx context.Context, env Env, args map[string]any) (string, error) {
+	module, ok := obsArgString(args, "module")
+	module = strings.TrimSpace(module)
+	if !ok || module == "" {
+		return "", fmt.Errorf("releasecheck: module is required")
+	}
+	if !validModulePath(module) {
+		return "", fmt.Errorf("releasecheck: %q is not a module path", module)
+	}
+	res, err := measureReleaseCheck(ctx, env, module)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "releasecheck %s installed=%s status=%s", res.module, res.installed, res.status)
+	for _, pkg := range res.symbols {
+		detail := pkg.file
+		if detail == "" {
+			detail = "none"
+		}
+		fmt.Fprintf(&b, "\n%s: %s (%s)", pkg.symbol, pkg.status, detail)
+	}
+	if res.status == fixCheckUnknown && res.note != "" {
+		b.WriteString("\nnote: ")
+		b.WriteString(res.note)
+	}
+	return b.String(), nil
+}
+
+// measureReleaseCheck compares the advisory packages of module between
+// <repo>/vendor/<module> and the published copy of the selected version. A
+// missing side, an unreadable file or a package the advisory names but the
+// module does not carry never becomes identical.
+func measureReleaseCheck(ctx context.Context, env Env, module string) (fixCheckResult, error) {
+	res := fixCheckResult{module: module, installed: "unknown", status: fixCheckUnknown}
+	if err := ctx.Err(); err != nil {
+		return fixCheckResult{}, err
+	}
+	graph, err := LoadModuleGraph(env.Repo)
+	if err != nil {
+		res.note = "module graph: " + err.Error()
+		return res, nil
+	}
+	if !graph.Vendored {
+		res.note = fmt.Sprintf("snapshot is not vendored; %s has no vendor source", module)
+		return res, nil
+	}
+	installed := fixCheckGraphVersion(graph, module)
+	if installed != "" {
+		res.installed = installed
+	}
+	if installed == "" {
+		res.note = fmt.Sprintf("module %s is not selected in the module graph", module)
+		return res, nil
+	}
+	vendorDir := filepath.Join(env.Repo, "vendor", filepath.FromSlash(module))
+	if !isSourceDir(vendorDir) {
+		res.note = fmt.Sprintf("vendor source unavailable for %s@%s", module, installed)
+		return res, nil
+	}
+	releaseDir, ok := env.Sources.ReleaseDir(module, installed)
+	if !ok {
+		res.note = fmt.Sprintf("published release %s@%s is unavailable; rerun with --download-modules", module, installed)
+		return res, nil
+	}
+	packages := releaseCheckPackages(env.Advisory, graph, module)
+	if len(packages) == 0 {
+		res.note = fmt.Sprintf("advisory names no package of %s", module)
+		return res, nil
+	}
+	compared, differing, unavailable, unreadable := 0, 0, 0, 0
+	for _, rel := range packages {
+		if err := ctx.Err(); err != nil {
+			return fixCheckResult{}, err
+		}
+		vendorFiles, vendorOK := fixCheckPackageFiles(vendorDir, rel)
+		releaseFiles, releaseOK := fixCheckPackageFiles(releaseDir, rel)
+		line := fixCheckSymbolResult{symbol: fixCheckDisplay(module, rel)}
+		switch {
+		case vendorOK && releaseOK:
+			changed, complete := fixCheckPackageDiff(vendorDir, releaseDir, rel, vendorFiles, releaseFiles)
+			switch {
+			case len(changed) > 0:
+				line.status = fixCheckDiffers
+				line.file = strings.Join(changed, ", ")
+				differing++
+			case complete:
+				line.status = fixCheckIdentical
+				line.file = fmt.Sprintf("%d files", len(vendorFiles))
+				compared++
+			default:
+				line.status = fixCheckUnknown
+				line.file = "unreadable file"
+				unreadable++
+			}
+		case vendorOK:
+			line.status = fixCheckUnknown
+			line.file = fmt.Sprintf("missing from the published release; %d files in vendor", len(vendorFiles))
+			unavailable++
+		case releaseOK:
+			line.status = fixCheckUnknown
+			line.file = fmt.Sprintf("missing from vendor; %d files in the published release", len(releaseFiles))
+			unavailable++
+		default:
+			line.status = fixCheckUnknown
+			line.file = "missing from vendor and the published release"
+			unavailable++
+		}
+		res.symbols = append(res.symbols, line)
+	}
+	switch {
+	case differing > 0:
+		res.status = fixCheckDiffers
+	case compared > 0 && unavailable == 0 && unreadable == 0:
+		res.status = fixCheckIdentical
+	default:
+		switch {
+		case unavailable > 0:
+			res.note = fmt.Sprintf("%d of %d packages could not be compared", unavailable, len(packages))
+		case unreadable > 0:
+			res.note = fmt.Sprintf("%d of %d packages could not be read", unreadable, len(packages))
+		default:
+			res.note = fmt.Sprintf("no advisory package of %s was compared", module)
+		}
+	}
+	return res, nil
+}
+
+// releaseCheckPackages names every module-relative package directory the
+// advisory attributes to module: the explicit import paths of an entry, else
+// its named package. Unlike the fixed-release check there is no symbol cap or
+// declaration fallback: a release comparison must cover the whole advisory
+// package set.
+func releaseCheckPackages(adv *Advisory, graph *ModuleGraph, module string) []string {
+	if adv == nil {
+		return nil
+	}
+	var pkgs []string
+	for _, p := range adv.GoPackages() {
+		if !affectedPackageProvidedBy(p, graph, module) {
+			continue
+		}
+		if len(p.ImportPaths) == 0 {
+			pkgs = append(pkgs, strings.TrimSpace(p.Package))
+			continue
+		}
+		for _, ip := range p.ImportPaths {
+			pkgs = append(pkgs, strings.TrimSpace(ip))
+		}
+	}
+	return fixCheckRelPaths(module, pkgs)
 }
 
 // fixCheckPackages lists the module-relative directories to compare: the
@@ -961,6 +1135,11 @@ func fixCheckRelPaths(module string, pkgs []string) []string {
 		rel := "."
 		if p != module {
 			rel = strings.TrimPrefix(p, module+"/")
+			// The advisory text is external input: a path segment that
+			// escapes the module or names no package is not a package.
+			if !validModulePath(rel) {
+				continue
+			}
 		}
 		if seen[rel] {
 			continue
@@ -1001,10 +1180,12 @@ func fixCheckPackageFiles(moduleDir, rel string) ([]string, bool) {
 	return files, len(files) > 0
 }
 
-// fixCheckPackageDiff returns the file names that differ between the two
-// package directories (changed content, or present on one side only), at most
-// four; an empty result means the packages are byte-identical.
-func fixCheckPackageDiff(installedDir, fixedDir, rel string, installedFiles, fixedFiles []string) []string {
+// fixCheckPackageDiff returns the file names that differ between the installed
+// package directory and a comparison directory (the fixed release, or the
+// published release at the installed version): changed content, or present on
+// one side only, at most four. complete is false when a file could not be
+// read, so an empty result is byte-identical only when complete.
+func fixCheckPackageDiff(installedDir, comparisonDir, rel string, installedFiles, comparisonFiles []string) (changed []string, complete bool) {
 	in := func(list []string, name string) bool {
 		for _, n := range list {
 			if n == name {
@@ -1013,29 +1194,33 @@ func fixCheckPackageDiff(installedDir, fixedDir, rel string, installedFiles, fix
 		}
 		return false
 	}
-	var changed []string
+	complete = true
 	note := func(name string) {
 		if len(changed) < 4 {
 			changed = append(changed, name)
 		}
 	}
 	for _, name := range installedFiles {
-		if !in(fixedFiles, name) {
-			note(name + " (missing in fixed)")
+		if !in(comparisonFiles, name) {
+			note(name + " (missing in comparison)")
 			continue
 		}
 		a, errA := os.ReadFile(filepath.Join(installedDir, filepath.FromSlash(rel), name))
-		b, errB := os.ReadFile(filepath.Join(fixedDir, filepath.FromSlash(rel), name))
-		if errA != nil || errB != nil || !bytes.Equal(a, b) {
+		b, errB := os.ReadFile(filepath.Join(comparisonDir, filepath.FromSlash(rel), name))
+		if errA != nil || errB != nil {
+			complete = false
+			continue
+		}
+		if !bytes.Equal(a, b) {
 			note(name)
 		}
 	}
-	for _, name := range fixedFiles {
+	for _, name := range comparisonFiles {
 		if !in(installedFiles, name) {
 			note(name + " (missing in installed)")
 		}
 	}
-	return changed
+	return changed, complete
 }
 
 // fixCheckInstalledSource resolves the installed source: the materialized or

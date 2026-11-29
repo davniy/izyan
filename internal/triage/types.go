@@ -117,6 +117,11 @@ const (
 	// mean the fix is already present (a pseudo-version pinned at the fix
 	// commit reads as affected by semver while carrying the fixed code).
 	KindFixCheck ObservationKind = "fixcheck"
+	// KindReleaseCheck compares every advisory package of one module between
+	// the snapshot's vendor tree and the published release the product
+	// installed: byte-identical packages mean the vendored code is the
+	// release the module author published.
+	KindReleaseCheck ObservationKind = "releasecheck"
 )
 
 // KindGovulncheck runs govulncheck over the snapshot once (raw stream cached,
@@ -193,6 +198,10 @@ const (
 	// CheckFixedCodePresent requires that the advisory symbols of the module
 	// named by Subject are identical in the installed and the fixed release.
 	CheckFixedCodePresent CheckKind = "fixed_code_present"
+	// CheckReleaseCodeMatches requires that every advisory package of the
+	// module named by Subject is byte-identical between the snapshot's vendor
+	// tree and the published release at the installed version.
+	CheckReleaseCodeMatches CheckKind = "release_code_matches"
 	// CheckQuote requires Quote to appear verbatim in the file named by
 	// Subject and in a cited read observation.
 	CheckQuote CheckKind = "quote"
@@ -212,7 +221,7 @@ const (
 // Valid reports whether c is a recognized check.
 func (c CheckKind) Valid() bool {
 	switch c {
-	case CheckSymbolPresent, CheckSymbolAbsent, CheckOccurrence, CheckAbsence, CheckModuleVersion, CheckQuote, CheckSymbolLive, CheckSymbolNotLive, CheckTransitiveImport, CheckFixedCodePresent, CheckGovulncheckReachable, CheckGovulncheckUnreachable, CheckOther:
+	case CheckSymbolPresent, CheckSymbolAbsent, CheckOccurrence, CheckAbsence, CheckModuleVersion, CheckQuote, CheckSymbolLive, CheckSymbolNotLive, CheckTransitiveImport, CheckFixedCodePresent, CheckReleaseCodeMatches, CheckGovulncheckReachable, CheckGovulncheckUnreachable, CheckOther:
 		return true
 	}
 	return false
@@ -249,6 +258,12 @@ type Claim struct {
 	Observations []string     `json:"observations,omitempty"`
 	Status       VerifyStatus `json:"status"`
 	Reason       string       `json:"reason,omitempty"`
+	// VersionStatus and ReplacedBy annotate a verified module_version claim:
+	// the advisory verdict on the installed release and the replacement
+	// target recorded by the graph. The verifier derives both; a model value
+	// never survives verification.
+	VersionStatus VersionStatus `json:"version_status,omitempty"`
+	ReplacedBy    string        `json:"replaced_by,omitempty"`
 	// Bound records that the verifier tied Subject to the advisory by
 	// measurement (for example the subject is declared inside the affected
 	// module's source) even when the advisory text does not name it.
@@ -356,6 +371,10 @@ type ModuleGraph struct {
 	Modules   []Module `json:"modules"`
 	Source    string   `json:"source,omitempty"` // vendor|gomod
 	Vendored  bool     `json:"vendored,omitempty"`
+	// Replacements maps a selected module path to its replacement as written
+	// after "=>" in go.mod or vendor/modules.txt. The selected path and
+	// version stay in Modules; the target never replaces them.
+	Replacements map[string]string `json:"replacements,omitempty"`
 }
 
 // ModuleSources records where the source of each dependency module can be
@@ -374,6 +393,11 @@ type ModuleSources struct {
 	// release named by the advisory; FixedVersions holds those versions.
 	FixedDirs     map[string]string `json:"fixed_dirs,omitempty"`
 	FixedVersions map[string]string `json:"fixed_versions,omitempty"`
+	// ReleaseDirs maps "<module>@<version>" to the source directory of the
+	// release the module author published at that exact version. Only the
+	// installed release is ever recorded here, and never the vendor tree or a
+	// replacement.
+	ReleaseDirs map[string]string `json:"release_dirs,omitempty"`
 }
 
 // Lookup returns the selected version of path, if present.

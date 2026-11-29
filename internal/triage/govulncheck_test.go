@@ -1251,7 +1251,7 @@ func TestRunGovulncheckSingleFlight(t *testing.T) {
 		release := make(chan struct{})
 		ownerDone := make(chan *GovulncheckScan, 1)
 		go func() {
-			ownerDone <- withGovulncheckFlight(context.Background(), key, 0, func() *GovulncheckScan {
+			ownerDone <- withGovulncheckFlight(context.Background(), key, GovulncheckDeciding, 0, func() *GovulncheckScan {
 				close(started)
 				<-release
 				return &GovulncheckScan{Status: govulncheckStatusOK}
@@ -1265,7 +1265,7 @@ func TestRunGovulncheckSingleFlight(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
 		begin := time.Now()
-		waited := withGovulncheckFlight(ctx, key, 0, func() *GovulncheckScan {
+		waited := withGovulncheckFlight(ctx, key, GovulncheckDeciding, 0, func() *GovulncheckScan {
 			t.Error("a waiter executed the cancelled flight")
 			return nil
 		})
@@ -1298,7 +1298,7 @@ func TestRunGovulncheckSingleFlight(t *testing.T) {
 		release := make(chan struct{})
 		ownerDone := make(chan *GovulncheckScan, 1)
 		go func() {
-			ownerDone <- withGovulncheckFlight(context.Background(), key, 0, func() *GovulncheckScan {
+			ownerDone <- withGovulncheckFlight(context.Background(), key, GovulncheckDeciding, 0, func() *GovulncheckScan {
 				close(started)
 				<-release
 				return &GovulncheckScan{Status: govulncheckStatusOK, Reason: "owner measurement"}
@@ -1310,7 +1310,7 @@ func TestRunGovulncheckSingleFlight(t *testing.T) {
 			t.Fatal("timed out waiting for the flight owner")
 		}
 		begin := time.Now()
-		waited := withGovulncheckFlight(context.Background(), key, 50*time.Millisecond, func() *GovulncheckScan {
+		waited := withGovulncheckFlight(context.Background(), key, GovulncheckBestEffort, 50*time.Millisecond, func() *GovulncheckScan {
 			t.Error("the bounded waiter executed the flight")
 			return nil
 		})
@@ -1589,11 +1589,14 @@ func TestGovulncheckBestEffortBudget(t *testing.T) {
 		dir := t.TempDir()
 		started := filepath.Join(dir, "started")
 		success := filepath.Join(dir, "success")
+		// The timed-out attempt emits a complete-looking stream before it
+		// blocks: parseable bytes must not be published once the cap expired.
 		script := "if [ -f '" + success + "' ]; then\n" +
 			"cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n" +
 			"exit 0\n" +
 			"fi\n" +
 			"printf 'started\\n' > '" + started + "'\n" +
+			"cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n" +
 			"sleep 30\n"
 		bin, logPath := writeGovulncheckFake(t, t.TempDir(), script)
 		env := Env{Repo: repo, CacheDir: t.TempDir()}
@@ -1634,15 +1637,17 @@ func TestGovulncheckBestEffortBudget(t *testing.T) {
 		repo := govulncheckRootsRepo(t)
 		dir := t.TempDir()
 		rootStarted := filepath.Join(dir, "root-started")
+		// Every root starts and blocks: the parallel workers are all cut by
+		// the cap, and nothing may be published or recorded from the prefix.
+		blockRoot := "    printf 'started\\n' > '" + rootStarted + "'\n" +
+			"    sleep 30;;\n"
 		script := "case \" $* \" in\n" +
 			"  *\" ./... \"*)\n" +
 			"    printf 'govulncheck: loading packages: \\nfull pattern failed\\n' >&2\n" +
 			"    exit 1;;\n" +
-			"  *\" ./build/... \"*)\n" +
-			"    cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n;;\n" +
-			"  *\" ./cmd/... \"*)\n" +
-			"    printf 'started\\n' > '" + rootStarted + "'\n" +
-			"    sleep 30;;\n" +
+			"  *\" ./build/... \"*)\n" + blockRoot +
+			"  *\" ./cmd/... \"*)\n" + blockRoot +
+			"  *\" ./pkg/... \"*)\n" + blockRoot +
 			"esac\n" +
 			"exit 0\n"
 		bin, logPath := writeGovulncheckFake(t, t.TempDir(), script)
@@ -1657,8 +1662,8 @@ func TestGovulncheckBestEffortBudget(t *testing.T) {
 			t.Fatalf("root fallback = %s (%s), want the corroboration timeout", scan.Status, scan.Reason)
 		}
 		waitForGovulncheckMarker(t, rootStarted)
-		if !reflect.DeepEqual(scan.FailedRoots, []string{"./cmd/...", "./pkg/..."}) {
-			t.Fatalf("failed roots = %v, want the roots cut by the shared budget", scan.FailedRoots)
+		if !reflect.DeepEqual(scan.FailedRoots, []string{"./build/...", "./cmd/...", "./pkg/..."}) {
+			t.Fatalf("failed roots = %v, want every root cut by the shared budget", scan.FailedRoots)
 		}
 		key := govulncheckTestKey(t, repo, cfg, "")
 		entryPath, failedPath := govulncheckCachePaths(env.CacheDir, key)
@@ -1668,9 +1673,9 @@ func TestGovulncheckBestEffortBudget(t *testing.T) {
 		if _, err := os.Stat(failedPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("an exhausted root fallback wrote a failure record: %v", err)
 		}
-		// ./..., ./build/... and ./cmd/... started; ./pkg/... never did.
-		if got := fakeGovulncheckScanCount(t, logPath); got != 3 {
-			t.Fatalf("executions = %d, want three attempts", got)
+		// ./... plus all three roots started in parallel.
+		if got := fakeGovulncheckScanCount(t, logPath); got != 4 {
+			t.Fatalf("executions = %d, want the full pattern plus three parallel roots", got)
 		}
 	})
 
@@ -1703,6 +1708,237 @@ func TestGovulncheckBestEffortBudget(t *testing.T) {
 			t.Fatalf("executions = %d, want two full/root sequences", got)
 		}
 	})
+}
+
+func TestGovulncheckBestEffortParallelRoots(t *testing.T) {
+	repo := govulncheckRootsRepo(t)
+	// Each root takes 0.4 s. Three parallel roots fit in the one-second cap;
+	// the old serial fallback (~1.2 s) did not.
+	rootBody := "    sleep 0.4\n" +
+		"    cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n;;\n"
+	script := "case \" $* \" in\n" +
+		"  *\" ./... \"*)\n" +
+		"    printf 'govulncheck: loading packages: \\nfull pattern failed\\n' >&2\n" +
+		"    exit 1;;\n" +
+		"  *\" ./build/... \"*)\n" + rootBody +
+		"  *\" ./cmd/... \"*)\n" + rootBody +
+		"  *\" ./pkg/... \"*)\n" + rootBody +
+		"esac\n" +
+		"exit 0\n"
+	bin, logPath := writeGovulncheckFake(t, t.TempDir(), script)
+	env := Env{Repo: repo, CacheDir: t.TempDir()}
+	cfg := GovulncheckConfig{
+		Bin:                   bin,
+		Timeout:               time.Minute,
+		bestEffortScanTimeout: time.Second,
+	}
+	scan := RunGovulncheck(context.Background(), env, cfg, GovulncheckBestEffort, nil)
+	if scan.Status != govulncheckStatusOK || len(scan.FailedRoots) != 0 {
+		t.Fatalf("parallel roots = %s roots=%v (%s), want a finished measurement", scan.Status, scan.FailedRoots, scan.Reason)
+	}
+	if scan.Patterns != "./build/... ./cmd/... ./pkg/..." {
+		t.Fatalf("patterns = %q, want every root", scan.Patterns)
+	}
+	if got := fakeGovulncheckScanCount(t, logPath); got != 4 {
+		t.Fatalf("executions = %d, want the full pattern plus three parallel roots", got)
+	}
+	key := govulncheckTestKey(t, repo, cfg, "")
+	entryPath, failedPath := govulncheckCachePaths(env.CacheDir, key)
+	if _, err := os.Stat(entryPath); err != nil {
+		t.Fatalf("a parallel root phase published no measurement: %v", err)
+	}
+	if _, err := os.Stat(failedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a finished best-effort root phase wrote a failure record: %v", err)
+	}
+}
+
+const govulncheckFirstPartySymbolStream = `{"config":{"scanner_version":"v1.9.0","go_version":"go1.26.1","db":"https://vuln.go.dev","db_last_modified":"2026-11-24T15:56:00Z"}}
+{"SBOM":{"go_version":"go1.26.1","modules":[{"path":"example.com/vulnlib","version":"v1.0.0"}],"roots":["example.com/app/cmd/app"]}}
+{"osv":{"id":"GO-2024-0001","aliases":["CVE-2024-0001"],"affected":[{"package":{"ecosystem":"Go","name":"example.com/vulnlib"},"ecosystem_specific":{"imports":[{"path":"example.com/vulnlib","symbols":["Run"]}]}}]}}
+{"finding":{"osv":"GO-2024-0001","fixed_version":"v1.2.0","trace":[{"module":"example.com/vulnlib","package":"example.com/vulnlib","function":"Run","position":{"filename":"run.go","line":10}},{"module":"example.com/app","function":"main","position":{"filename":"cmd/app/main.go","line":5}}]}}
+`
+
+func TestGovulncheckBestEffortIncompleteCoverage(t *testing.T) {
+	repo := govulncheckRootsRepo(t)
+	adv := &Advisory{ID: "CVE-2024-0001", Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   "example.com/vulnlib",
+		Symbols:   []string{"Run"},
+	}}}
+	// One root carries a first-party reachable trace; another fails without a
+	// timeout. The successful prefix must not become a finished measurement.
+	script := "case \" $* \" in\n" +
+		"  *\" ./... \"*)\n" +
+		"    printf 'govulncheck: loading packages: \\nfull pattern failed\\n' >&2\n" +
+		"    exit 1;;\n" +
+		"  *\" ./build/... \"*)\n" +
+		"    printf 'govulncheck: loading packages: \\nbuild tools do not compile\\n' >&2\n" +
+		"    exit 1;;\n" +
+		"  *\" ./cmd/... \"*)\n" +
+		"    cat <<'GOVULNCHECK_STREAM'\n" + govulncheckFirstPartySymbolStream + "GOVULNCHECK_STREAM\n;;\n" +
+		"  *\" ./pkg/... \"*)\n" +
+		"    cat <<'GOVULNCHECK_STREAM'\n" + govulncheckCanned + "GOVULNCHECK_STREAM\n;;\n" +
+		"esac\n" +
+		"exit 0\n"
+	bin, _ := writeGovulncheckFake(t, t.TempDir(), script)
+	cache := t.TempDir()
+	env := Env{Repo: repo, CacheDir: cache, Advisory: adv}
+	cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute, bestEffortScanTimeout: time.Minute}
+
+	scan := RunGovulncheck(context.Background(), env, cfg, GovulncheckBestEffort, nil)
+	if scan.Status != govulncheckStatusFailed || scan.Reason != "govulncheck did not scan: ./build/..." {
+		t.Fatalf("incomplete best-effort scan = %s (%s)", scan.Status, scan.Reason)
+	}
+	if !reflect.DeepEqual(scan.FailedRoots, []string{"./build/..."}) {
+		t.Fatalf("failed roots = %v", scan.FailedRoots)
+	}
+	key := govulncheckTestKey(t, repo, cfg, "")
+	entryPath, failedPath := govulncheckCachePaths(cache, key)
+	if _, err := os.Stat(entryPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an incomplete best-effort scan published %s: %v", entryPath, err)
+	}
+	if _, err := os.Stat(failedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an incomplete best-effort scan wrote a failure record: %v", err)
+	}
+
+	// The later deciding call of the same key measures again (nothing was
+	// cached) and may finish with a partial scan; its reachable trace still
+	// proves nothing about the unscanned root.
+	deciding := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
+	if deciding.Status != govulncheckStatusOK || !reflect.DeepEqual(deciding.FailedRoots, []string{"./build/..."}) {
+		t.Fatalf("deciding partial scan = %s roots=%v (%s)", deciding.Status, deciding.FailedRoots, deciding.Reason)
+	}
+	env.GovulncheckScan = deciding
+	status, reason := CheckClaim(context.Background(), env, &Claim{
+		Check: CheckGovulncheckReachable, Subject: "CVE-2024-0001",
+	})
+	if status != StatusUnverified || reason != "govulncheck did not scan: ./build/..." {
+		t.Fatalf("reachable claim on a partial scan = %s (%s)", status, reason)
+	}
+}
+
+func TestGovulncheckBestEffortTerminationCause(t *testing.T) {
+	t.Run("cap expires before the case deadline", func(t *testing.T) {
+		parent, cancelParent := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancelParent()
+		runCtx, cancelRun := context.WithTimeoutCause(parent, 20*time.Millisecond, errGovulncheckCorroborationBudget)
+		defer cancelRun()
+		<-runCtx.Done()
+		// The case deadline ends during cleanup; the cap was first.
+		<-parent.Done()
+		status, reason, done := govulncheckBestEffortTermination(parent, runCtx)
+		if !done || status != govulncheckStatusTimeout || reason != "corroboration budget exhausted" {
+			t.Fatalf("termination = %s (%s) done=%t, want the corroboration cap", status, reason, done)
+		}
+	})
+
+	t.Run("case deadline expires before the cap", func(t *testing.T) {
+		parent, cancelParent := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancelParent()
+		runCtx, cancelRun := context.WithTimeoutCause(parent, 300*time.Millisecond, errGovulncheckCorroborationBudget)
+		defer cancelRun()
+		<-runCtx.Done()
+		status, reason, done := govulncheckBestEffortTermination(parent, runCtx)
+		if !done || status != govulncheckStatusTimeout || reason != govulncheckCancelledReason {
+			t.Fatalf("termination = %s (%s) done=%t, want the cancelled diagnostic", status, reason, done)
+		}
+	})
+}
+
+func TestGovulncheckEnumeratedRootsStopsOnContext(t *testing.T) {
+	repo := govulncheckRootsRepo(t)
+	want := []string{"./build/...", "./cmd/...", "./pkg/..."}
+	if got := govulncheckEnumeratedRoots(context.Background(), repo); !reflect.DeepEqual(got, want) {
+		t.Fatalf("roots = %v, want %v", got, want)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := govulncheckEnumeratedRoots(ctx, repo); got != nil {
+		t.Fatalf("cancelled enumeration = %v, want nil", got)
+	}
+}
+
+func TestGovulncheckFlightDecidingSuccessor(t *testing.T) {
+	key := "successor-deciding-flight"
+	ownerStarted := make(chan struct{})
+	releaseOwner := make(chan struct{})
+	ownerDone := make(chan *GovulncheckScan, 1)
+	go func() {
+		ownerDone <- withGovulncheckFlight(context.Background(), key, GovulncheckBestEffort, 0, func() *GovulncheckScan {
+			close(ownerStarted)
+			<-releaseOwner
+			return &GovulncheckScan{Status: govulncheckStatusTimeout, Reason: "corroboration budget exhausted"}
+		})
+	}()
+	select {
+	case <-ownerStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the best-effort flight owner")
+	}
+
+	joined := make(chan struct{}, 8)
+	govulncheckFlightJoined = func(string) { joined <- struct{}{} }
+	t.Cleanup(func() { govulncheckFlightJoined = nil })
+
+	var runs int32
+	successorStarted := make(chan struct{})
+	var successorOnce sync.Once
+	releaseSuccessor := make(chan struct{})
+	runSuccessor := func() *GovulncheckScan {
+		atomic.AddInt32(&runs, 1)
+		successorOnce.Do(func() { close(successorStarted) })
+		<-releaseSuccessor
+		return &GovulncheckScan{Status: govulncheckStatusOK, Reason: "deciding measurement"}
+	}
+	firstDone := make(chan *GovulncheckScan, 1)
+	go func() {
+		firstDone <- withGovulncheckFlight(context.Background(), key, GovulncheckDeciding, 0, runSuccessor)
+	}()
+	waitForFlightJoin(t, joined)
+	secondDone := make(chan *GovulncheckScan, 1)
+	go func() {
+		secondDone <- withGovulncheckFlight(context.Background(), key, GovulncheckDeciding, 0, runSuccessor)
+	}()
+	waitForFlightJoin(t, joined)
+
+	// A best-effort waiter never starts a successor; it accepts the owner's
+	// non-ok result.
+	bestEffortDone := make(chan *GovulncheckScan, 1)
+	go func() {
+		bestEffortDone <- withGovulncheckFlight(context.Background(), key, GovulncheckBestEffort, 0, func() *GovulncheckScan {
+			t.Error("a best-effort waiter ran a successor flight")
+			return nil
+		})
+	}()
+	waitForFlightJoin(t, joined)
+
+	close(releaseOwner)
+	owner := awaitGovulncheckScan(t, ownerDone)
+	if owner.Status != govulncheckStatusTimeout || owner.Reason != "corroboration budget exhausted" {
+		t.Fatalf("owner = %s (%s)", owner.Status, owner.Reason)
+	}
+	bestEffort := awaitGovulncheckScan(t, bestEffortDone)
+	if bestEffort.Status != govulncheckStatusTimeout || bestEffort.Reason != "corroboration budget exhausted" {
+		t.Fatalf("best-effort waiter = %s (%s), want the owner's result", bestEffort.Status, bestEffort.Reason)
+	}
+	select {
+	case <-successorStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no deciding waiter started a successor flight")
+	}
+	// The other deciding waiter joins the successor instead of running a
+	// second scan.
+	waitForFlightJoin(t, joined)
+	close(releaseSuccessor)
+	for name, done := range map[string]chan *GovulncheckScan{"first": firstDone, "second": secondDone} {
+		scan := awaitGovulncheckScan(t, done)
+		if scan.Status != govulncheckStatusOK || scan.Reason != "deciding measurement" {
+			t.Fatalf("%s deciding waiter = %s (%s)", name, scan.Status, scan.Reason)
+		}
+	}
+	if got := atomic.LoadInt32(&runs); got != 1 {
+		t.Fatalf("successor executions = %d, want one shared deciding flight", got)
+	}
 }
 
 // legacyGovulncheckCacheKey independently computes the five-part digest the
@@ -2171,10 +2407,14 @@ func TestCheckGovulncheckReachableAndUnreachable(t *testing.T) {
 	partial := *packageLevel
 	partial.FailedRoots = []string{"./build/...", "./cluster/..."}
 	partialEnv := Env{Advisory: adv, GovulncheckScan: &partial}
-	if status, reason := check(partialEnv, CheckGovulncheckUnreachable); status != StatusUnverified {
-		t.Fatalf("unreachable on a partial scan = %s (%s), want unverified", status, reason)
-	} else if reason != "govulncheck did not scan: ./build/..., ./cluster/..." {
-		t.Fatalf("partial scan reason = %q", reason)
+	for _, kind := range []CheckKind{CheckGovulncheckReachable, CheckGovulncheckUnreachable} {
+		status, reason := check(partialEnv, kind)
+		if status != StatusUnverified {
+			t.Fatalf("%s on a partial scan = %s (%s), want unverified", kind, status, reason)
+		}
+		if reason != "govulncheck did not scan: ./build/..., ./cluster/..." {
+			t.Fatalf("%s partial scan reason = %q", kind, reason)
+		}
 	}
 
 	none := Env{Advisory: adv, GovulncheckScan: &GovulncheckScan{Status: govulncheckStatusOK, OSV: map[string]GovulncheckOSV{}, Findings: map[string][]GovulncheckFinding{}}}
@@ -2249,6 +2489,338 @@ func TestCheckGovulncheckUnreachablePartialScan(t *testing.T) {
 	if reason != "govulncheck did not scan: ./cmd/..., ./pkg/..." {
 		t.Fatalf("partial scan reason = %q", reason)
 	}
+}
+
+// TestGovulncheckOutsideBuildGraph covers the one negative a finished scan can
+// establish when the advisory package's module is not built at all: the module
+// inventory excludes every affected package and no covered id has any finding.
+// The reason names the providing module when the product graph or the scanned
+// inventory resolves the package, and otherwise names the unresolved package.
+// A module that is loaded, a finding under any alias or related id, a missing
+// advisory module, a failed root and a reachable claim all keep the weaker
+// outcome.
+func TestGovulncheckOutsideBuildGraph(t *testing.T) {
+	const (
+		id     = "CVE-2024-0001"
+		module = "golang.org/x/text"
+		absent = "govulncheck's build graph does not contain module " + module
+		weaker = "module not loaded or not affected per govulncheck"
+	)
+	advisory := func(packagePath string) *Advisory {
+		return &Advisory{
+			ID:      id,
+			Aliases: []string{"GO-2024-0001"},
+			Related: []string{"GO-2024-0002"},
+			Affected: []AffectedPackage{{
+				Ecosystem:   "Go",
+				Package:     packagePath,
+				ImportPaths: []string{module + "/language"},
+			}},
+		}
+	}
+	complete := func(modules map[string]string) *GovulncheckScan {
+		return &GovulncheckScan{
+			Status:   govulncheckStatusOK,
+			Patterns: "./...",
+			Modules:  modules,
+			OSV:      map[string]GovulncheckOSV{},
+			Findings: map[string][]GovulncheckFinding{},
+		}
+	}
+	unrelated := map[string]string{"example.com/app": "", "example.com/unrelated": "v1.0.0"}
+	productGraph := func(modules ...string) *ModuleGraph {
+		g := &ModuleGraph{}
+		for _, path := range modules {
+			g.Modules = append(g.Modules, Module{Path: path, Version: "v1.0.0"})
+		}
+		return g
+	}
+	checkWith := func(adv *Advisory, graph *ModuleGraph, scan *GovulncheckScan, kind CheckKind) (VerifyStatus, string) {
+		t.Helper()
+		return CheckClaim(context.Background(), Env{Advisory: adv, Graph: graph, GovulncheckScan: scan},
+			&Claim{Check: kind, Subject: id})
+	}
+	check := func(adv *Advisory, scan *GovulncheckScan, kind CheckKind) (VerifyStatus, string) {
+		t.Helper()
+		return checkWith(adv, nil, scan, kind)
+	}
+
+	t.Run("absent module with every covered id at level none", func(t *testing.T) {
+		status, reason := checkWith(advisory(module), productGraph(module), complete(unrelated), CheckGovulncheckUnreachable)
+		if status != StatusVerified || reason != absent {
+			t.Fatalf("unreachable = %s (%s), want verified with %q", status, reason, absent)
+		}
+	})
+
+	t.Run("sub-package of a graph module names the module", func(t *testing.T) {
+		status, reason := checkWith(advisory(module+"/language"), productGraph(module), complete(unrelated), CheckGovulncheckUnreachable)
+		if status != StatusVerified || reason != absent {
+			t.Fatalf("unreachable = %s (%s), want verified with %q", status, reason, absent)
+		}
+	})
+
+	t.Run("longest graph prefix names the closest module", func(t *testing.T) {
+		status, reason := checkWith(advisory("example.com/m/sub/pkg"),
+			productGraph("example.com/m", "example.com/m/sub"), complete(unrelated), CheckGovulncheckUnreachable)
+		want := "govulncheck's build graph does not contain module example.com/m/sub"
+		if status != StatusVerified || reason != want {
+			t.Fatalf("unreachable = %s (%s), want verified with %q", status, reason, want)
+		}
+	})
+
+	t.Run("unresolved advisory package names the package", func(t *testing.T) {
+		want := "govulncheck's build graph does not contain a module providing example.com/unknown/pkg"
+		for _, graph := range []*ModuleGraph{nil, productGraph(module)} {
+			status, reason := checkWith(advisory("example.com/unknown/pkg"), graph, complete(unrelated), CheckGovulncheckUnreachable)
+			if status != StatusVerified || reason != want {
+				t.Fatalf("unreachable with graph %+v = %s (%s), want verified with %q", graph, status, reason, want)
+			}
+		}
+	})
+
+	t.Run("graph module present in the scan keeps the weaker reason", func(t *testing.T) {
+		modules := map[string]string{"example.com/app": "", module: "v0.3.7"}
+		status, reason := checkWith(advisory(module+"/language"), productGraph(module), complete(modules), CheckGovulncheckUnreachable)
+		if status != StatusUnverified || reason != weaker {
+			t.Fatalf("unreachable = %s (%s), want the established reason", status, reason)
+		}
+	})
+
+	t.Run("multiple absent modules name the sorted first", func(t *testing.T) {
+		multi := advisory("example.org/zeta")
+		multi.Affected = append(multi.Affected,
+			AffectedPackage{Ecosystem: "Go", Package: "example.org/alpha"})
+		status, reason := checkWith(multi, productGraph("example.org/zeta", "example.org/alpha"),
+			complete(unrelated), CheckGovulncheckUnreachable)
+		want := "govulncheck's build graph does not contain module example.org/alpha"
+		if status != StatusVerified || reason != want {
+			t.Fatalf("unreachable = %s (%s), want verified with %q", status, reason, want)
+		}
+	})
+
+	t.Run("one affected module loaded keeps the weaker reason", func(t *testing.T) {
+		multi := advisory(module)
+		multi.Affected = append(multi.Affected,
+			AffectedPackage{Ecosystem: "Go", Package: "example.com/also-absent"})
+		modules := map[string]string{"example.com/app": "", module: "v0.3.7"}
+		status, reason := check(multi, complete(modules), CheckGovulncheckUnreachable)
+		if status != StatusUnverified || reason != weaker {
+			t.Fatalf("unreachable = %s (%s), want the established reason", status, reason)
+		}
+	})
+
+	t.Run("module in the graph without a finding", func(t *testing.T) {
+		modules := map[string]string{"example.com/app": "", module: "v0.3.7"}
+		status, reason := check(advisory(module), complete(modules), CheckGovulncheckUnreachable)
+		if status != StatusUnverified || reason != weaker {
+			t.Fatalf("unreachable = %s (%s), want the established reason", status, reason)
+		}
+	})
+
+	t.Run("advisory sub-package provided by a loaded module", func(t *testing.T) {
+		modules := map[string]string{"example.com/app": "", "example.com/dep": "v1.0.0"}
+		status, reason := check(advisory("example.com/dep/content"), complete(modules), CheckGovulncheckUnreachable)
+		if status != StatusUnverified || reason != weaker {
+			t.Fatalf("unreachable = %s (%s), want the established reason", status, reason)
+		}
+	})
+
+	t.Run("sibling module sharing a prefix does not provide the package", func(t *testing.T) {
+		modules := map[string]string{"example.com/app": "", "example.com/depot": "v1.0.0"}
+		status, reason := checkWith(advisory("example.com/dep"), productGraph("example.com/dep"),
+			complete(modules), CheckGovulncheckUnreachable)
+		if status != StatusVerified || reason != "govulncheck's build graph does not contain module example.com/dep" {
+			t.Fatalf("unreachable = %s (%s), want the absent-module fact", status, reason)
+		}
+	})
+
+	t.Run("another covered id has a finding", func(t *testing.T) {
+		scan := complete(unrelated)
+		scan.OSV["GO-2024-0002"] = GovulncheckOSV{PackageLevel: true}
+		scan.Findings["GO-2024-0002"] = []GovulncheckFinding{{
+			Level: govulncheckLevelModule,
+			Trace: []GovulncheckFrame{{Module: "example.com/unrelated"}},
+			Entry: govulncheckEntryNone,
+		}}
+		status, reason := check(advisory(module), scan, CheckGovulncheckUnreachable)
+		if status != StatusUnverified || reason != weaker {
+			t.Fatalf("unreachable with a related finding = %s (%s), want the established reason", status, reason)
+		}
+	})
+
+	t.Run("package-wide record for another covered id", func(t *testing.T) {
+		scan := complete(unrelated)
+		scan.OSV["GO-2024-0001"] = GovulncheckOSV{PackageLevel: true}
+		scan.Findings["GO-2024-0001"] = []GovulncheckFinding{{
+			Level: govulncheckLevelPackage,
+			Trace: []GovulncheckFrame{{Module: module, Package: module + "/language"}},
+			Entry: govulncheckEntryNone,
+		}}
+		status, reason := check(advisory(module), scan, CheckGovulncheckUnreachable)
+		if status != StatusUnverified || reason != weaker {
+			t.Fatalf("unreachable with the alias finding = %s (%s), want the established reason", status, reason)
+		}
+	})
+
+	t.Run("no affected Go package", func(t *testing.T) {
+		advisories := []*Advisory{
+			{ID: id},
+			{ID: id, Affected: []AffectedPackage{{Ecosystem: "npm", Package: module}}},
+			{ID: id, Affected: []AffectedPackage{{Ecosystem: "Go", Package: "  "}}},
+		}
+		for _, adv := range advisories {
+			status, reason := check(adv, complete(unrelated), CheckGovulncheckUnreachable)
+			if status != StatusUnverified || reason != weaker {
+				t.Fatalf("advisory %+v = %s (%s), want the established reason", adv, status, reason)
+			}
+		}
+	})
+
+	t.Run("failed root", func(t *testing.T) {
+		scan := complete(unrelated)
+		scan.FailedRoots = []string{"./cmd/...", "./pkg/..."}
+		status, reason := check(advisory(module), scan, CheckGovulncheckUnreachable)
+		if status != StatusUnverified || reason != "govulncheck did not scan: ./cmd/..., ./pkg/..." {
+			t.Fatalf("unreachable on a partial scan = %s (%s)", status, reason)
+		}
+	})
+
+	t.Run("generator advisory is not proven absent", func(t *testing.T) {
+		plugin := advisory(module)
+		plugin.Affected[0].ImportPaths = []string{module + "/plugin"}
+		status, reason := check(plugin, complete(unrelated), CheckGovulncheckUnreachable)
+		if status != StatusUnverified || reason != weaker {
+			t.Fatalf("unreachable for a generator = %s (%s), want the established reason", status, reason)
+		}
+	})
+
+	t.Run("reachable on the same evidence stays refuted", func(t *testing.T) {
+		status, reason := check(advisory(module), complete(unrelated), CheckGovulncheckReachable)
+		if status != StatusRefuted || !strings.Contains(reason, "level=none") {
+			t.Fatalf("reachable = %s (%s), want the established refutation", status, reason)
+		}
+	})
+}
+
+// TestSynthesizedGovulncheckOutsideBuildGraph runs the verifier-driven
+// synthesis on a replayable fake stream: the negative cites the measured scan,
+// and no claim is synthesized when the module is loaded, when the scan is
+// partial, or when the cited observation no longer replays.
+func TestSynthesizedGovulncheckOutsideBuildGraph(t *testing.T) {
+	const module = "golang.org/x/text"
+	adv := &Advisory{
+		ID:      "CVE-2024-0001",
+		Aliases: []string{"GO-2024-0001"},
+		Affected: []AffectedPackage{{
+			Ecosystem:   "Go",
+			Package:     module,
+			ImportPaths: []string{module + "/language"},
+		}},
+	}
+	const header = `{"config":{"scanner_version":"v1.9.0","go_version":"go1.26.1","db":"https://vuln.go.dev","db_last_modified":"2026-11-24T15:56:00Z"}}
+`
+	const absentStream = header + `{"SBOM":{"go_version":"go1.26.1","modules":[{"path":"example.com/app","version":""},{"path":"example.com/unrelated","version":"v1.0.0"}],"roots":["example.com/app"]}}
+`
+	const presentStream = header + `{"SBOM":{"go_version":"go1.26.1","modules":[{"path":"example.com/app","version":""},{"path":"` + module + `","version":"v0.3.7"}],"roots":["example.com/app"]}}
+`
+	const reason = "govulncheck's build graph does not contain module " + module
+
+	// synthesize measures the stream and runs the same verifier the answer
+	// path uses.
+	synthesize := func(t *testing.T, repo string, bin string) []Claim {
+		t.Helper()
+		cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
+		env := Env{
+			Repo:        repo,
+			CacheDir:    t.TempDir(),
+			Advisory:    adv,
+			Graph:       &ModuleGraph{Modules: []Module{{Path: module, Version: "v0.3.7"}}},
+			Govulncheck: cfg,
+		}
+		scan := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
+		if scan.Status != govulncheckStatusOK {
+			t.Fatalf("scan = %s (%s)", scan.Status, scan.Reason)
+		}
+		env.GovulncheckScan = scan
+		o := govulncheckObservation("gov-1", adv, scan)
+		return appendSynthesizedGovulncheckClaims(context.Background(), env, adv, nil,
+			map[string]Observation{o.ID: o})
+	}
+
+	t.Run("absent module", func(t *testing.T) {
+		bin, _ := writeFakeGovulncheck(t, t.TempDir(), absentStream)
+		claims := synthesize(t, t.TempDir(), bin)
+		if len(claims) != 2 {
+			t.Fatalf("claims = %+v, want one per covered id", claims)
+		}
+		for _, c := range claims {
+			if c.Check != CheckGovulncheckUnreachable || c.Status != StatusVerified || c.Reason != reason {
+				t.Fatalf("synthesized claim = %+v", c)
+			}
+			if !reflect.DeepEqual(c.Observations, []string{"gov-1"}) {
+				t.Fatalf("synthesized claim does not cite the scan: %+v", c)
+			}
+			if !strings.HasSuffix(c.ID, "-gvc") {
+				t.Fatalf("synthesized claim id = %q", c.ID)
+			}
+		}
+	})
+
+	t.Run("module present without findings", func(t *testing.T) {
+		bin, _ := writeFakeGovulncheck(t, t.TempDir(), presentStream)
+		if claims := synthesize(t, t.TempDir(), bin); len(claims) != 0 {
+			t.Fatalf("claims = %+v, want none for a loaded module", claims)
+		}
+	})
+
+	t.Run("partial root", func(t *testing.T) {
+		repo := govulncheckRootsRepo(t)
+		script := "case \" $* \" in\n" +
+			"  *\" ./... \"*)\n" +
+			"    printf 'govulncheck: loading packages: \\nThere are errors with the provided package patterns\\n' >&2\n" +
+			"    exit 1;;\n" +
+			"  *\" ./build/... \"*)\n" +
+			"    printf 'govulncheck: loading packages: \\nbuild tools do not compile\\n' >&2\n" +
+			"    exit 1;;\n" +
+			"  *\" ./cmd/... \"*)\n" +
+			"    printf '%s\\n' '" + absentStream + "';;\n" +
+			"  *\" ./pkg/... \"*)\n" +
+			"    printf '%s\\n' '" + absentStream + "';;\n" +
+			"esac\n" +
+			"exit 0\n"
+		bin, _ := writeGovulncheckFake(t, t.TempDir(), script)
+		claims := synthesize(t, repo, bin)
+		if len(claims) != 0 {
+			t.Fatalf("claims = %+v, want none for a partial scan", claims)
+		}
+	})
+
+	t.Run("observation fails replay", func(t *testing.T) {
+		bin, _ := writeFakeGovulncheck(t, t.TempDir(), absentStream)
+		cache := t.TempDir()
+		cfg := GovulncheckConfig{Bin: bin, Timeout: time.Minute}
+		env := Env{
+			Repo:        t.TempDir(),
+			CacheDir:    cache,
+			Advisory:    adv,
+			Graph:       &ModuleGraph{Modules: []Module{{Path: module, Version: "v0.3.7"}}},
+			Govulncheck: cfg,
+		}
+		scan := RunGovulncheck(context.Background(), env, cfg, GovulncheckDeciding, nil)
+		if scan.Status != govulncheckStatusOK {
+			t.Fatalf("scan = %s (%s)", scan.Status, scan.Reason)
+		}
+		env.GovulncheckScan = scan
+		o := govulncheckObservation("gov-1", adv, scan)
+		if err := os.RemoveAll(cache); err != nil {
+			t.Fatal(err)
+		}
+		claims := appendSynthesizedGovulncheckClaims(context.Background(), env, adv, nil,
+			map[string]Observation{o.ID: o})
+		if len(claims) != 0 {
+			t.Fatalf("claims = %+v, want none when the scan no longer replays", claims)
+		}
+	})
 }
 
 func TestVerifyClaimsGovulncheckSupportGate(t *testing.T) {
@@ -2364,7 +2936,7 @@ func TestDecideGovulncheckForms(t *testing.T) {
 	withSymbols := &Advisory{ID: "GO-2025-0001", Affected: []AffectedPackage{{
 		Ecosystem: "Go", Package: "example.com/dep", Symbols: []string{"ServeAgent"},
 	}}}
-	negativeContradicted := decide(CategoryCodeNotReachable, []Claim{unreachable, reachable}, withSymbols)
+	negativeContradicted := decide(CategoryCodeNotReachable, []Claim{unreachable, reachable}, withSymbols, nil)
 	if negativeContradicted.Accepted {
 		t.Fatalf("negative survived a reachable named symbol: %+v", negativeContradicted)
 	}
@@ -2376,7 +2948,7 @@ func TestDecideGovulncheckForms(t *testing.T) {
 	}}}
 	importAbsent := Claim{ID: "c2", Role: RoleDecisive, Status: StatusVerified,
 		Check: CheckAbsence, Scope: ScopeFirstParty, Subject: "example.com/dep/api", Bound: true}
-	if got := decide(CategoryCodeNotReachable, []Claim{reachable, importAbsent}, packageLevel); !got.Accepted {
+	if got := decide(CategoryCodeNotReachable, []Claim{reachable, importAbsent}, packageLevel, nil); !got.Accepted {
 		t.Fatalf("package-level reachable trace vetoed a lexical negative: %+v", got)
 	}
 	if !hasReason(negativeContradicted.Reasons, "govulncheck finds a reachable vulnerable symbol (GO-2025-0001)") {

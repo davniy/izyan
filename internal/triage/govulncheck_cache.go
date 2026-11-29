@@ -21,10 +21,13 @@ import (
 
 // govulncheckFlight is one running scan shared by callers with the same final
 // cache key. The owner writes scan before closing done, so a waiter that
-// receives from done reads a published, read-only result.
+// receives from done reads a published, read-only result. purpose is the
+// owner's purpose: only a best-effort owner hands a deciding waiter an
+// unusable result that the waiter must replace with its own deciding flight.
 type govulncheckFlight struct {
-	done chan struct{}
-	scan *GovulncheckScan
+	done    chan struct{}
+	scan    *GovulncheckScan
+	purpose GovulncheckPurpose
 }
 
 // govulncheckFlights shares concurrent scans inside one process, keyed by the
@@ -47,9 +50,28 @@ var govulncheckFlightJoined func(key string)
 // deadline behind another case's scan. A canceled or expired waiter returns
 // its own did-not-start timeout and never touches the flight, the map entry or
 // the disk.
-func withGovulncheckFlight(ctx context.Context, key string, waitLimit time.Duration, run func() *GovulncheckScan) *GovulncheckScan {
-	govulncheckFlights.Lock()
-	if flight, ok := govulncheckFlights.calls[key]; ok {
+//
+// A complete ok owner result is shared by every waiter. When a best-effort
+// owner ends without one, a live deciding waiter does not inherit the shorter
+// budget: it loops and becomes (or joins) a successor deciding flight for the
+// same key under its own budget. A best-effort waiter never starts a
+// successor; it returns the owner's result.
+func withGovulncheckFlight(ctx context.Context, key string, purpose GovulncheckPurpose, waitLimit time.Duration, run func() *GovulncheckScan) *GovulncheckScan {
+	for {
+		govulncheckFlights.Lock()
+		flight, joined := govulncheckFlights.calls[key]
+		if !joined {
+			flight = &govulncheckFlight{done: make(chan struct{}), purpose: purpose}
+			govulncheckFlights.calls[key] = flight
+			govulncheckFlights.Unlock()
+			scan := run()
+			govulncheckFlights.Lock()
+			flight.scan = scan
+			close(flight.done)
+			delete(govulncheckFlights.calls, key)
+			govulncheckFlights.Unlock()
+			return scan
+		}
 		govulncheckFlights.Unlock()
 		if govulncheckFlightJoined != nil {
 			govulncheckFlightJoined(key)
@@ -62,25 +84,20 @@ func withGovulncheckFlight(ctx context.Context, key string, waitLimit time.Durat
 		}
 		select {
 		case <-flight.done:
-			return flight.scan
 		case <-waitCtx.Done():
 			// The flight is the owner's measurement; this caller's own
 			// cancellation or wait limit did not scan anything.
 			return &GovulncheckScan{Status: govulncheckStatusTimeout, Reason: govulncheckDidNotStartReason(waitCtx.Err())}
 		}
+		scan := flight.scan
+		reusable := scan != nil && scan.Status == govulncheckStatusOK &&
+			(flight.purpose != GovulncheckBestEffort || len(scan.FailedRoots) == 0)
+		if reusable || purpose != GovulncheckDeciding || flight.purpose != GovulncheckBestEffort {
+			return scan
+		}
+		// The deciding waiter has the time and the record rule to measure for
+		// itself; the loop either claims the successor flight or joins it.
 	}
-	flight := &govulncheckFlight{done: make(chan struct{})}
-	govulncheckFlights.calls[key] = flight
-	govulncheckFlights.Unlock()
-
-	scan := run()
-
-	govulncheckFlights.Lock()
-	flight.scan = scan
-	close(flight.done)
-	delete(govulncheckFlights.calls, key)
-	govulncheckFlights.Unlock()
-	return scan
 }
 
 // govulncheckDidNotStartReason names a measurement that was never taken, so

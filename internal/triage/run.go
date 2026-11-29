@@ -174,12 +174,16 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	// that cannot be found is logged and left to the first-party measurements.
 	cfg.Sources = MaterializeAdvisoryModules(runCtx, root, cfg.CacheDir, g, adv, cfg.DownloadModules, cfg.Log)
 	MaterializeFixedVersions(runCtx, root, cfg.CacheDir, g, adv, cfg.Sources, cfg.DownloadModules, cfg.Log)
+	// The vendor/release comparison needs the published copy of the version
+	// the product actually selected, not the fixed release.
+	MaterializeInstalledReleases(runCtx, cfg.CacheDir, g, adv, cfg.Sources, cfg.DownloadModules, cfg.Log)
 	env := Env{
 		Repo:        root,
 		CacheDir:    cfg.CacheDir,
 		Sources:     cfg.Sources,
 		Advisory:    adv,
 		Govulncheck: cfg.Govulncheck,
+		Graph:       g,
 	}
 	preStarted := time.Now()
 	pre, gvScan := PreMeasure(runCtx, env, adv, cfg.Govulncheck, cfg.Log)
@@ -492,7 +496,7 @@ func verifyAnswer(ctx context.Context, env Env, adv *Advisory, final *finalAnswe
 		Summary:       strings.TrimSpace(final.Summary),
 		Claims:        claims,
 		OpenQuestions: cleanStrings(final.OpenQuestions),
-		Policy:        decide(category, claims, adv),
+		Policy:        decide(category, claims, adv, env.Graph),
 	}
 }
 

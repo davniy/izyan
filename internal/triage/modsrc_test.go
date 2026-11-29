@@ -180,3 +180,88 @@ func TestModuleSourcesNilAndEmpty(t *testing.T) {
 		t.Fatal("empty sources resolved a module")
 	}
 }
+
+func TestMaterializeInstalledReleases(t *testing.T) {
+	globalRoot := t.TempDir()
+	t.Setenv("GOMODCACHE", globalRoot)
+	resetGoModCache(t)
+
+	const safeMod = "example.com/releasemod"
+	const affectedMod = "example.com/affectedmod"
+	const missingMod = "example.com/missingrelease"
+	cacheDir := t.TempDir()
+
+	safeVersion := "v1.3.0"
+	safeDir := moduleCacheDir(filepath.Join(cacheDir, "gomod"), safeMod, safeVersion)
+	if safeDir == "" {
+		t.Fatal("moduleCacheDir returned an empty path")
+	}
+	writeLeanTriageFile(t, safeDir, "lib.go", "package releasemod\n\nfunc Same() {}\n")
+	affectedDir := moduleCacheDir(filepath.Join(cacheDir, "gomod"), affectedMod, "v1.0.0")
+	if affectedDir == "" {
+		t.Fatal("moduleCacheDir returned an empty path")
+	}
+	writeLeanTriageFile(t, affectedDir, "lib.go", "package affectedmod\n\nfunc Same() {}\n")
+	writeLeanTriageFile(t, moduleCacheDir(filepath.Join(cacheDir, "gomod"), missingMod, "v1.2.0"), "lib.go", "package missingrelease\n")
+
+	graph := &ModuleGraph{Vendored: true, Modules: []Module{
+		{Path: safeMod, Version: safeVersion},
+		{Path: affectedMod, Version: "v1.0.0"},
+		{Path: missingMod, Version: "v1.3.0"},
+	}}
+	adv := &Advisory{Affected: []AffectedPackage{
+		{Ecosystem: "Go", Package: safeMod, Intervals: []VersionInterval{{Introduced: "0", Fixed: "v1.2.0"}}},
+		{Ecosystem: "Go", Package: affectedMod, Intervals: []VersionInterval{{Introduced: "0", Fixed: "v1.2.0"}}},
+		{Ecosystem: "Go", Package: missingMod, Intervals: []VersionInterval{{Introduced: "0", Fixed: "v1.2.0"}}},
+	}}
+	sources := &ModuleSources{Dirs: map[string]string{}, Versions: map[string]string{}}
+	var logs []string
+	MaterializeInstalledReleases(context.Background(), cacheDir, graph, adv, sources, false, func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	})
+
+	dir, ok := sources.ReleaseDir(safeMod, safeVersion)
+	if !ok || dir != safeDir {
+		t.Fatalf("ReleaseDir = (%q, %t), want (%q, true)", dir, ok, safeDir)
+	}
+	if got := sources.ReleaseDirs[safeMod+"@"+safeVersion]; got != safeDir {
+		t.Fatalf("ReleaseDirs key = %q, want the exact module@version key", got)
+	}
+	// Only the not-affected module the form needs is materialized; an
+	// affected module keeps its fixed-release comparison instead.
+	if _, ok := sources.ReleaseDir(affectedMod, "v1.0.0"); ok {
+		t.Fatal("an affected module's installed release was materialized")
+	}
+	if _, ok := sources.ReleaseDir(missingMod, "v1.0.0"); ok {
+		t.Fatal("a version the product does not select was recorded")
+	}
+	if _, ok := sources.ReleaseDir(missingMod, "v1.2.0"); ok {
+		t.Fatal("a wrong-version published source was recorded")
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "installed release source unavailable") {
+		t.Fatalf("logs = %v, want an unavailable installed-release skip", logs)
+	}
+	// The published release is never the product's installed or fixed source.
+	if _, _, ok := sources.Resolve(safeMod); ok {
+		t.Fatalf("release source leaked into Resolve: %+v", sources)
+	}
+	if len(sources.Dirs) != 0 || len(sources.FixedDirs) != 0 {
+		t.Fatalf("release source leaked into Dirs/FixedDirs: %+v", sources)
+	}
+	sources.ReleaseDirs["example.com/broken@v1.0.0"] = filepath.Join(t.TempDir(), "gone")
+	if _, ok := sources.ReleaseDir("example.com/broken", "v1.0.0"); ok {
+		t.Fatal("an unreadable release directory was accepted")
+	}
+	var nilSources *ModuleSources
+	if _, ok := nilSources.ReleaseDir(safeMod, safeVersion); ok {
+		t.Fatal("nil sources resolved a release")
+	}
+
+	// Only a vendored snapshot has a vendor side to compare.
+	nonVendored := &ModuleGraph{Modules: graph.Modules}
+	other := &ModuleSources{}
+	MaterializeInstalledReleases(context.Background(), cacheDir, nonVendored, adv, other, false, nil)
+	if len(other.ReleaseDirs) != 0 {
+		t.Fatalf("non-vendored graph materialized releases: %+v", other.ReleaseDirs)
+	}
+}

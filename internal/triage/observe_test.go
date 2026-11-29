@@ -862,3 +862,38 @@ func coreFactsAssertHits(t *testing.T, got, want []Hit) {
 		}
 	}
 }
+
+func TestReleaseCheckPackages(t *testing.T) {
+	const modulePath = "example.com/demo"
+	graph := &ModuleGraph{Modules: []Module{{Path: modulePath, Version: "v1.0.0"}}}
+	bulk := make([]string, 0, 25)
+	for i := range 25 {
+		bulk = append(bulk, fmt.Sprintf("%s/pkg%02d", modulePath, i))
+	}
+	adv := &Advisory{Affected: []AffectedPackage{
+		{
+			Ecosystem:   "Go",
+			Package:     modulePath,
+			ImportPaths: []string{modulePath + "/sub", modulePath, modulePath + "/sub", "example.com/other/pkg", modulePath + "/../escape", modulePath + "/pkg00"},
+		},
+		{Ecosystem: "Go", Package: modulePath + "/named"},
+		{Ecosystem: "Go", Package: "example.com/other"},
+		{Ecosystem: "Go", Package: modulePath + "/bulk", ImportPaths: bulk},
+	}}
+
+	want := []string{".", "named"}
+	for i := range 25 {
+		want = append(want, fmt.Sprintf("pkg%02d", i))
+	}
+	want = append(want, "sub")
+	got := releaseCheckPackages(adv, graph, modulePath)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("packages = %v, want %v", got, want)
+	}
+	if len(got) != 28 {
+		t.Fatalf("packages = %d, want every owned package without a symbol cap (28)", len(got))
+	}
+	if other := releaseCheckPackages(adv, graph, "example.com/absent"); len(other) != 0 {
+		t.Fatalf("packages for an unowned module = %v, want none", other)
+	}
+}

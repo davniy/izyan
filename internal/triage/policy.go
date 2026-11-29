@@ -8,17 +8,19 @@ import (
 )
 
 // Decide applies the category policy to already-verified claims. It is the
-// public boundary; Run uses decide with the advisory so the policy can bind
-// every decisive subject to the advisory.
+// public boundary; Run uses decide with the advisory and the measured module
+// graph so the policy can bind every decisive subject and check vendoring.
 func Decide(category Category, claims []Claim) PolicyResult {
-	return decide(category, claims, nil)
+	return decide(category, claims, nil, nil)
 }
 
-// decide is the implementation behind Decide plus the advisory-dependent
-// clauses. A nil advisory means there is nothing to bind decisive subjects to,
-// so binding is vacuously satisfied; negative categories still need an
-// advisory that names the component they clear.
-func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
+// decide is the implementation behind Decide plus the advisory- and
+// graph-dependent clauses. A nil advisory means there is nothing to bind
+// decisive subjects to, so binding is vacuously satisfied; negative categories
+// still need an advisory that names the component they clear. A nil graph is
+// not "known unvendored": the release-not-affected form requires the measured
+// graph and never fires without it.
+func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph) PolicyResult {
 	var res PolicyResult
 	decisive := 0
 	for _, c := range claims {
@@ -276,6 +278,45 @@ func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
 				}
 			}
 		}
+		// A complete measurement that places every installed advisory module
+		// outside the advisory's affected ranges contradicts the positive.
+		// Replacement is a graph fact, never a claim annotation: a replaced
+		// module installs the replacement's bytes whatever the claim says, so
+		// it prevents this veto. A nil graph cannot prove the absence of a
+		// replacement, so it never fires the veto.
+		outsideModules := map[string]bool{}
+		outsideApplicable := 0
+		allOutside := true
+		for _, c := range claims {
+			if graph == nil || adv == nil || !isDecisive(c) || c.Status != StatusVerified || c.Check != CheckModuleVersion {
+				continue
+			}
+			subject := strings.TrimSpace(c.Subject)
+			if subject == "" || !moduleVersionBound(subject, adv) {
+				continue
+			}
+			selected := subject
+			if mod, ok := graph.Lookup(subject); ok {
+				if path := strings.TrimSpace(mod.Path); path != "" {
+					selected = path
+				}
+			}
+			outsideApplicable++
+			if strings.TrimSpace(graph.Replacements[selected]) != "" {
+				allOutside = false
+				continue
+			}
+			if c.VersionStatus != VersionNotAffected || strings.TrimSpace(c.ReplacedBy) != "" {
+				allOutside = false
+				continue
+			}
+			outsideModules[selected] = true
+		}
+		if outsideApplicable > 0 && allOutside {
+			res.Reasons = append(res.Reasons, fmt.Sprintf(
+				"the installed release of %s is outside the advisory's affected ranges",
+				strings.Join(sortedClaimSubjects(outsideModules), ", ")))
+		}
 
 	case CategoryCodeNotPresent:
 		absenceOK := verifiedBound(func(c Claim) bool {
@@ -285,13 +326,16 @@ func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
 		symbolGone := verifiedBound(func(c Claim) bool {
 			return c.Check == CheckSymbolAbsent && packageScope(c.Scope)
 		})
-		if !(absenceOK && (moduleGone || symbolGone)) && !fixedCodeForm {
+		releaseForm := releaseNotAffectedForm(claims, adv, graph)
+		if !(absenceOK && (moduleGone || symbolGone)) && !fixedCodeForm && !releaseForm {
 			res.Reasons = append(res.Reasons,
-				"code_not_present requires an absence of an advisory import path or package path over all_go, vendor or repo together with an absent module or symbol, or a fixed_code_present plus a module_version for that same module")
+				"code_not_present requires an absence of an advisory import path or package path over all_go, vendor or repo together with an absent module or symbol, or a fixed_code_present plus a module_version for that same module, or a not_affected module_version plus first-party absence of every listed symbol (or every advisory import path when no symbols are listed) and, for a vendored snapshot, a release_code_matches for that same module")
 		}
 		switch {
 		case fixedCodeForm:
 			basis = append(basis, "fixed_code_present")
+		case releaseForm:
+			basis = append(basis, "module_version:not_affected")
 		case absenceOK && moduleGone:
 			basis = append(basis, "lexical:import_absence_all_go")
 		case absenceOK && symbolGone:
@@ -391,6 +435,126 @@ func decide(category Category, claims []Claim, adv *Advisory) PolicyResult {
 		res.Basis = basis
 	}
 	return res
+}
+
+// releaseNotAffectedForm is the fourth code_not_present form: a verified
+// present module_version places an advisory module at an unreplaced release
+// outside the advisory's affected ranges, and a complete first-party code
+// measurement shows the vulnerable code cannot be reached through it. When the
+// snapshot is vendored the vendor tree must also be byte-identical to the
+// published release of that exact module, so a local patch or a replacement is
+// never mistaken for the release the module author published. A nil graph is
+// not "known unvendored": the form never fires without the measured graph.
+func releaseNotAffectedForm(claims []Claim, adv *Advisory, graph *ModuleGraph) bool {
+	if adv == nil || graph == nil {
+		return false
+	}
+	verifiedDecisive := func(pred func(Claim) bool) bool {
+		for _, c := range claims {
+			if isDecisive(c) && c.Status == StatusVerified && pred(c) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, version := range claims {
+		if !isDecisive(version) || version.Status != StatusVerified || version.Check != CheckModuleVersion {
+			continue
+		}
+		module := strings.TrimSpace(version.Subject)
+		if module == "" || !moduleVersionBound(module, adv) ||
+			strings.EqualFold(strings.TrimSpace(version.Want), "absent") ||
+			version.VersionStatus != VersionNotAffected ||
+			strings.TrimSpace(version.ReplacedBy) != "" {
+			continue
+		}
+		// The graph is the authority on replacement for both source kinds: a
+		// replaced module installs the replacement's bytes, never the
+		// published release, whether or not the snapshot is vendored. The
+		// claim annotation is not enough; a forged empty value must not pass.
+		selected := module
+		if mod, ok := graph.Lookup(module); ok {
+			if path := strings.TrimSpace(mod.Path); path != "" {
+				selected = path
+			}
+		}
+		if strings.TrimSpace(graph.Replacements[selected]) != "" {
+			continue
+		}
+		// A vendored snapshot proves the installed release only through the
+		// independent published copy; an unvendored graph needs no such check.
+		if graph.Vendored && !verifiedDecisive(func(c Claim) bool {
+			return c.Check == CheckReleaseCodeMatches && strings.TrimSpace(c.Subject) == module
+		}) {
+			continue
+		}
+		// Collect every advisory entry the module owns, without the caps the
+		// fixed-release and pre-measurement passes apply. graph ownership
+		// keeps a nested module distinct from its parent.
+		symbols := map[string]bool{}
+		paths := map[string]bool{}
+		for _, p := range adv.GoPackages() {
+			if !affectedPackageProvidedBy(p, graph, module) {
+				continue
+			}
+			for _, sym := range p.Symbols {
+				if sym = strings.TrimSpace(sym); sym != "" {
+					symbols[sym] = true
+				}
+			}
+			entryPaths := p.ImportPaths
+			if len(entryPaths) == 0 {
+				entryPaths = []string{p.Package}
+			}
+			for _, path := range entryPaths {
+				if path = strings.TrimSpace(path); path != "" {
+					paths[path] = true
+				}
+			}
+		}
+		if len(symbols) > 0 {
+			// Every listed symbol needs its own verified declaration absence
+			// over first-party code; a raw occurrence absence is not a stand-in.
+			allAbsent := true
+			for sym := range symbols {
+				if !verifiedDecisive(func(c Claim) bool {
+					if c.Check != CheckSymbolAbsent || c.Scope != ScopeFirstParty {
+						return false
+					}
+					subject := strings.TrimSpace(c.Subject)
+					return subject == sym || subject == lastSegment(sym, ".")
+				}) {
+					allAbsent = false
+					break
+				}
+			}
+			if !allAbsent {
+				continue
+			}
+		} else {
+			// A package-level entry names paths instead of symbols. Every
+			// advisory import path needs its exact first-party absence; a
+			// parent, sibling or empty set is never enough.
+			if len(paths) == 0 {
+				continue
+			}
+			allAbsent := true
+			for path := range paths {
+				if !verifiedDecisive(func(c Claim) bool {
+					return c.Check == CheckAbsence && c.Scope == ScopeFirstParty &&
+						strings.TrimSpace(c.Subject) == path
+				}) {
+					allAbsent = false
+					break
+				}
+			}
+			if !allAbsent {
+				continue
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // isDecisive treats an unset role as decisive: the conservative reading keeps

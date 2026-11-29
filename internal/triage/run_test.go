@@ -401,6 +401,9 @@ func singleEvidenceFeedback(t *testing.T, stub *scriptedTriageCompleter) evidenc
 func TestRunEvidenceRepairRecoversDecision(t *testing.T) {
 	repo := leanTriageFixtureRepo(t)
 	_, client := leanAdvisoryServer(t)
+	// The first answer cites a search for another subject and leaves the
+	// module citation empty. The seeded observations already measure both
+	// claims, so re-citation accepts the first answer without a repair turn.
 	firstFinal := `{"final":{"category":"vulnerable","confidence":"high",` +
 		`"summary":"Run is called and the version is affected.",` +
 		`"claims":[` +
@@ -409,21 +412,10 @@ func TestRunEvidenceRepairRecoversDecision(t *testing.T) {
 		`{"id":"c2","statement":"vulnlib is pinned at an affected version","role":"decisive",` +
 		`"check":"module_version","subject":"example.com/vulnlib","want":"v1.0.0","observations":[]}` +
 		`],"open_questions":[]}}`
-	secondFinal := `{"final":{"category":"vulnerable","confidence":"high",` +
-		`"summary":"Both facts re-measured against the snapshot.",` +
-		`"claims":[` +
-		`{"id":"c1","statement":"Run occurs in first-party code","role":"decisive",` +
-		`"check":"occurrence","subject":"Run","scope":"first_party","observations":["obs-2"]},` +
-		`{"id":"c2","statement":"vulnlib is pinned at an affected version","role":"decisive",` +
-		`"check":"module_version","subject":"example.com/vulnlib","want":"v1.0.0","observations":["obs-3"]}` +
-		`],"open_questions":[]}}`
 	stub := &scriptedTriageCompleter{replies: []Reply{
 		// The decisive claim cited a search for a different subject.
 		{Content: `{"tool":"search","args":{"subject":"ServeAgent","scope":"first_party"},"why":"look around"}`},
 		{Content: firstFinal},
-		{Content: `{"tool":"search","args":{"subject":"Run","scope":"first_party"},"why":"re-measure the claim"}`},
-		{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"},"why":"re-measure the version"}`},
-		{Content: secondFinal},
 	}}
 	d, err := Run(context.Background(), Config{
 		Case:      Case{CVE: "CVE-2024-0001", RepoPath: repo},
@@ -441,46 +433,47 @@ func TestRunEvidenceRepairRecoversDecision(t *testing.T) {
 		t.Fatalf("verdict/category/policy = %s/%s/%+v, want EXPLOITABLE", d.Verdict, d.Category, d.Policy)
 	}
 	if len(d.Claims) != 2 {
-		t.Fatalf("claims = %d, want the corrected answer's two claims", len(d.Claims))
+		t.Fatalf("claims = %d, want the initial answer's two claims", len(d.Claims))
 	}
 	for _, c := range d.Claims {
 		if c.Status != StatusVerified {
-			t.Fatalf("claim %s = %s (%s), want VERIFIED after repair", c.ID, c.Status, c.Reason)
+			t.Fatalf("claim %s = %s (%s), want VERIFIED by recitation", c.ID, c.Status, c.Reason)
 		}
 	}
-	if d.Usage.LLMCalls != 5 || d.Usage.ToolCalls != 3 {
-		t.Fatalf("usage = %+v, want 5 model calls and 3 tool calls", d.Usage)
+
+	// Locate the seeded observations the initial answer is re-cited to.
+	cache := t.TempDir()
+	adv, err := LoadAdvisory(context.Background(), client, "CVE-2024-0001", cache)
+	if err != nil {
+		t.Fatalf("LoadAdvisory: %v", err)
 	}
-	// The first continuation call must follow the first final with feedback.
-	if got := lastUserMessage(t, stub.calls[2]); !strings.Contains(got, `"evidence_feedback"`) {
-		t.Fatalf("continuation was not started by evidence feedback: %s", got)
+	seed, _ := PreMeasure(context.Background(),
+		Env{Repo: repo, CacheDir: cache, Sources: &ModuleSources{}, Advisory: adv},
+		adv, GovulncheckConfig{}, nil)
+	runID, modulesID := "", ""
+	for _, o := range seed {
+		if o.Kind == KindSearch && o.Args["subject"] == "Run" && o.Args["scope"] == string(ScopeFirstParty) {
+			runID = o.ID
+		}
+		if o.Kind == KindModules && o.Args["path"] == "example.com/vulnlib" {
+			modulesID = o.ID
+		}
 	}
-	envelope := singleEvidenceFeedback(t, stub)
-	if len(envelope.EvidenceFeedback) != 2 {
-		t.Fatalf("feedback items = %+v, want the two unverified decisive claims", envelope.EvidenceFeedback)
+	if runID == "" || modulesID == "" {
+		t.Fatalf("seed lacks the Run or module observation: %+v", seed)
 	}
-	byID := map[string]evidenceFeedbackItem{}
-	for _, item := range envelope.EvidenceFeedback {
-		byID[item.ID] = item
+	if got := d.Claims[0].Observations; len(got) != 1 || got[0] != runID {
+		t.Fatalf("c1 citations = %v, want the seeded Run search %s", got, runID)
 	}
-	c1, ok := byID["c1"]
-	if !ok {
-		t.Fatalf("feedback does not name c1: %+v", envelope.EvidenceFeedback)
+	if got := d.Claims[1].Observations; len(got) != 1 || got[0] != modulesID {
+		t.Fatalf("c2 citations = %v, want the seeded modules observation %s", got, modulesID)
 	}
-	if c1.Status != StatusUnverified || c1.Check != CheckOccurrence ||
-		c1.Subject != "Run" || c1.Scope != ScopeFirstParty {
-		t.Fatalf("c1 feedback = %+v, want the claim's check, subject and scope", c1)
+
+	if d.Usage.LLMCalls != 2 || d.Usage.ToolCalls != 1 {
+		t.Fatalf("usage = %+v, want only the initial tool and final turns", d.Usage)
 	}
-	if !strings.Contains(c1.Reason, "no cited observation supports this check") {
-		t.Fatalf("c1 feedback reason = %q", c1.Reason)
-	}
-	c2, ok := byID["c2"]
-	if !ok {
-		t.Fatalf("feedback does not name c2: %+v", envelope.EvidenceFeedback)
-	}
-	if c2.Status != StatusUnverified || c2.Check != CheckModuleVersion ||
-		c2.Subject != "example.com/vulnlib" || c2.Scope != "" {
-		t.Fatalf("c2 feedback = %+v, want the module path and no scope", c2)
+	if turns := evidenceFeedbackTurns(stub.calls[len(stub.calls)-1]); len(turns) != 0 {
+		t.Fatalf("evidence feedback turns = %d, want none after recitation", len(turns))
 	}
 }
 
@@ -549,8 +542,8 @@ func TestRunEvidenceRepairFailureKeepsFirstAnswer(t *testing.T) {
 	_, client := leanAdvisoryServer(t)
 	firstFinal := `{"final":{"category":"vulnerable","confidence":"medium",` +
 		`"summary":"Run is called in first-party code.",` +
-		`"claims":[{"id":"c1","statement":"Run occurs in first-party code","role":"decisive",` +
-		`"check":"occurrence","subject":"Run","scope":"first_party","observations":["obs-1"]}],` +
+		`"claims":[{"id":"c1","statement":"the marker the policy needs is present","role":"decisive",` +
+		`"check":"occurrence","subject":"NotInCode","scope":"first_party","observations":["obs-1"]}],` +
 		`"open_questions":[]}}`
 	stub := &scriptedTriageCompleter{replies: []Reply{
 		{Content: `{"tool":"search","args":{"subject":"ServeAgent","scope":"first_party"},"why":"look around"}`},
@@ -2301,5 +2294,90 @@ func TestRunReturnsReportWriteError(t *testing.T) {
 	}
 	if !strings.Contains(d.Error, "repository path") {
 		t.Fatalf("decision error = %q", d.Error)
+	}
+}
+
+// TestRunReleaseNotAffected exercises the release-not-affected form end to
+// end: the local advisory is cached, the verifier measures the installed
+// version and the first-party symbol absence, and the policy reads the same
+// module graph Run loaded.
+func TestRunReleaseNotAffected(t *testing.T) {
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+
+require example.com/vulnlib v1.3.0
+`)
+	writeLeanTriageFile(t, repo, "main.go", `package product
+
+func ServeAgent() {}
+`)
+	cacheDir := t.TempDir()
+	adv := &Advisory{
+		ID:            "CVE-2024-0001",
+		SchemaVersion: AdvisorySchemaVersion,
+		Summary:       "vulnlib command injection",
+		Affected: []AffectedPackage{{
+			Ecosystem: "Go",
+			Package:   "example.com/vulnlib",
+			Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.2.0"}},
+			Symbols:   []string{"Run"},
+		}},
+	}
+	raw, err := json.Marshal(adv)
+	if err != nil {
+		t.Fatalf("marshal advisory: %v", err)
+	}
+	cachePath := filepath.Join(cacheDir, "advisory", advisoryFileID(adv.ID)+advisoryCacheSuffix)
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+		t.Fatalf("advisory cache dir: %v", err)
+	}
+	if err := os.WriteFile(cachePath, raw, 0o644); err != nil {
+		t.Fatalf("advisory cache: %v", err)
+	}
+
+	stub := &scriptedTriageCompleter{replies: []Reply{
+		{Content: `{"tool":"symbols","args":{"subject":"Run","scope":"first_party"},"why":"prove the symbol is absent"}`},
+		{Content: `{"final":{"category":"code_not_present","confidence":"high",` +
+			`"summary":"The installed release is outside the affected ranges and first-party code does not reference the vulnerable symbol.",` +
+			`"claims":[` +
+			`{"id":"c1","statement":"vulnlib is installed at v1.3.0, outside the affected ranges","role":"decisive",` +
+			`"check":"module_version","subject":"example.com/vulnlib","want":"v1.3.0"},` +
+			`{"id":"c2","statement":"Run is not declared in first-party code","role":"decisive",` +
+			`"check":"symbol_absent","subject":"Run","scope":"first_party","observations":["obs-1"]}` +
+			`],"open_questions":[]}}`},
+	}}
+	d, err := Run(context.Background(), Config{
+		Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+		Completer:   stub,
+		CacheDir:    cacheDir,
+		Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if d.Error != "" {
+		t.Fatalf("decision error = %q", d.Error)
+	}
+	if d.Verdict != VerdictNotAffected || d.Category != CategoryCodeNotPresent || !d.Policy.Accepted {
+		t.Fatalf("verdict/category/policy = %s/%s/%+v, want NOT_AFFECTED code_not_present", d.Verdict, d.Category, d.Policy)
+	}
+	if d.Case.Vendored {
+		t.Fatal("fixture graph unexpectedly vendored")
+	}
+	if !basisContains(d.Policy.Basis, "module_version:not_affected") {
+		t.Fatalf("basis = %v, want module_version:not_affected", d.Policy.Basis)
+	}
+	if len(d.Claims) != 2 {
+		t.Fatalf("claims = %d, want 2", len(d.Claims))
+	}
+	for _, c := range d.Claims {
+		if c.Status != StatusVerified {
+			t.Fatalf("claim %s = %s (%s), want VERIFIED", c.ID, c.Status, c.Reason)
+		}
+	}
+	if d.Claims[0].VersionStatus != VersionNotAffected || d.Claims[0].ReplacedBy != "" {
+		t.Fatalf("version annotation = %q/%q, want not_affected/empty", d.Claims[0].VersionStatus, d.Claims[0].ReplacedBy)
 	}
 }

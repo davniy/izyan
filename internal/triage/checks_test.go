@@ -2,6 +2,9 @@ package triage
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -31,10 +34,13 @@ const Secret = "some gated " + "feature"
 	env := Env{Repo: repo, Advisory: adv}
 
 	cases := []struct {
-		name       string
-		claim      Claim
-		wantStatus VerifyStatus
-		reasonPart string
+		name              string
+		claim             Claim
+		wantStatus        VerifyStatus
+		reasonPart        string
+		reasonSuffix      string
+		wantVersionStatus VersionStatus
+		wantReplacedBy    string
 	}{
 		{
 			name:       "symbol present",
@@ -80,11 +86,15 @@ const Secret = "some gated " + "feature"
 			name:       "module version exact",
 			claim:      Claim{Check: CheckModuleVersion, Subject: "example.com/vuln", Want: "v1.2.0"},
 			wantStatus: StatusVerified, reasonPart: "affected",
+			reasonSuffix:      "version_status=affected replaced_by=",
+			wantVersionStatus: VersionAffected,
 		},
 		{
 			name:       "module version optional v",
 			claim:      Claim{Check: CheckModuleVersion, Subject: "example.com/vuln", Want: "1.2.0"},
 			wantStatus: StatusVerified, reasonPart: "affected",
+			reasonSuffix:      "version_status=affected replaced_by=",
+			wantVersionStatus: VersionAffected,
 		},
 		{
 			name:       "module version mismatch",
@@ -100,11 +110,15 @@ const Secret = "some gated " + "feature"
 			name:       "safe module version",
 			claim:      Claim{Check: CheckModuleVersion, Subject: "example.com/safe", Want: "v3.0.0"},
 			wantStatus: StatusVerified, reasonPart: "not_affected",
+			reasonSuffix:      "version_status=not_affected replaced_by=",
+			wantVersionStatus: VersionNotAffected,
 		},
 		{
 			name:       "missing module absent",
 			claim:      Claim{Check: CheckModuleVersion, Subject: "example.com/missing", Want: "absent"},
 			wantStatus: StatusVerified, reasonPart: "unknown",
+			reasonSuffix:      "version_status=unknown replaced_by=",
+			wantVersionStatus: VersionUnknown,
 		},
 		{
 			name:       "missing module version",
@@ -179,11 +193,131 @@ const Secret = "some gated " + "feature"
 			if tc.reasonPart != "" && !strings.Contains(reason, tc.reasonPart) {
 				t.Fatalf("reason = %q, want mention of %q", reason, tc.reasonPart)
 			}
+			if tc.reasonSuffix != "" && !strings.HasSuffix(reason, tc.reasonSuffix) {
+				t.Fatalf("reason = %q, want suffix %q", reason, tc.reasonSuffix)
+			}
+			if tc.wantVersionStatus != "" {
+				if tc.claim.VersionStatus != tc.wantVersionStatus {
+					t.Fatalf("version_status = %q, want %q", tc.claim.VersionStatus, tc.wantVersionStatus)
+				}
+				if tc.claim.ReplacedBy != tc.wantReplacedBy {
+					t.Fatalf("replaced_by = %q, want %q", tc.claim.ReplacedBy, tc.wantReplacedBy)
+				}
+			}
 		})
 	}
 
 	if status, _ := CheckClaim(context.Background(), env, nil); status != StatusUnverified {
 		t.Fatalf("nil claim status = %s, want UNVERIFIED", status)
+	}
+}
+
+// TestModuleVersionAnnotation pins Q3.2: a verified module_version claim
+// reports the advisory verdict on the selected release and the replacement
+// target as separate facts. The advisory ranges classify the selected release;
+// a locally replaced module can therefore be not_affected and still be
+// replaced, so policy must require both facts before treating it as published.
+func TestModuleVersionAnnotation(t *testing.T) {
+	repo := t.TempDir()
+	coreFactsWriteFile(t, repo, "go.mod", `module example.com/app
+
+go 1.22
+
+require (
+	example.com/affected v1.2.0
+	example.com/fixed v2.5.0
+	example.com/unknown v1.0.0
+	example.com/local v3.1.0
+	example.com/stale v2.0.0
+	example.com/any_aff v2.0.0
+	example.com/any_unknown v2.0.0
+	example.com/all_not v2.0.0
+)
+
+replace (
+	example.com/local v3.1.0 => ../local
+	example.com/stale v1.0.0 => ../stale
+)
+`)
+	adv := &Advisory{Affected: []AffectedPackage{
+		{Ecosystem: "Go", Package: "example.com/affected", Intervals: []VersionInterval{{Introduced: "0", Fixed: "2.0.0"}}},
+		{Ecosystem: "Go", Package: "example.com/fixed", Intervals: []VersionInterval{{Introduced: "0", Fixed: "2.5.0"}}},
+		{Ecosystem: "Go", Package: "example.com/unknown"},
+		{Ecosystem: "Go", Package: "example.com/local", Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.0.0"}}},
+		{Ecosystem: "Go", Package: "example.com/stale", Intervals: []VersionInterval{{Introduced: "0", Fixed: "2.0.0"}}},
+		{Ecosystem: "Go", Package: "example.com/any_aff", Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.0.0"}}},
+		{Ecosystem: "Go", Package: "example.com/any_aff/sub", Intervals: []VersionInterval{{Introduced: "0", Fixed: "3.0.0"}}},
+		{Ecosystem: "Go", Package: "example.com/any_unknown", Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.0.0"}}},
+		{Ecosystem: "Go", Package: "example.com/any_unknown/sub"},
+		{Ecosystem: "Go", Package: "example.com/all_not", Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.0.0"}}},
+		{Ecosystem: "Go", Package: "example.com/all_not/sub", Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.5.0"}}},
+	}}
+	env := Env{Repo: repo, Advisory: adv}
+
+	cases := []struct {
+		name         string
+		subject      string
+		want         string
+		wantStatus   VerifyStatus
+		wantVersion  VersionStatus
+		wantReplaced string
+	}{
+		{name: "affected", subject: "example.com/affected", want: "v1.2.0", wantStatus: StatusVerified, wantVersion: VersionAffected},
+		{name: "not affected", subject: "example.com/fixed", want: "v2.5.0", wantStatus: StatusVerified, wantVersion: VersionNotAffected},
+		{name: "unknown facts", subject: "example.com/unknown", want: "v1.0.0", wantStatus: StatusVerified, wantVersion: VersionUnknown},
+		{name: "verified absent", subject: "example.com/absent", want: "absent", wantStatus: StatusVerified, wantVersion: VersionUnknown},
+		{name: "local replacement", subject: "example.com/local", want: "v3.1.0", wantStatus: StatusVerified, wantVersion: VersionNotAffected, wantReplaced: "../local"},
+		{name: "old-version mismatch", subject: "example.com/stale", want: "v2.0.0", wantStatus: StatusVerified, wantVersion: VersionNotAffected},
+		{name: "affected sub-package wins", subject: "example.com/any_aff", want: "v2.0.0", wantStatus: StatusVerified, wantVersion: VersionAffected},
+		{name: "unknown sub-package wins", subject: "example.com/any_unknown", want: "v2.0.0", wantStatus: StatusVerified, wantVersion: VersionUnknown},
+		{name: "every entry outside ranges", subject: "example.com/all_not", want: "v2.0.0", wantStatus: StatusVerified, wantVersion: VersionNotAffected},
+		{name: "refuted version", subject: "example.com/affected", want: "v9.9.9", wantStatus: StatusRefuted},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			claim := Claim{Check: CheckModuleVersion, Subject: tc.subject, Want: tc.want, VersionStatus: VersionAffected, ReplacedBy: "../forged"}
+			status, reason := CheckClaim(context.Background(), env, &claim)
+			if status != tc.wantStatus {
+				t.Fatalf("status = %s (%q), want %s", status, reason, tc.wantStatus)
+			}
+			if status != StatusVerified {
+				if claim.VersionStatus != "" || claim.ReplacedBy != "" {
+					t.Fatalf("refuted claim kept annotations: %+v", claim)
+				}
+				return
+			}
+			if claim.VersionStatus != tc.wantVersion {
+				t.Fatalf("version_status = %q, want %q (reason %q)", claim.VersionStatus, tc.wantVersion, reason)
+			}
+			if claim.ReplacedBy != tc.wantReplaced {
+				t.Fatalf("replaced_by = %q, want %q (reason %q)", claim.ReplacedBy, tc.wantReplaced, reason)
+			}
+			suffix := "version_status=" + string(tc.wantVersion) + " replaced_by=" + tc.wantReplaced
+			if !strings.HasSuffix(reason, suffix) {
+				t.Fatalf("reason = %q, want suffix %q", reason, suffix)
+			}
+		})
+	}
+
+	var encoded map[string]any
+	b, err := json.Marshal(Claim{Check: CheckModuleVersion, Subject: "example.com/local", VersionStatus: VersionNotAffected, ReplacedBy: "../local"})
+	if err != nil {
+		t.Fatalf("marshal annotated claim: %v", err)
+	}
+	if err := json.Unmarshal(b, &encoded); err != nil {
+		t.Fatalf("unmarshal annotated claim: %v", err)
+	}
+	if encoded["version_status"] != "not_affected" || encoded["replaced_by"] != "../local" {
+		t.Fatalf("json annotations = %s, want version_status and replaced_by names", b)
+	}
+	b, err = json.Marshal(Claim{Check: CheckModuleVersion, Subject: "example.com/local"})
+	if err != nil {
+		t.Fatalf("marshal plain claim: %v", err)
+	}
+	for _, key := range []string{"version_status", "replaced_by"} {
+		if strings.Contains(string(b), `"`+key+`"`) {
+			t.Fatalf("empty annotation encoded %q: %s", key, b)
+		}
 	}
 }
 
@@ -776,6 +910,277 @@ func callMethod(t T) {
 	})
 }
 
+func TestSymbolNotLiveBuildClosure(t *testing.T) {
+	repo := t.TempDir()
+	modDir := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+
+require example.com/dep v1.0.0
+`)
+	// A same-named product declaration must not end the search: the advisory
+	// symbol is declared, and called, in the dependency's own source.
+	writeLeanTriageFile(t, repo, "app/target.go", `package app
+
+func Target() {}
+`)
+	writeLeanTriageFile(t, modDir, "api/api.go", `package api
+
+func Target() {}
+`)
+	writeLeanTriageFile(t, modDir, "other/other.go", `package other
+
+import "example.com/dep/api"
+
+func Use() {
+	api.Target()
+}
+`)
+	sources := &ModuleSources{
+		Dirs:     map[string]string{"example.com/dep": modDir},
+		Versions: map[string]string{"example.com/dep": "v1.0.0"},
+	}
+	adv := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem: "Go",
+		Package:   "example.com/dep/api",
+		Symbols:   []string{"Target"},
+	}}}
+	env := Env{Repo: repo, Sources: sources, Advisory: adv}
+	ctx := context.Background()
+	claim := &Claim{Check: CheckSymbolNotLive, Subject: "Target", Scope: ScopeAllGo}
+
+	// The only caller is a sibling package of the declaring module, outside
+	// the snapshot; a measurement that stops at all_go calls this not live.
+	status, reason := CheckClaim(ctx, env, claim)
+	if status != StatusRefuted {
+		t.Fatalf("external sibling-package caller = %s (%q), want REFUTED", status, reason)
+	}
+	if !strings.Contains(reason, "mod:example.com/dep@v1.0.0/other/other.go") {
+		t.Fatalf("reason = %q, want the external call location", reason)
+	}
+
+	// Without the call the dependency source still declares the symbol, so a
+	// complete closure verifies zero call sites.
+	writeLeanTriageFile(t, modDir, "other/other.go", `package other
+
+func Use() {}
+`)
+	status, reason = CheckClaim(ctx, env, claim)
+	if status != StatusVerified || !strings.Contains(reason, "0 call sites") {
+		t.Fatalf("dependency source without caller = %s (%q), want VERIFIED 0 call sites", status, reason)
+	}
+	if !strings.Contains(reason, "mod:example.com/dep@v1.0.0/api") {
+		t.Fatalf("reason = %q, want the external declaring package", reason)
+	}
+
+	// A required module whose source is not available makes the closure
+	// incomplete; it is never a zero.
+	env.Sources = &ModuleSources{}
+	status, reason = CheckClaim(ctx, env, claim)
+	if status != StatusUnverified {
+		t.Fatalf("missing dependency source = %s (%q), want UNVERIFIED", status, reason)
+	}
+	if reason != "build closure incomplete: source of example.com/dep unavailable" {
+		t.Fatalf("reason = %q, want the build-closure reason", reason)
+	}
+
+	// Readable source that never declares the symbol: the product's
+	// same-named function is declared in all_go, so the complete closure
+	// still measures zero calls of that name.
+	quietDir := t.TempDir()
+	writeLeanTriageFile(t, quietDir, "api/api.go", `package api
+
+func Other() {}
+`)
+	env.Sources = &ModuleSources{
+		Dirs:     map[string]string{"example.com/dep": quietDir},
+		Versions: map[string]string{"example.com/dep": "v1.0.0"},
+	}
+	status, reason = CheckClaim(ctx, env, claim)
+	if status != StatusVerified || !strings.Contains(reason, "0 call sites") {
+		t.Fatalf("source without the declaration = %s (%q), want VERIFIED 0 call sites", status, reason)
+	}
+
+	// With no declaration anywhere the same measurement stays UNVERIFIED.
+	writeLeanTriageFile(t, repo, "app/target.go", `package app
+
+func Unrelated() {}
+`)
+	status, reason = CheckClaim(ctx, env, claim)
+	if status != StatusUnverified {
+		t.Fatalf("symbol declared nowhere = %s (%q), want UNVERIFIED", status, reason)
+	}
+	if reason != "symbol not declared in all_go nor in an affected module source: Target" {
+		t.Fatalf("reason = %q, want the not-declared reason", reason)
+	}
+
+	// An unreadable or unparseable file in the declaring module makes the
+	// closure incomplete even when all_go has a same-named declaration.
+	writeLeanTriageFile(t, repo, "app/target.go", `package app
+
+func Target() {}
+`)
+	writeLeanTriageFile(t, modDir, "other/other.go", `package other
+
+func Use() {}
+`)
+	writeLeanTriageFile(t, modDir, "broken/broken.go", strings.Repeat("x", scanMaxLineBytes+16)+"\n")
+	env.Sources = sources
+	status, reason = CheckClaim(ctx, env, claim)
+	if status != StatusUnverified || !strings.Contains(reason, "scan incomplete") {
+		t.Fatalf("unreadable declaring source = %s (%q), want UNVERIFIED incomplete scan", status, reason)
+	}
+
+	// Cancellation is a measurement failure, not a zero.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	status, reason = CheckClaim(canceled, env, claim)
+	if status != StatusUnverified || !strings.Contains(reason, context.Canceled.Error()) {
+		t.Fatalf("canceled measurement = %s (%q), want UNVERIFIED cancellation", status, reason)
+	}
+
+	t.Run("vendored declaring source is measured once in all_go", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "vendor/modules.txt", `# example.com/vendored v1.0.0
+## explicit; go 1.22
+example.com/vendored/api
+example.com/vendored/other
+`)
+		writeLeanTriageFile(t, repo, "vendor/example.com/vendored/api/api.go", `package api
+
+func Target() {}
+`)
+		writeLeanTriageFile(t, repo, "vendor/example.com/vendored/other/other.go", `package other
+
+import "example.com/vendored/api"
+
+func Use() {
+	api.Target()
+}
+`)
+		adv := &Advisory{Affected: []AffectedPackage{{
+			Ecosystem: "Go",
+			Package:   "example.com/vendored",
+			Symbols:   []string{"Target"},
+		}}}
+		claim := &Claim{Check: CheckSymbolNotLive, Subject: "Target", Scope: ScopeAllGo}
+		env := Env{Repo: repo, Advisory: adv}
+		status, reason := CheckClaim(context.Background(), env, claim)
+		if status != StatusRefuted || !strings.Contains(reason, "vendor/example.com/vendored/other/other.go") {
+			t.Fatalf("vendored caller = %s (%q), want REFUTED at the vendored call", status, reason)
+		}
+		// Recording the same tree as the module's source must not count the
+		// one call twice.
+		env.Sources = &ModuleSources{
+			Vendored: map[string]bool{"example.com/vendored": true},
+			Dirs: map[string]string{"example.com/vendored": filepath.Join(
+				repo, "vendor", "example.com", "vendored")},
+			Versions: map[string]string{"example.com/vendored": "v1.0.0"},
+		}
+		status, reason = CheckClaim(context.Background(), env, claim)
+		if status != StatusRefuted || !strings.Contains(reason, "1 call site") {
+			t.Fatalf("recorded vendored source = %s (%q), want one measured call site", status, reason)
+		}
+	})
+
+	t.Run("an unlisted advisory module is still part of the closure", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+`)
+		// A same-named product declaration must not verify a zero while the
+		// module that owns the advisory symbol is invisible to the graph and
+		// the recorded sources.
+		writeLeanTriageFile(t, repo, "app/target.go", `package app
+
+func Target() {}
+`)
+		adv := &Advisory{Affected: []AffectedPackage{{
+			Ecosystem: "Go",
+			Package:   "example.com/indirect/api",
+			Symbols:   []string{"Target"},
+		}}}
+		claim := &Claim{Check: CheckSymbolNotLive, Subject: "Target", Scope: ScopeAllGo}
+		env := Env{Repo: repo, Advisory: adv}
+		status, reason := CheckClaim(context.Background(), env, claim)
+		if status != StatusUnverified || !strings.Contains(reason, "build closure incomplete: source of ") {
+			t.Fatalf("unlisted advisory module = %s (%q), want UNVERIFIED closure reason", status, reason)
+		}
+		if !strings.Contains(reason, "example.com/indirect/api") {
+			t.Fatalf("reason = %q, want the unclaimed advisory path named", reason)
+		}
+
+		// Once a source key resolves the module by longest prefix, every
+		// package is measured: the sibling-package caller refutes the
+		// negative even though the graph never listed the module.
+		modDir := t.TempDir()
+		writeLeanTriageFile(t, modDir, "api/api.go", `package api
+
+func Target() {}
+`)
+		writeLeanTriageFile(t, modDir, "other/other.go", `package other
+
+import "example.com/indirect/api"
+
+func Use() {
+	api.Target()
+}
+`)
+		env.Sources = &ModuleSources{
+			Dirs:     map[string]string{"example.com/indirect": modDir},
+			Versions: map[string]string{"example.com/indirect": "v1.0.0"},
+		}
+		status, reason = CheckClaim(context.Background(), env, claim)
+		if status != StatusRefuted || !strings.Contains(reason, "mod:example.com/indirect@v1.0.0/other/other.go") {
+			t.Fatalf("readable unlisted module = %s (%q), want REFUTED at the sibling caller", status, reason)
+		}
+	})
+
+	t.Run("a textual sibling is not the declaring module", func(t *testing.T) {
+		repo := t.TempDir()
+		xDir := t.TempDir()
+		writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+
+require example.com/x v1.0.0
+`)
+		writeLeanTriageFile(t, repo, "app/target.go", `package app
+
+func Target() {}
+`)
+		writeLeanTriageFile(t, xDir, "x.go", `package x
+
+func Other() {}
+`)
+		adv := &Advisory{Affected: []AffectedPackage{{
+			Ecosystem: "Go",
+			Package:   "example.com/x2/pkg",
+			Symbols:   []string{"Target"},
+		}}}
+		env := Env{
+			Repo:     repo,
+			Advisory: adv,
+			Sources: &ModuleSources{
+				Dirs:     map[string]string{"example.com/x": xDir},
+				Versions: map[string]string{"example.com/x": "v1.0.0"},
+			},
+		}
+		claim := &Claim{Check: CheckSymbolNotLive, Subject: "Target", Scope: ScopeAllGo}
+		status, reason := CheckClaim(context.Background(), env, claim)
+		if status != StatusUnverified || !strings.Contains(reason, "build closure incomplete") {
+			t.Fatalf("textual sibling = %s (%q), want UNVERIFIED closure reason", status, reason)
+		}
+		// example.com/x shares only a string prefix; it must not stand in for
+		// the module that owns example.com/x2/pkg.
+		if strings.Contains(reason, "source of example.com/x unavailable") {
+			t.Fatalf("reason = %q, the textual sibling must not be the unavailable module", reason)
+		}
+	})
+}
+
 func TestClassifyVersionIntervals(t *testing.T) {
 	adv := &Advisory{Affected: []AffectedPackage{
 		{Ecosystem: "Go", Package: "example.com/two", Intervals: []VersionInterval{
@@ -832,5 +1237,356 @@ func TestClassifyVersionIntervals(t *testing.T) {
 	}
 	if got := ClassifyVersion(nil, "example.com/two", "v1.0.0"); got != VersionUnknown {
 		t.Errorf("nil advisory = %s, want unknown", got)
+	}
+}
+
+// TestImportPathAbsenceQuoted pins the Q2 predicate: a path absence is measured
+// on complete string literals, not on any raw substring, and the raw search
+// stays unchanged so a model can cite it.
+func TestImportPathAbsenceQuoted(t *testing.T) {
+	const subject = "example.com/vuln/api"
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		subject string
+		want    bool
+	}{
+		{subject, true},
+		{"pkg/verification", true},
+		{"ServeAgent", false},
+		{"two words/x", false},
+		{"tab\tpath/x", false},
+	} {
+		if got := importPathSubject(tc.subject); got != tc.want {
+			t.Errorf("importPathSubject(%q) = %v, want %v", tc.subject, got, tc.want)
+		}
+	}
+
+	t.Run("only complete literals refute the root absence", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", `package product
+
+import "example.com/vuln/api/child"
+
+import "example.com/vuln/api"
+
+// example.com/vuln/api is mentioned in a comment.
+var path = `+"`example.com/vuln/api`"+`
+`)
+		env := Env{Repo: repo}
+		hits, cov, err := SearchHits(ctx, env, ScopeFirstParty, subject)
+		if err != nil {
+			t.Fatalf("SearchHits: %v", err)
+		}
+		if len(hits) != 4 || cov.Skipped != 0 {
+			t.Fatalf("raw hits/coverage = %+v/%+v, want all four occurrences", hits, cov)
+		}
+		quoted := quotedPathHits(hits, subject)
+		if len(quoted) != 2 {
+			t.Fatalf("quoted hits = %+v, want the two complete literals", quoted)
+		}
+		if quoted[0].Path != "main.go" || quoted[0].Line != 5 ||
+			quoted[1].Path != "main.go" || quoted[1].Line != 8 {
+			t.Fatalf("quoted locations = %+v, want main.go:5 and main.go:8", quoted)
+		}
+
+		status, reason := CheckClaim(ctx, env, &Claim{
+			Check: CheckAbsence, Subject: subject, Scope: ScopeFirstParty,
+		})
+		if status != StatusRefuted {
+			t.Fatalf("path absence = %s (%q), want REFUTED by the complete literals", status, reason)
+		}
+		for _, want := range []string{"2 quoted occurrences", "main.go:5"} {
+			if !strings.Contains(reason, want) {
+				t.Fatalf("reason = %q, want mention of %q", reason, want)
+			}
+		}
+		for _, rawOnly := range []string{"main.go:3", "main.go:7"} {
+			if strings.Contains(reason, rawOnly) {
+				t.Fatalf("reason = %q, cites raw-only match %q", reason, rawOnly)
+			}
+		}
+
+		// The raw occurrence is a positive measurement and keeps the whole
+		// search, including the child import and the comment mention.
+		status, reason = CheckClaim(ctx, env, &Claim{
+			Check: CheckOccurrence, Subject: subject, Scope: ScopeFirstParty,
+		})
+		if status != StatusVerified || !strings.Contains(reason, "4 occurrences") {
+			t.Fatalf("path occurrence = %s (%q), want the raw count", status, reason)
+		}
+
+		result, hash, err := ExecuteObservation(ctx, env, KindSearch, map[string]any{
+			"subject": subject, "scope": string(ScopeFirstParty),
+		})
+		if err != nil {
+			t.Fatalf("ExecuteObservation: %v", err)
+		}
+		for _, want := range []string{
+			"hits=4 ",
+			`main.go:3: import "example.com/vuln/api/child"`,
+			`main.go:5: import "example.com/vuln/api"`,
+			"main.go:7: // example.com/vuln/api is mentioned in a comment.",
+			"main.go:8: var path = `example.com/vuln/api`",
+		} {
+			if !strings.Contains(result, want) {
+				t.Fatalf("raw search result lost %q:\n%s", want, result)
+			}
+		}
+
+		// The recorded raw search replays and is accepted as support: the
+		// claim is decided by the runtime's own quoted measurement, not by
+		// changing the observation's bytes.
+		obs := map[string]Observation{"obs-1": {
+			ID: "obs-1", Kind: KindSearch,
+			Args:   map[string]any{"subject": subject, "scope": string(ScopeFirstParty)},
+			Result: result, Hash: hash,
+		}}
+		got := VerifyClaims(ctx, env, []Claim{{
+			ID: "c1", Role: RoleDecisive, Check: CheckAbsence,
+			Subject: subject, Scope: ScopeFirstParty, Observations: []string{"obs-1"},
+		}}, obs)
+		if len(got) != 1 || got[0].Status != StatusRefuted {
+			t.Fatalf("cited raw search = %+v, want the verified quoted measurement to refute", got)
+		}
+	})
+
+	t.Run("a child import and a comment mention do not refute the root absence", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "main.go", `package product
+
+import "example.com/vuln/api/child"
+
+// example.com/vuln/api is mentioned but never imported.
+`)
+		env := Env{Repo: repo}
+		status, reason := CheckClaim(ctx, env, &Claim{
+			Check: CheckAbsence, Subject: subject, Scope: ScopeFirstParty,
+		})
+		if status != StatusVerified || !strings.Contains(reason, "0 quoted occurrences") {
+			t.Fatalf("root absence = %s (%q), want verified quoted absence", status, reason)
+		}
+		status, reason = CheckClaim(ctx, env, &Claim{
+			Check: CheckOccurrence, Subject: subject, Scope: ScopeFirstParty,
+		})
+		if status != StatusVerified || !strings.Contains(reason, "2 occurrences") {
+			t.Fatalf("raw occurrence = %s (%q), want the two raw mentions", status, reason)
+		}
+		result, _, err := ExecuteObservation(ctx, env, KindSearch, map[string]any{
+			"subject": subject, "scope": string(ScopeFirstParty),
+		})
+		if err != nil {
+			t.Fatalf("ExecuteObservation: %v", err)
+		}
+		if !strings.Contains(result, "hits=2 ") ||
+			!strings.Contains(result, `main.go:3: import "example.com/vuln/api/child"`) {
+			t.Fatalf("raw search hid the child import:\n%s", result)
+		}
+	})
+
+	t.Run("an incomplete scan supports no path absence", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "pad.go", strings.Repeat("// pad\n", scanMaxFileBytes/7+10))
+		status, reason := CheckClaim(ctx, Env{Repo: repo}, &Claim{
+			Check: CheckAbsence, Subject: subject, Scope: ScopeFirstParty,
+		})
+		if status != StatusUnverified || !strings.Contains(reason, "scan incomplete: 1 files skipped") {
+			t.Fatalf("incomplete absence = %s (%q), want UNVERIFIED", status, reason)
+		}
+	})
+}
+
+// releaseCheckRepo writes a vendored snapshot whose graph selects module at
+// version and returns the repository root and the vendor source directory.
+func releaseCheckRepo(t *testing.T, module, version string) (repo, vendorDir string) {
+	t.Helper()
+	repo = t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", "module example.com/product\n\ngo 1.22\n\nrequire "+module+" "+version+"\n")
+	writeLeanTriageFile(t, repo, "vendor/modules.txt", "# "+module+" "+version+"\n## explicit; go 1.22\n"+module+"\n")
+	vendorDir = filepath.Join(repo, "vendor", filepath.FromSlash(module))
+	return repo, vendorDir
+}
+
+func TestCheckReleaseCodeMatches(t *testing.T) {
+	const modPath = "example.com/demo"
+	repo, vendorDir := releaseCheckRepo(t, modPath, "v1.0.0")
+	lib := "package demo\n\nfunc Same() {\n\tprintln(\"same\")\n}\n"
+	extra := "package demo\n\nfunc Helper() {}\n"
+	sub := "package sub\n\nfunc Sub() {}\n"
+	writeLeanTriageFile(t, vendorDir, "lib.go", lib)
+	writeLeanTriageFile(t, vendorDir, "extra.go", extra)
+	writeLeanTriageFile(t, vendorDir, "lib_test.go", "package demo\n\nfunc TestSame() {}\n")
+	writeLeanTriageFile(t, vendorDir, "sub/sub.go", sub)
+	releaseDir := t.TempDir()
+	writeLeanTriageFile(t, releaseDir, "lib.go", lib)
+	writeLeanTriageFile(t, releaseDir, "extra.go", extra)
+	writeLeanTriageFile(t, releaseDir, "lib_test.go", "package demo\n\nfunc TestSame() { panic(\"only the test file differs\") }\n")
+	writeLeanTriageFile(t, releaseDir, "sub/sub.go", sub)
+
+	sources := &ModuleSources{ReleaseDirs: map[string]string{modPath + "@v1.0.0": releaseDir}}
+	adv := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     modPath,
+		ImportPaths: []string{modPath, modPath + "/sub"},
+		Intervals:   []VersionInterval{{Introduced: "0", Fixed: "v1.2.0"}},
+	}}}
+	env := Env{Repo: repo, Sources: sources, Advisory: adv}
+	ctx := context.Background()
+	args := map[string]any{"module": modPath}
+
+	result, hash, err := ExecuteObservation(ctx, env, KindReleaseCheck, args)
+	if err != nil {
+		t.Fatalf("ExecuteObservation: %v", err)
+	}
+	want := "releasecheck example.com/demo installed=v1.0.0 status=identical\n" +
+		"example.com/demo: identical (2 files)\n" +
+		"example.com/demo/sub: identical (1 files)"
+	if result != want {
+		t.Fatalf("result = %q, want %q", result, want)
+	}
+	if hash != coreFactsSHA(want) {
+		t.Fatalf("hash = %q", hash)
+	}
+	replayed, err := ReplayObservation(ctx, env, Observation{Kind: KindReleaseCheck, Args: args})
+	if err != nil || replayed != result {
+		t.Fatalf("replay = %q, %v", replayed, err)
+	}
+
+	claim := Claim{Check: CheckReleaseCodeMatches, Subject: modPath}
+	status, reason := CheckClaim(ctx, env, &claim)
+	if status != StatusVerified {
+		t.Fatalf("identical vendor and release = %s (%q), want VERIFIED", status, reason)
+	}
+	for _, part := range []string{"byte-identical", "v1.0.0", modPath, modPath + "/sub"} {
+		if !strings.Contains(reason, part) {
+			t.Fatalf("reason = %q, want %q", reason, part)
+		}
+	}
+	claim.Scope = Scope("module:" + modPath)
+	if status, reason = CheckClaim(ctx, env, &claim); status != StatusVerified {
+		t.Fatalf("module-scoped release match = %s (%q), want VERIFIED", status, reason)
+	}
+	claim.Scope = ScopeVendor
+	if status, reason = CheckClaim(ctx, env, &claim); status != StatusUnverified || !strings.Contains(reason, "scope must be empty or module:") {
+		t.Fatalf("wrong scope = %s (%q), want the scope rule", status, reason)
+	}
+	claim.Scope = ""
+
+	// A patched callee in the same package refutes the match even though the
+	// advisory names neither the file nor the function.
+	writeLeanTriageFile(t, vendorDir, "extra.go", "package demo\n\nfunc Helper() { panic(\"patched\") }\n")
+	status, reason = CheckClaim(ctx, env, &claim)
+	if status != StatusRefuted || !strings.Contains(reason, "differs") || !strings.Contains(reason, modPath) {
+		t.Fatalf("patched vendor = %s (%q), want REFUTED with the differing package", status, reason)
+	}
+	result, _, err = ExecuteObservation(ctx, env, KindReleaseCheck, args)
+	if err != nil {
+		t.Fatalf("ExecuteObservation patched: %v", err)
+	}
+	if !strings.Contains(result, "status=differs") || !strings.Contains(result, "example.com/demo: differs (extra.go)") {
+		t.Fatalf("patched result = %q, want a per-package difference", result)
+	}
+	writeLeanTriageFile(t, vendorDir, "extra.go", extra)
+
+	// A file present on only one side is a measured difference, not an
+	// unavailable comparison.
+	writeLeanTriageFile(t, vendorDir, "onlyvendor.go", "package demo\n")
+	if status, reason = CheckClaim(ctx, env, &claim); status != StatusRefuted || !strings.Contains(reason, "differs") {
+		t.Fatalf("vendor-only file = %s (%q), want REFUTED", status, reason)
+	}
+	result, _, err = ExecuteObservation(ctx, env, KindReleaseCheck, args)
+	if err != nil {
+		t.Fatalf("ExecuteObservation vendor-only file: %v", err)
+	}
+	if !strings.Contains(result, "onlyvendor.go (missing in comparison)") {
+		t.Fatalf("vendor-only result = %q, want the missing file named", result)
+	}
+	if err := os.Remove(filepath.Join(vendorDir, "onlyvendor.go")); err != nil {
+		t.Fatal(err)
+	}
+	writeLeanTriageFile(t, releaseDir, "onlyrelease.go", "package demo\n")
+	if status, reason = CheckClaim(ctx, env, &claim); status != StatusRefuted || !strings.Contains(reason, "differs") {
+		t.Fatalf("release-only file = %s (%q), want REFUTED", status, reason)
+	}
+	result, _, err = ExecuteObservation(ctx, env, KindReleaseCheck, args)
+	if err != nil {
+		t.Fatalf("ExecuteObservation release-only file: %v", err)
+	}
+	if !strings.Contains(result, "onlyrelease.go (missing in installed)") {
+		t.Fatalf("release-only result = %q, want the missing file named", result)
+	}
+	if err := os.Remove(filepath.Join(releaseDir, "onlyrelease.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	// A missing advisory package leaves the measurement unknown.
+	adv.Affected[0].ImportPaths = []string{modPath, modPath + "/missing"}
+	status, reason = CheckClaim(ctx, env, &claim)
+	if status != StatusUnverified || !strings.Contains(reason, "unknown") || !strings.Contains(reason, "1 of 2") {
+		t.Fatalf("missing package = %s (%q), want UNVERIFIED with the unavailable comparison", status, reason)
+	}
+	result, _, err = ExecuteObservation(ctx, env, KindReleaseCheck, args)
+	if err != nil {
+		t.Fatalf("ExecuteObservation missing package: %v", err)
+	}
+	if !strings.Contains(result, "example.com/demo/missing: unknown (missing from vendor and the published release)") {
+		t.Fatalf("missing-package result = %q, want the unavailable comparison named", result)
+	}
+	adv.Affected[0].ImportPaths = []string{modPath}
+
+	// Without a published copy of the selected version the comparison cannot
+	// be made.
+	sources.ReleaseDirs = map[string]string{}
+	status, reason = CheckClaim(ctx, env, &claim)
+	if status != StatusUnverified || !strings.Contains(reason, "published release") {
+		t.Fatalf("absent release = %s (%q), want UNVERIFIED", status, reason)
+	}
+	// A materialized installed source or the first fixed release is not the
+	// published copy: neither can establish the vendor match, even when its
+	// bytes happen to equal the vendor tree.
+	fixedDir := t.TempDir()
+	writeLeanTriageFile(t, fixedDir, "lib.go", lib)
+	writeLeanTriageFile(t, fixedDir, "extra.go", extra)
+	writeLeanTriageFile(t, fixedDir, "lib_test.go", "package demo\n\nfunc TestSame() { panic(\"only the test file differs\") }\n")
+	writeLeanTriageFile(t, fixedDir, "sub/sub.go", sub)
+	sources.Dirs = map[string]string{modPath: vendorDir}
+	sources.Versions = map[string]string{modPath: "v1.0.0"}
+	sources.FixedDirs = map[string]string{modPath: fixedDir}
+	sources.FixedVersions = map[string]string{modPath: "v1.2.0"}
+	status, reason = CheckClaim(ctx, env, &claim)
+	if status != StatusUnverified || !strings.Contains(reason, "published release") {
+		t.Fatalf("installed or fixed source used as the published release = %s (%q), want UNVERIFIED", status, reason)
+	}
+	sources.Dirs = nil
+	sources.Versions = nil
+	sources.FixedDirs = nil
+	sources.FixedVersions = nil
+	sources.ReleaseDirs = map[string]string{modPath + "@v1.2.0": releaseDir}
+	status, reason = CheckClaim(ctx, env, &claim)
+	if status != StatusUnverified || !strings.Contains(reason, "v1.0.0") {
+		t.Fatalf("wrong-version release = %s (%q), want UNVERIFIED", status, reason)
+	}
+	sources.ReleaseDirs = map[string]string{modPath + "@v1.0.0": releaseDir}
+
+	// A non-vendored snapshot has no left side; the check stays unknown even
+	// with a published copy on disk.
+	nonVendored := t.TempDir()
+	writeLeanTriageFile(t, nonVendored, "go.mod", "module example.com/product\n\ngo 1.22\n\nrequire example.com/demo v1.0.0\n")
+	env.Repo = nonVendored
+	status, reason = CheckClaim(ctx, env, &claim)
+	if status != StatusUnverified || !strings.Contains(reason, "not vendored") {
+		t.Fatalf("non-vendored release = %s (%q), want UNVERIFIED", status, reason)
+	}
+	env.Repo = repo
+
+	// A canceled comparison is an error, never a partial result.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	status, reason = CheckClaim(canceled, env, &claim)
+	if status != StatusUnverified || !strings.Contains(reason, "context canceled") {
+		t.Fatalf("canceled comparison = %s (%q), want UNVERIFIED with the cancellation", status, reason)
+	}
+	if !CheckReleaseCodeMatches.Valid() {
+		t.Fatal("release_code_matches is not a valid check")
 	}
 }

@@ -56,7 +56,12 @@ with `{"module": "<module path>", "path": "..."}`. Their canonical text carries
 `mod:<module>@<version>/...`, so a replay reads the same pinned bytes.
 When an advisory module is installed at an affected version and the advisory
 names a fixed release, that release is materialized too (`FixedDirs`), so the
-vulnerable code can be compared with the fixed code.
+vulnerable code can be compared with the fixed code. When it is installed at a
+not-affected version, the published copy of that exact installed release is
+materialized (`ReleaseDirs`), so a vendored snapshot can be compared with what
+the module author published. A `replace` directive is recorded separately in
+`ModuleGraph.Replacements`; the replacement target is never treated as the
+published release, and the selected path and version stay in `Modules`.
 
 ## Observation kinds
 
@@ -68,6 +73,7 @@ vulnerable code can be compared with the fixed code.
 | `modules` | `path` (optional) | `modules <path\|all>` then `path version status` lines |
 | `fetch` | `url` | `fetch <url> bytes=<n> sha256=<h>` then body text; only advisory reference URLs; cached |
 | `fixcheck` | `module` | `fixcheck <module> installed=<v> fixed=<F> status=identical\|differs\|unknown` then one line per vulnerable package: `identical (N files)` or `differs (<changed files>)` |
+| `releasecheck` | `module` | `releasecheck <module> installed=<v> status=identical\|differs\|unknown` then one line per advisory package: `identical (N files)`, `differs (<changed files>)` or the unknown reason. Compares `vendor/<module>` with the published release at the installed version; a missing published copy, an unreadable file or an unvendored snapshot is `unknown` |
 | `govulncheck` | `modules` (advisory Go packages, informational) | `govulncheck status=ok db=… db_modified=… tool=… go=… patterns=… [roots_failed=…] modules=<n>` then one line per advisory OSV id: `level=module\|package\|symbol\|none` with module, fixed version, package; symbol level adds up to three `trace:` lines from the vulnerable symbol to the first-party entry, except for a package-wide record, which adds `record=package-level` and a `note:` line instead of traces | 
 
 Scopes: `first_party` = `*.go` outside `vendor/` and `testdata/`, no tests;
@@ -87,13 +93,14 @@ type `T`. A bare name never matches a qualified subject.
 | Check | Verified when | Refuted / UNVERIFIED when |
 |---|---|---|
 | `symbol_present` / `symbol_absent` | ≥1 / 0 declarations of `subject` in `scope` | the opposite |
-| `occurrence` / `absence` | ≥1 / 0 literal occurrences in `scope`; for an advisory symbol in `first_party` only files importing an advisory import path count (the package path and its children only when the advisory lists no import paths) | the opposite |
-| `module_version` | `want == "absent"` and the module is absent, or the selected version equals `want` | otherwise |
+| `occurrence` / `absence` | ≥1 / 0 literal occurrences in `scope`; for an advisory symbol in `first_party` only files importing an advisory import path count (the package path and its children only when the advisory lists no import paths). For an import-path subject (contains `/`, no whitespace) only the complete quoted literal — `"<path>"` or the backtick spelling — counts, on a complete scan | the opposite |
+| `module_version` | `want == "absent"` and the module is absent, or the selected version equals `want`; a verified claim also carries `version_status` (`affected`, `not_affected` or `unknown`, from the advisory ranges) and `replaced_by` (empty when there is no replacement), and its reason ends with both | otherwise |
 | `fixed_code_present` | every non-test Go file of each advisory package of `subject` (a module) is byte-identical in the installed and the fixed release — the comparison unit is the package because a fix lands in a callee, not in the listed entry point | any file differs; unknown when nothing could be compared |
+| `release_code_matches` | `subject` is a module; every non-test Go file of each advisory package of that module is byte-identical between `vendor/<module>` and the published release at the installed version. The comparison is complete only when every advisory package was compared on both sides; a missing published copy, an unreadable file or an unvendored snapshot is unknown | any file differs |
 | `govulncheck_reachable` | subject is an OSV id of the advisory; a symbol-level finding of a record that names symbols has a first-party non-test entry frame | REFUTED when symbol-level findings exist without a first-party entry, or when there is no symbol-level finding. UNVERIFIED when every matching record is package-wide (it names no symbols, so govulncheck counts every function of the module) or when the scan did not finish (`failed`/`timeout`/`unavailable`) |
-| `govulncheck_unreachable` | subject is an OSV id of the advisory; the module was scanned and the deepest level over all findings is module or package | REFUTED when a first-party symbol-level finding exists. UNVERIFIED when symbol-level findings exist only for vendor or test entries, when the module was not loaded or not affected, for a `plugin/` generator record, when the level is inconclusive, when the scan did not finish, or when any scan root failed (`govulncheck did not scan: <roots>`) |
+| `govulncheck_unreachable` | subject is an OSV id of the advisory; the module was scanned and the deepest level over all findings is module or package, or — on an `ok` scan with no failed root — every advisory id is `level=none` and no module providing an advisory package is in the scan module list (`govulncheck's build graph does not contain module <module>`) | REFUTED when a first-party symbol-level finding exists. UNVERIFIED when symbol-level findings exist only for vendor or test entries, when the module was not loaded or not affected, for a `plugin/` generator record, when the level is inconclusive, when the scan did not finish, or when any scan root failed (`govulncheck did not scan: <roots>`) |
 | `quote` | `quote` appears verbatim in the current bytes of file `subject` | absent |
-| `symbol_live` / `symbol_not_live` | `symbol_live`: ≥1 call site of `subject` inside the package that declares it (scope `module:<path>` or `vendor`); `symbol_not_live`: 0 call sites anywhere in the whole build closure (scope `all_go`) — declarations and comments excluded | the opposite |
+| `symbol_live` / `symbol_not_live` | `symbol_live`: ≥1 call site of `subject` inside the package that declares it (scope `module:<path>` or `vendor`); `symbol_not_live`: 0 call sites anywhere in the whole build closure (scope `all_go`), including the declaring module's own source when the product requires it without vendoring — declarations and comments excluded; a required module whose source is unavailable makes the negative UNVERIFIED (`build closure incomplete: source of <module> unavailable`) | the opposite |
 | `transitive_import` | a dependency the product uses imports an advisory import path (exact; the package path and its children only when the advisory lists no import paths), directly or through one more vendored dependency | no such import |
 | `other` | never | never |
 
@@ -106,6 +113,14 @@ A claim is `VERIFIED` only when **both** gates pass:
    contains the quote;
 2. the predicate, re-executed by the runtime over the declared scope, holds
    with complete coverage.
+
+When the cited observations replay but none measures the claim, the verifier
+re-cites the claim to the lowest-id observation that supports it and replays
+that; a citation that does not replay still fails the claim before any
+re-citation. A quoted subject (the claim subject wrapped in double quotes)
+supports an `absence`/`occurrence` or `symbol_absent`/`symbol_present` claim.
+The canonical text of a search observation never changes; only the predicate
+counts the quoted form.
 
 Three predicates carry the weight of Go dependency triage:
 
@@ -138,8 +153,8 @@ covers more Go modules than the primary record names.
 
 | Category | Required verified decisive claims |
 |---|---|
-| `vulnerable` | `module_version` of an advisory module when the advisory names Go packages, with no verified `fixed_code_present` for that module, **and** one of: an `occurrence`/`symbol_present` of an advisory symbol in `first_party` (counted only in files importing an advisory import path); `symbol_live` inside the dependency plus an `occurrence` in `first_party` of an importable advisory import path; `transitive_import` plus the `occurrence` in `first_party` of that same dependency. A verified `govulncheck_reachable` corroborates and is listed in `Basis`; a verified `govulncheck_unreachable` (with no reachable) rejects |
-| `code_not_present` | either `absence` of an advisory import/package path over `all_go`/`vendor`/`repo` plus `module_version` absent or `symbol_absent` over the same broad scope; or `fixed_code_present` plus `module_version` for that module — the installed pseudo-version already carries the fix |
+| `vulnerable` | `module_version` of an advisory module when the advisory names Go packages, with no verified `fixed_code_present` for that module, **and** one of: an `occurrence`/`symbol_present` of an advisory symbol in `first_party` (counted only in files importing an advisory import path); `symbol_live` inside the dependency plus an `occurrence` in `first_party` of an importable advisory import path; `transitive_import` plus the `occurrence` in `first_party` of that same dependency. A verified `govulncheck_reachable` corroborates and is listed in `Basis`; a verified `govulncheck_unreachable` (with no reachable) rejects. Rejected with `the installed release of <modules> is outside the advisory's affected ranges` when every verified decisive `module_version` claim for an advisory module has `version_status=not_affected` and an empty `replaced_by`; an unknown, affected or replaced applicable claim prevents only that veto and does not prove vulnerable |
+| `code_not_present` | either `absence` of an advisory import/package path over `all_go`/`vendor`/`repo` plus `module_version` absent or `symbol_absent` over the same broad scope; or `fixed_code_present` plus `module_version` for that module — the installed pseudo-version already carries the fix; or the *release not affected* form: a verified decisive present `module_version` for an advisory module with `version_status=not_affected` and empty `replaced_by`, plus a verified decisive `release_code_matches` for that same module when the snapshot is vendored, plus a verified decisive `symbol_absent` over `first_party` for every symbol the advisory lists for the module's packages, or — when it lists none — a verified decisive `absence` over `first_party` of every advisory import path of that module (the package path when an entry lists none). Basis `module_version:not_affected`. Each listed symbol or path needs its own claim; a parent, sibling or empty set never satisfies the form |
 | `code_not_reachable` | `govulncheck_unreachable` **or** one of: `absence` of an importable advisory import path over `all_go` alone (nothing in the build closure imports it); `absence` of an importable advisory import path over `first_party`/`all_go` plus `absence`/`symbol_absent` of an advisory symbol over `first_party`; `symbol_not_live` over `all_go` plus `absence`/`symbol_absent` of that symbol over `first_party`. Rejected when a verified `govulncheck_reachable` exists and the advisory names the vulnerable symbols: a package-level record makes govulncheck count every function of the module, so its trace says nothing about the bug and does not veto |
 | `requires_configuration`, `requires_dependency`, `requires_environment` | `quote` from a first-party file plus `occurrence`/`symbol_present` of advisory-named code, or `transitive_import` plus the first-party use of that dependency |
 | `compiler_protected`, `runtime_protected`, `perimeter_protected`, `mitigating_control_protected` | same as above |
@@ -148,6 +163,12 @@ covers more Go modules than the primary record names.
 
 Global rules: any refuted or unverified decisive claim → `UNKNOWN`; a negative
 resting only on `module_version` → `UNKNOWN`; no qualifying claim → `UNKNOWN`.
+The release-not-affected form is not subject to that version-only veto: its
+complete measurement contains a first-party code fact (every listed symbol or
+advisory import path absent), and a vendored snapshot additionally proves the
+installed release is the published one. A version without that code evidence
+still fails. A nil module graph is not "known unvendored": the form never fires
+without the measured graph.
 The verifier refutes a first-party import absence when a vendored third-party
 package imports the vulnerable package and first-party code uses that package:
 the claim carries both file locations and the answer becomes `UNKNOWN` with a
@@ -161,9 +182,14 @@ hands the results to the model as ordinary citable observations (`pre-N`):
 the installed version of each advisory module, the first-party and
 whole-snapshot occurrences of each advisory import path, and for each advisory
 symbol its declarations, its call sites inside the dependency, and its
-first-party occurrences. The lexical pass runs in every scan mode; only
-`always` also adds the call-graph scan as `pre-1`. The model cites the
-observations directly or re-measures.
+first-party occurrences. An affected advisory module also gets a `fixcheck`;
+a module installed at a `not_affected` release gets a `releasecheck`, even
+when the published copy is unavailable, so the model sees why the code half of
+the release-not-affected form cannot close. The lexical pass runs in every
+scan mode; only `always` also adds the call-graph scan as `pre-1`. The model
+cites the observations directly or re-measures. The pass adds no scan: a
+missing `releasecheck` copy is an `unknown` observation, never a new download
+or a new govulncheck execution.
 
 ## govulncheck
 
@@ -252,6 +278,23 @@ written, and joined waiters get the same uncached result. A root-phase
 failure is recorded only when at least one root scanner started and the
 phase was not cancelled.
 
+An incomplete best-effort scan is never published: when the full pattern
+fails and at least one enumerated root succeeds while another fails, the
+result is `status=failed reason=govulncheck did not scan: <roots>` and
+nothing is cached. A scan with failed roots is not evidence in either graph
+direction: `govulncheck_reachable` is UNVERIFIED with that reason, exactly as
+`govulncheck_unreachable` is. A complete `ok` measurement is shared by every
+caller; when a best-effort owner ends without one, a deciding waiter starts
+a successor deciding flight under its own budget and the other deciding
+waiters join it, while a best-effort waiter accepts the owner's result and
+never starts a successor. The slot of the best-effort `./...` attempt is
+released as soon as that process is reaped, before root discovery; root
+enumeration stops at the case deadline or at the corroboration cap. A
+best-effort scan cut by its own cap reports
+`corroboration budget exhausted` even when the case deadline ends during
+process or pipe cleanup; `govulncheck did not finish: cancelled` is reserved
+for a case deadline or cancellation that ended the scan first.
+
 The key also includes the database's last modification time, read from
 `<db>/index/db.json` (the `modified` field, RFC 3339): one lookup per process
 and effective database URL (empty means `https://vuln.go.dev`; a trailing
@@ -315,8 +358,10 @@ the bench clamps its workers to that count. A scan may use a third of the
 case deadline per phase, so the model keeps its share; the lazy step only
 starts when at least the minimum remains. A best-effort scan gets at most 30 s
 to acquire a slot and one shared two-minute process budget for its `./...`
-attempt and serial root fallback, both capped by the case deadline; it holds
-one slot for the whole execution. A scan cut by the case deadline or
+attempt and root fallback, both capped by the case deadline; the `./...`
+attempt holds one slot, released as soon as it is reaped before root
+discovery, and the fallback then runs in parallel like a deciding scan, each
+root process taking its own slot. A scan cut by the case deadline or
 by its budget is killed as a whole process group, so a child holding an
 output pipe cannot keep its slot. A watchdog `ps` sample is bound by the
 scan context and a two-second cap, and the watchdog rechecks that the
@@ -367,9 +412,12 @@ the action; anything after it (an imagined observation, a second draft) and any
 `<think>` block is ignored.
 
 Budgets: 24 tool calls, 40 model calls, 10 minutes per case, 2 repair turns.
-When a budget is about to run out the runtime asks once for the final answer;
-a run that still fails to produce one is `UNKNOWN` with `error` set, never a
-negative.
+A reply whose first JSON object ends with closing brackets that do not match
+the open bracket stack has only that tail rewritten to the closers the stack
+requires before decoding (for example `]]}` to `]}}`); any other malformation
+still spends a repair turn. When a budget is about to run out the runtime asks
+once for the final answer; a run that still fails to produce one is `UNKNOWN`
+with `error` set, never a negative.
 
 ## Output
 
@@ -436,6 +484,11 @@ repeat and DeepSeek-V4.1-Flash), one pass each:
 | 14 | + govulncheck, asymmetric (reachable corroborates, unreachable decides `code_not_reachable`) | 19/30 | 16 | 0 | 3 | 9 | 2 | 5/7 | 11/23 | 77 min |
 | 15 | + reachable vetoes a negative only when the advisory names symbols | 23/30 | 19 | 0 | 4 | 6 | 1 | 6/7 | 13/23 | 73 min |
 | 16 | same rules; accepted answer survives the deadline, time split recorded | 24/30 | 21 | 0 | 3 | 6 | 0 | 7/7 | 14/23 | 85 min |
+| 17 | lazy scan, undecided answers only; four workers | 24/30 | 20 | 0 | 4 | 6 | 0 | 6/7 | 14/23 | 56 min |
+| 18 | lazy scan, best-effort scan for accepted answers | 22/30 | 18 | 0 | 4 | 8 | 0 | 4/7 | 14/23 | 43 min |
+| 19 | scan off, same binary as run 18 | 21/30 | 18 | 0 | 3 | 9 | 0 | 4/7 | 14/23 | 33 min |
+| 22 | quality round (quoted-form absence, re-citation, release form, bracket-tail repair, closure rules); lazy scan with best-effort scans and parallel roots | 27/30 | 25 | 0 | 2 | 3 | 0 | 7/7 | 18/23 | 36 min |
+| 23 | same binary, scan off | 25/30 | 21 | 0 | 4 | 5 | 0 | 6/7 | 15/23 | 31 min |
 
 Across runs 11 and 12 the primary model decided 22–23 cases and the second
 investigators 2 (DeepSeek: podman CVE-2023-48795 and one of helm CVE-2021-21334
@@ -495,6 +548,43 @@ correct closures (run 14) and recovered none. It stays, as the user required,
 authoritative for closure when it reports a symbol unreachable — and never
 carries a positive.
 
+Runs 17–19 measured the scan economy on the code before the quality round.
+Run 17 scanned only undecided answers: 56 minutes instead of 85, but skipping
+the scan for an accepted `vulnerable` answer lost the veto the eager scan had
+given (moby CVE-2026-39883, correct in runs 12, 15 and 16, a false positive
+in run 17), and undecided-only scans starved the two scan slots — 52
+scan-minutes, about 40 of them waits (istio waited 303 s for a 3 s scan).
+Run 18 gave every accepted answer a best-effort scan (30 s slot wait, 2 min
+scan) on four workers: 43 minutes, the veto back (moby CVE-2026-39883
+correct), and ten best-effort scans on snapshots that need the per-root
+fallback exhausted their budget on serial roots; the next change runs those
+roots in parallel like a deciding scan. Run 19 is the same binary with the
+scan off: 33 minutes. Across the three runs 21–24 cases were decided and
+18–20 answered correctly, inside the run-to-run band of the lexical runs
+11–12 (24–25 decided, 22 correct). The slowest model call took 261–293 s in
+every run of that day; the undecided cases were dominated by second
+investigators that ran out of their case deadline, not by the scan.
+
+Runs 22–23 are the reviewed code of the quality round
+(`docs/dev/specs/2026-11-29-lean-triage-quality.md`) with the lazy scan and
+with it off. Lazy: 27 decided, 25 correct, the two lexical false positives,
+three abstentions, 36 minutes and 127 case-minutes (scan 15, primary sessions
+31, second investigators 67). Off on the same binary: 25 decided, 21 correct,
+four false positives, 31 minutes. What the scan bought in run 22 is the
+verdict it has carried all along: moby CVE-2026-39883 is correct in all six
+runs that scanned it (13–16, 18, 22) through `govulncheck_unreachable`, and a
+false positive in four of the five runs that did not (11, 17, 19, 23). The
+other differences between runs 22 and 23 (cilium CVE-2026-35469 at 43bff35,
+helm CVE-2024-25621, k8s CVE-2021-3121) are the flips these cases show in
+every pair of runs. The quality round shows in the primary's decisions: helm
+CVE-2021-21334 and trivy CVE-2024-32473 closed through import absences, eight
+cases were decided by second investigators. The three abstentions are the
+standard-library advisory (trivy CVE-2024-24791: there is no module version
+for `stdlib`), the non-Go case (minikube CVE-2019-5736) and go-zero
+CVE-2022-32149, where `golang.org/x/text` is in the scanned build graph as a
+dependency's dependency and govulncheck reports no finding at all for the id,
+so neither the absent-module rule nor a level applies.
+
 Earlier arms on the same corpus (`eval/baselines/vexbench/`):
 
 | Arm | Decided | Correct | False-safe | Exploitable recall | Safe clear |
@@ -507,11 +597,15 @@ Earlier arms on the same corpus (`eval/baselines/vexbench/`):
 | lean triage, GLM-5.2 primary, first policy | 10/30 | 8 | 0 | 2/7 | 6/23 |
 | lean triage, lexical rules, no call graph (runs 11–12) | 24–25/30 | 22 | **0** | 6–7/7 | 15–16/23 |
 | lean triage, eager govulncheck, rules of runs 15–16 (historical) | 23–24/30 | 19–21 | **0** | 6–7/7 | 13–14/23 |
-| lean triage, lazy govulncheck (bench pending; main agent fills this row) | — | — | — | — | — |
+| lean triage, quality round, lazy govulncheck (run 22) | 27/30 | 25 | **0** | 7/7 | 18/23 |
+| lean triage, quality round, scan off (run 23) | 25/30 | 21 | **0** | 6/7 | 15/23 |
 
-Reading: the lean tool decides 77–83% of the corpus with zero false-safes in
-every run since 11 and 19–22 correct answers; the remaining false positives
-are lexical truths the bench labels non-exploitable (a vendored dependency
-that really calls `protojson.Unmarshal`, a first-party `schema.Decoder.Decode`
-on query parameters and, in four of six runs, moby CVE-2026-39984). A plain
-agent still clears more safe cases, at the cost of one false-safe per run.
+Reading: the lean tool decides 70–90% of the corpus with zero false-safes in
+every run since 11 and 18–25 correct answers; the best run (22) leaves the
+two lexical false positives the bench labels non-exploitable (a vendored
+dependency that really calls `protojson.Unmarshal`, a first-party
+`schema.Decoder.Decode` on query parameters). One run moves two or three
+cases either way, so the honest comparison is by band: the lazy scan decides
+as much as the lexical rules do and costs 36–56 minutes against 31–33 without
+it; the eager scan cost 73–85. A plain agent still clears more safe cases, at
+the cost of one false-safe per run.

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"golang.org/x/mod/semver"
 )
@@ -76,18 +77,31 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 		if c.Check == CheckOccurrence && c.Scope == ScopeFirstParty && occurrenceIsAdvisorySymbol(env.Advisory, subject) {
 			return checkImportScopedOccurrence(env, subject, hits, cov)
 		}
-		found := len(hits) > 0
 		if c.Check == CheckOccurrence {
-			if found {
+			if len(hits) > 0 {
 				return StatusVerified, describeHits(hits, "occurrence", "occurrences", c.Subject, c.Scope)
 			}
 			return StatusRefuted, fmt.Sprintf("0 occurrences of %q in %s", c.Subject, c.Scope)
 		}
-		if found {
-			return StatusRefuted, describeHits(hits, "occurrence", "occurrences", c.Subject, c.Scope)
+		// An absence of an import path is measured on complete string
+		// literals: a child import or a bare mention of the same text is not
+		// the package's usage. The raw occurrence keeps the whole search.
+		pathSubject := importPathSubject(subject)
+		quoted := hits
+		if pathSubject {
+			quoted = quotedPathHits(hits, subject)
+		}
+		if len(quoted) > 0 {
+			if pathSubject {
+				return StatusRefuted, describeHits(quoted, "quoted occurrence", "quoted occurrences", c.Subject, c.Scope)
+			}
+			return StatusRefuted, describeHits(quoted, "occurrence", "occurrences", c.Subject, c.Scope)
 		}
 		if cov.Skipped > 0 {
 			return StatusUnverified, fmt.Sprintf("scan incomplete: %d files skipped", cov.Skipped)
+		}
+		if pathSubject {
+			return StatusVerified, fmt.Sprintf("0 quoted occurrences of %q in %s", c.Subject, c.Scope)
 		}
 		return StatusVerified, fmt.Sprintf("0 occurrences of %q in %s", c.Subject, c.Scope)
 
@@ -99,6 +113,9 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 
 	case CheckFixedCodePresent:
 		return checkFixedCodePresent(ctx, env, c, subject)
+
+	case CheckReleaseCodeMatches:
+		return checkReleaseCodeMatches(ctx, env, c, subject)
 
 	case CheckGovulncheckReachable, CheckGovulncheckUnreachable:
 		return checkGovulncheckFinding(env, c)
@@ -115,6 +132,25 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 	default:
 		return StatusUnverified, fmt.Sprintf("unknown check %q", c.Check)
 	}
+}
+
+// importPathSubject reports whether subject names an import path rather than
+// an identifier or free text: it contains a slash and no whitespace. Only such
+// a subject can be measured as a complete quoted import.
+func importPathSubject(subject string) bool {
+	return strings.Contains(subject, "/") && !strings.ContainsFunc(subject, unicode.IsSpace)
+}
+
+// quotedPathHits keeps the hits whose line holds subject as a complete Go
+// string literal, in either quote style. Each matching line counts once.
+func quotedPathHits(hits []Hit, subject string) []Hit {
+	var out []Hit
+	for _, hit := range hits {
+		if strings.Contains(hit.Text, `"`+subject+`"`) || strings.Contains(hit.Text, "`"+subject+"`") {
+			out = append(out, hit)
+		}
+	}
+	return out
 }
 
 // dependencySourceScope reports whether scope names dependency source code:
@@ -150,40 +186,44 @@ func checkSymbolCallSites(ctx context.Context, env Env, c *Claim, subject string
 	if declCov.Skipped > skipped {
 		skipped = declCov.Skipped
 	}
-	if skipped > 0 {
-		return StatusUnverified, fmt.Sprintf("scan incomplete: %d files skipped", skipped)
-	}
 	wholeTree := c.Scope == ScopeAllGo
 	if wholeTree && c.Check == CheckSymbolLive {
 		return StatusUnverified, "symbol_live needs a dependency source scope (module:<path> or vendor)"
 	}
-	declaredIn := ""
-	if len(decls) == 0 {
-		// Over the whole closure the declaring source may live outside the
-		// snapshot (a materialized module): the symbol must still be a real
-		// declaration of the affected module.
-		if !wholeTree {
-			return StatusUnverified, fmt.Sprintf("symbol not declared in %s: %s", c.Scope, name)
+	// Over the whole build closure the declaring source may live outside the
+	// snapshot: a module the product requires but does not vendor. Its every
+	// package is part of the negative's closure, and without its source the
+	// measurement is incomplete rather than zero.
+	var closure symbolClosureMeasurement
+	if wholeTree && c.Check == CheckSymbolNotLive {
+		closure, err = measureSymbolClosure(ctx, env, subject, name)
+		if err != nil {
+			return StatusUnverified, err.Error()
 		}
-		found := false
-		for _, mod := range sourceModuleKeys(env) {
-			if d, _, err := DeclarationHits(ctx, env, Scope("module:"+mod), name); err == nil && len(d) > 0 {
-				declaredIn, found = mod, true
-				break
-			}
+		if closure.unavailable != "" {
+			return StatusUnverified, fmt.Sprintf("build closure incomplete: source of %s unavailable", closure.unavailable)
 		}
-		if !found {
-			return StatusUnverified, fmt.Sprintf("symbol not declared in %s nor in an affected module source: %s", c.Scope, name)
+		if closure.skipped > skipped {
+			skipped = closure.skipped
 		}
 	}
+	if skipped > 0 {
+		return StatusUnverified, fmt.Sprintf("scan incomplete: %d files skipped", skipped)
+	}
+	if len(decls) == 0 && !wholeTree {
+		return StatusUnverified, fmt.Sprintf("symbol not declared in %s: %s", c.Scope, name)
+	}
+	hits = append(hits, closure.hits...)
+	decls = append(decls, closure.decls...)
+	if len(decls) == 0 {
+		return StatusUnverified, fmt.Sprintf("symbol not declared in %s nor in an affected module source: %s", c.Scope, name)
+	}
+	sortHits(hits)
 	declared := make(map[string]struct{}, len(decls))
 	dirs := make(map[string]bool, len(decls))
 	for _, h := range decls {
 		declared[fmt.Sprintf("%s:%d", h.Path, h.Line)] = struct{}{}
 		dirs[hitDir(h.Path)] = true
-	}
-	if declaredIn != "" {
-		dirs["mod:"+declaredIn] = true
 	}
 	callSites := make([]Hit, 0, len(hits))
 	for _, h := range hits {
@@ -220,6 +260,252 @@ func checkSymbolCallSites(ctx context.Context, env Env, c *Claim, subject string
 		return StatusRefuted, describeCallSites(callSites, name, c.Scope, dirList)
 	}
 	return StatusVerified, fmt.Sprintf("0 call sites of %q in %s (declaring package %s)", name, c.Scope, strings.Join(dirList, ", "))
+}
+
+// symbolClosureModule is one dependency module whose packages can contain the
+// claimed symbol and therefore belong to an all_go symbol_not_live closure.
+// inSnapshot marks source the all_go walk already covers (vendor or another
+// directory below the product root); scanning it again would double-count.
+type symbolClosureModule struct {
+	path       string
+	available  bool
+	inSnapshot bool
+}
+
+// symbolClosureMeasurement is what the declaring modules outside the snapshot
+// contribute to an all_go symbol_not_live measurement: their declaration
+// lines, their call sites, and the incompleteness facts that veto a zero.
+type symbolClosureMeasurement struct {
+	hits        []Hit
+	decls       []Hit
+	skipped     int
+	unavailable string
+}
+
+// measureSymbolClosure searches every package of the modules that can declare
+// the symbol for declarations and call sites. A module whose source all_go
+// already walks is skipped so its files count once. A required module without
+// readable source makes the closure incomplete; that is never a zero.
+func measureSymbolClosure(ctx context.Context, env Env, subject, name string) (symbolClosureMeasurement, error) {
+	var m symbolClosureMeasurement
+	mods, err := symbolClosureModules(env, subject, name)
+	if err != nil {
+		return m, err
+	}
+	for _, mod := range mods {
+		if err := ctx.Err(); err != nil {
+			return m, err
+		}
+		if mod.inSnapshot {
+			continue
+		}
+		if !mod.available {
+			m.unavailable = mod.path
+			return m, nil
+		}
+		scope := Scope(moduleScopePrefix + mod.path)
+		decls, declCov, err := DeclarationHits(ctx, env, scope, name)
+		if err != nil {
+			return m, err
+		}
+		hits, hitCov, err := SearchHits(ctx, env, scope, name+"(")
+		if err != nil {
+			return m, err
+		}
+		m.decls = append(m.decls, decls...)
+		m.hits = append(m.hits, hits...)
+		if declCov.Skipped > m.skipped {
+			m.skipped = declCov.Skipped
+		}
+		if hitCov.Skipped > m.skipped {
+			m.skipped = hitCov.Skipped
+		}
+	}
+	sortHits(m.decls)
+	sortHits(m.hits)
+	return m, nil
+}
+
+// symbolClosureModules lists the dependency modules that can declare subject:
+// the advisory Go entries that name the symbol, or name none at all (a
+// package-wide record). Every advisory package and import path is resolved to
+// the longest module prefix over the product graph and over the source keys,
+// so a module the graph lists but the sources omit becomes a candidate with
+// available=false. An advisory path no module claims is still part of the
+// closure: its source is unknown, never zero.
+func symbolClosureModules(env Env, subject, name string) ([]symbolClosureModule, error) {
+	adv := env.Advisory
+	if adv == nil || len(adv.GoPackages()) == 0 {
+		return readableSourceModules(env), nil
+	}
+	entries := make([]AffectedPackage, 0, len(adv.GoPackages()))
+	for _, p := range adv.GoPackages() {
+		if advisoryEntryNamesSymbol(p, subject, name) {
+			entries = append(entries, p)
+		}
+	}
+	if len(entries) == 0 {
+		return readableSourceModules(env), nil
+	}
+	graph, err := LoadModuleGraph(env.Repo)
+	if err != nil {
+		return nil, fmt.Errorf("build closure incomplete: %w", err)
+	}
+	seen := map[string]bool{}
+	var mods []symbolClosureModule
+	add := func(path string) {
+		path = strings.TrimSpace(path)
+		if path == "" || seen[path] {
+			return
+		}
+		seen[path] = true
+		dir, _, available := env.Sources.Resolve(path)
+		inSnapshot := available && pathWithinRoot(env.Repo, dir)
+		// A vendored module is already walked by all_go even when no
+		// ModuleSources entry records it: its files are under the product.
+		if !inSnapshot && isSourceDir(filepath.Join(env.Repo, "vendor", filepath.FromSlash(path))) {
+			inSnapshot = true
+		}
+		mods = append(mods, symbolClosureModule{
+			path:       path,
+			available:  available,
+			inSnapshot: inSnapshot,
+		})
+	}
+	for _, p := range entries {
+		keys := make([]string, 0, 1+len(p.ImportPaths))
+		if pkg := strings.TrimSpace(p.Package); pkg != "" {
+			keys = append(keys, pkg)
+		}
+		for _, ip := range p.ImportPaths {
+			if ip = strings.TrimSpace(ip); ip != "" {
+				keys = append(keys, ip)
+			}
+		}
+		for _, key := range keys {
+			if mod, ok := advisoryPathModule(env, graph, key); ok {
+				add(mod)
+				continue
+			}
+			// A module-shaped advisory path that neither the graph nor any
+			// source claims cannot be excluded from the build closure: the
+			// unlisted module's source is unavailable, which is never a zero.
+			if strings.Contains(key, "/") {
+				add(key)
+			}
+		}
+	}
+	if len(mods) == 0 {
+		return readableSourceModules(env), nil
+	}
+	sort.Slice(mods, func(i, j int) bool { return mods[i].path < mods[j].path })
+	return mods, nil
+}
+
+// advisoryPathModule resolves an advisory package or import path to the
+// selected module that provides it: the longest module path over both the
+// product graph and every recorded source key that is the path itself or a
+// `/`-boundary prefix of it. A nested module wins over its parent, and a
+// sibling that only shares a string prefix (example.com/x against
+// example.com/x2/pkg) does not match.
+func advisoryPathModule(env Env, graph *ModuleGraph, key string) (string, bool) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return "", false
+	}
+	best := ""
+	consider := func(path string) {
+		path = strings.TrimSpace(path)
+		if path == "" || len(path) <= len(best) {
+			return
+		}
+		if key == path || strings.HasPrefix(key, path+"/") {
+			best = path
+		}
+	}
+	if graph != nil {
+		for _, m := range graph.Modules {
+			consider(m.Path)
+		}
+	}
+	if env.Sources != nil {
+		for path := range env.Sources.Dirs {
+			consider(path)
+		}
+		for path := range env.Sources.Vendored {
+			consider(path)
+		}
+		for path := range env.Sources.Versions {
+			consider(path)
+		}
+	}
+	return best, best != ""
+}
+
+// readableSourceModules lists the modules whose source MaterializeAdvisoryModules
+// recorded for this run. It is the fallback only when no advisory entry for
+// the symbol names a path that a module can claim: only source the runtime can
+// read can be measured.
+func readableSourceModules(env Env) []symbolClosureModule {
+	var mods []symbolClosureModule
+	for _, path := range sourceModuleKeys(env) {
+		dir, _, _ := env.Sources.Resolve(path)
+		mods = append(mods, symbolClosureModule{
+			path:       path,
+			available:  dir != "",
+			inSnapshot: pathWithinRoot(env.Repo, dir),
+		})
+	}
+	return mods
+}
+
+// advisoryEntryNamesSymbol reports whether an advisory Go entry can declare
+// the claimed symbol: it lists the symbol, compared by the last dot segment
+// the check measures, or lists no symbols at all, which is a package-wide
+// record.
+func advisoryEntryNamesSymbol(p AffectedPackage, subject, name string) bool {
+	if len(p.Symbols) == 0 {
+		return true
+	}
+	subject = strings.TrimSpace(subject)
+	for _, sym := range p.Symbols {
+		sym = strings.TrimSpace(sym)
+		if sym == "" {
+			continue
+		}
+		if sym == subject || lastSegment(sym, ".") == name {
+			return true
+		}
+	}
+	return false
+}
+
+// pathWithinRoot reports whether path is root itself or lies below it. Both
+// sides are made absolute and symlink-resolved so a vendor tree reached
+// through a different spelling is still recognized as part of the snapshot.
+func pathWithinRoot(root, path string) bool {
+	if strings.TrimSpace(root) == "" || strings.TrimSpace(path) == "" {
+		return false
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return false
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(absRoot); err == nil {
+		absRoot = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		absPath = resolved
+	}
+	rel, err := filepath.Rel(absRoot, absPath)
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 // hitDir is the package directory of a hit, the empty string for the root.
@@ -617,6 +903,50 @@ func checkFixedCodePresent(ctx context.Context, env Env, c *Claim, subject strin
 	}
 }
 
+// checkReleaseCodeMatches compares the advisory packages of the module named
+// by subject between the snapshot's vendor tree and the published release at
+// the installed version. Byte-identical packages are a code fact about the
+// release the product installed; a missing or partial comparison is unknown.
+func checkReleaseCodeMatches(ctx context.Context, env Env, c *Claim, subject string) (VerifyStatus, string) {
+	if subject == "" {
+		return StatusUnverified, "subject is empty"
+	}
+	if !validModulePath(subject) {
+		return StatusUnverified, fmt.Sprintf("subject %q is not a module path", subject)
+	}
+	if c.Scope != "" && c.Scope != Scope(moduleScopePrefix+subject) {
+		return StatusUnverified, fmt.Sprintf("release_code_matches scope must be empty or module:%s", subject)
+	}
+	res, err := measureReleaseCheck(ctx, env, subject)
+	if err != nil {
+		return StatusUnverified, err.Error()
+	}
+	switch res.status {
+	case fixCheckIdentical:
+		return StatusVerified, fmt.Sprintf("vendor %s and the published %s release carry byte-identical packages (%d): %s",
+			subject, res.installed, len(res.symbols), fixCheckSymbolList(res, func(pkg fixCheckSymbolResult) bool {
+				return pkg.status == fixCheckIdentical
+			}))
+	case fixCheckDiffers:
+		differing := 0
+		for _, pkg := range res.symbols {
+			if pkg.status == fixCheckDiffers {
+				differing++
+			}
+		}
+		return StatusRefuted, fmt.Sprintf("vendor %s differs from the published %s release in %d of %d packages: %s",
+			subject, res.installed, differing, len(res.symbols), fixCheckSymbolList(res, func(pkg fixCheckSymbolResult) bool {
+				return pkg.status == fixCheckDiffers
+			}))
+	default:
+		reason := fmt.Sprintf("releasecheck for %s is unknown", subject)
+		if res.note != "" {
+			reason += ": " + res.note
+		}
+		return StatusUnverified, reason
+	}
+}
+
 // fixCheckSymbolList names the symbols whose comparison status matches keep.
 func fixCheckSymbolList(res fixCheckResult, keep func(fixCheckSymbolResult) bool) string {
 	list := make([]string, 0, len(res.symbols))
@@ -963,6 +1293,8 @@ func fileImportEdges(path string) ([]importEdge, bool) {
 }
 
 func checkModuleVersion(env Env, c *Claim, subject string) (VerifyStatus, string) {
+	c.VersionStatus = ""
+	c.ReplacedBy = ""
 	if subject == "" {
 		return StatusUnverified, "subject is empty"
 	}
@@ -978,7 +1310,8 @@ func checkModuleVersion(env Env, c *Claim, subject string) (VerifyStatus, string
 	advisoryStatus := ClassifyVersion(env.Advisory, subject, mod.Version)
 	if strings.EqualFold(want, "absent") {
 		if !found {
-			return StatusVerified, fmt.Sprintf("module %s is absent; advisory: %s", subject, ClassifyVersion(env.Advisory, subject, ""))
+			c.VersionStatus = VersionUnknown
+			return StatusVerified, fmt.Sprintf("module %s is absent; %s", subject, moduleVersionSuffix(c.VersionStatus, ""))
 		}
 		return StatusRefuted, fmt.Sprintf("module %s is present at %s; advisory: %s", subject, claimVersion(mod), advisoryStatus)
 	}
@@ -986,9 +1319,66 @@ func checkModuleVersion(env Env, c *Claim, subject string) (VerifyStatus, string
 		return StatusRefuted, fmt.Sprintf("module %s is absent; want %s; advisory: %s", subject, want, ClassifyVersion(env.Advisory, subject, ""))
 	}
 	if versionEqual(mod.Version, want) {
-		return StatusVerified, fmt.Sprintf("module %s is %s; want %s; advisory: %s", subject, claimVersion(mod), want, advisoryStatus)
+		c.VersionStatus = moduleVersionStatus(env.Advisory, graph, subject, mod.Version)
+		c.ReplacedBy = graph.Replacements[subject]
+		return StatusVerified, fmt.Sprintf("module %s is %s; want %s; %s", subject, claimVersion(mod), want, moduleVersionSuffix(c.VersionStatus, c.ReplacedBy))
 	}
 	return StatusRefuted, fmt.Sprintf("module %s is %s; want %s; advisory: %s", subject, claimVersion(mod), want, advisoryStatus)
+}
+
+// moduleVersionSuffix is the tail of every verified module_version reason: the
+// advisory verdict on the installed release and the recorded replacement, if
+// any.
+func moduleVersionSuffix(status VersionStatus, replacedBy string) string {
+	return fmt.Sprintf("version_status=%s replaced_by=%s", status, replacedBy)
+}
+
+// moduleVersionStatus classifies an installed module version across the
+// advisory Go entries the module provides. Any affected entry wins; otherwise
+// any unknown entry wins; only a nonempty all-not-affected set yields
+// VersionNotAffected. An absent or unclassifiable version is VersionUnknown.
+func moduleVersionStatus(adv *Advisory, g *ModuleGraph, module, installed string) VersionStatus {
+	module = strings.TrimSpace(module)
+	installed = strings.TrimSpace(installed)
+	if module == "" {
+		return VersionUnknown
+	}
+	if g != nil {
+		if m, ok := g.Lookup(module); ok {
+			if installed == "" {
+				installed = strings.TrimSpace(m.Version)
+			}
+		}
+	}
+	if adv == nil || installed == "" {
+		return VersionUnknown
+	}
+	matched := false
+	affected := false
+	unknown := false
+	for _, p := range adv.GoPackages() {
+		pkg := strings.TrimSpace(p.Package)
+		if pkg == "" || (pkg != module && !strings.HasPrefix(pkg, module+"/")) {
+			continue
+		}
+		matched = true
+		switch ClassifyVersion(adv, pkg, installed) {
+		case VersionAffected:
+			affected = true
+		case VersionUnknown:
+			unknown = true
+		}
+	}
+	switch {
+	case !matched:
+		return VersionUnknown
+	case affected:
+		return VersionAffected
+	case unknown:
+		return VersionUnknown
+	default:
+		return VersionNotAffected
+	}
 }
 
 func checkQuote(env Env, c *Claim, subject string) (VerifyStatus, string) {

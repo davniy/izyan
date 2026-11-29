@@ -28,13 +28,13 @@ const (
 // preMeasurePackage is one advisory package with the caps already applied and
 // the module that provides it resolved as far as the snapshot allows.
 type preMeasurePackage struct {
-	modulePath string
-	inGraph    bool
-	resolved   bool
-	version    string
-	affected   bool
-	imports    []string
-	symbols    []string
+	modulePath    string
+	inGraph       bool
+	resolved      bool
+	version       string
+	versionStatus VersionStatus
+	imports       []string
+	symbols       []string
 }
 
 // preMeasureSpec is one planned scan. Identifiers are assigned only after the
@@ -186,7 +186,9 @@ func preMeasurePackages(env Env, adv *Advisory) []preMeasurePackage {
 				plan.resolved = true
 			}
 		}
-		plan.affected = plan.version != "" && ClassifyVersion(adv, pkg, plan.version) == VersionAffected
+		if plan.modulePath != "" && plan.version != "" {
+			plan.versionStatus = moduleVersionStatus(adv, graph, plan.modulePath, plan.version)
+		}
 		for _, ip := range p.ImportPaths {
 			if ip = strings.TrimSpace(ip); ip == "" {
 				continue
@@ -228,19 +230,37 @@ func preMeasureSpecs(packages []preMeasurePackage) []preMeasureSpec {
 		return ScopeVendor
 	}
 
+	comparisons := 0
 	fixChecked := map[string]bool{}
-	fixChecks := 0
+	releaseChecked := map[string]bool{}
 	for _, p := range packages {
 		if !p.inGraph {
 			continue
 		}
 		add(KindModules, map[string]any{"path": p.modulePath})
-		if !p.affected || fixChecks >= preMeasureMaxFixChecks || fixChecked[p.modulePath] {
+		if comparisons >= preMeasureMaxFixChecks {
 			continue
 		}
-		if add(KindFixCheck, map[string]any{"module": p.modulePath}) {
-			fixChecked[p.modulePath] = true
-			fixChecks++
+		switch p.versionStatus {
+		case VersionNotAffected:
+			// The vendor/release comparison is the code half of the
+			// "release not affected" form; it is seeded even when the
+			// published copy is unavailable, so the model sees why.
+			if releaseChecked[p.modulePath] {
+				continue
+			}
+			if add(KindReleaseCheck, map[string]any{"module": p.modulePath}) {
+				releaseChecked[p.modulePath] = true
+				comparisons++
+			}
+		case VersionAffected:
+			if fixChecked[p.modulePath] {
+				continue
+			}
+			if add(KindFixCheck, map[string]any{"module": p.modulePath}) {
+				fixChecked[p.modulePath] = true
+				comparisons++
+			}
 		}
 	}
 	for _, p := range packages {

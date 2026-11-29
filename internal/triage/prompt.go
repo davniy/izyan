@@ -39,7 +39,10 @@ Non-negotiable rules:
    vulnerable code in a scope that genuinely excludes it, or a verified quote
    of the configuration/control that blocks it, together with verified
    presence of the vulnerable code. A version fact alone never clears a
-   product.
+   product: a release outside the advisory's affected ranges closes a case
+   only through the release-not-affected form of code_not_present, which also
+   needs first-party code evidence and, on a vendored snapshot, a release
+   check of the installed code.
 4. If the evidence is incomplete or contradictory, answer "uncertain". An
    honest UNKNOWN is a correct outcome; a fabricated NOT_AFFECTED is not.
 5. Do not guess file contents. Read or search first.
@@ -69,6 +72,11 @@ Tools (all measurements are over the pinned snapshot):
            compares the advisory symbols between the installed source and the
            first fixed release the advisory names; status identical|differs|
            unknown, one line per symbol.
+- releasecheck {"module":"example.com/dep"}
+           compares every advisory package of the module between the vendor
+           tree and the published release at the installed version; status
+           identical|differs|unknown, one line per package. Only a vendored
+           snapshot can verify this code fact.
 - govulncheck {"modules":["example.com/dep"]}
            the call-graph reachability scan of the whole snapshot. When a
            measured block exists it is the authoritative measurement: for
@@ -106,6 +114,9 @@ observations}. role is "decisive" when the category depends on it, otherwise
 - symbol_present / symbol_absent: subject is a Go identifier; scope as above.
 - occurrence / absence: subject is the literal text to count; scope as above.
 - module_version: subject is a module path; want is a version or "absent".
+  A verified claim also reports version_status affected|not_affected|unknown
+  for the installed release and replaced_by (empty when the module is not
+  replaced). A replacement is never the published release.
 - symbol_live / symbol_not_live: subject is an advisory symbol; the runtime
   counts call sites of the symbol, excluding declarations and comments.
   symbol_live needs scope module:<path> or vendor (the library's declaring
@@ -121,6 +132,12 @@ observations}. role is "decisive" when the category depends on it, otherwise
   the advisory names — a pseudo-version can sit inside an affected semver
   range while already carrying the fix. Scope empty or module:<module path>.
   Cite the fixcheck observation for that module.
+- release_code_matches: subject is a module path; verified when every
+  advisory package of that module is byte-identical between the snapshot's
+  vendor tree and the published release at the installed version. Only a
+  vendored snapshot can verify it; a missing published release or an
+  unreadable file is unknown. Cite the releasecheck observation. It proves
+  the installed identity, not a version range.
 - govulncheck_reachable / govulncheck_unreachable: subject is an OSV id the
   advisory covers (the requested id, an alias or a related id). reachable is
   verified by a symbol-level finding whose trace ends in first-party code;
@@ -172,7 +189,13 @@ note the scan status in the summary.
    and with "symbols"/"search" in the dependency source when it is readable.
    When a module is pinned at a pseudo-version inside an affected range, run
    fixcheck: the pinned commit may already carry the fix — then the answer is
-   code_not_present with fixed_code_present plus module_version.
+   code_not_present with fixed_code_present plus module_version. When
+   "modules" reports not_affected and no replacement, the installed release
+   may be outside every affected range: cite the pre-measured releasecheck
+   (or run it on a vendored snapshot) and measure first-party absence of
+   every advisory symbol, or of every advisory import path when the advisory
+   lists no symbols. That complete measurement is the release-not-affected
+   form; the version alone is not.
 3. Reachable means a first-party call path ends at a vulnerable symbol. An
    import alone is not reachability. (a) search first_party for each listed
    symbol — a direct call is the strongest evidence; (b)
@@ -225,14 +248,29 @@ the claim with a reason, so measure exactly the advisory's names.
   packages, also a verified decisive module_version claim for a present module
   that is an advisory package or provides one. A verified decisive
   govulncheck_reachable claim corroborates these forms and never replaces them.
-- code_not_present: ANY ONE of three forms. (1) A verified decisive absence
+  When every verified decisive module_version claim for an advisory module
+  reports version_status=not_affected with an empty replaced_by, the installed
+  release is outside the advisory's affected ranges and the answer is rejected
+  as vulnerable. An unknown, affected or replaced applicable claim prevents
+  that rejection; it does not prove vulnerable by itself.
+- code_not_present: ANY ONE of four forms. (1) A verified decisive absence
   of an advisory import path or package path over all_go, vendor or repo, AND
   a verified decisive module_version with want "absent" for a module that
   provides an advisory package. (2) The same absence AND a verified decisive
   symbol_absent over all_go, vendor or repo. (3) A verified decisive
   fixed_code_present for a module that provides an advisory package plus a
   verified decisive module_version for that same module: the installed
-  pseudo-version already carries the fixed code.
+  pseudo-version already carries the fixed code. (4) The release-not-affected
+  form: a verified decisive present module_version for an advisory module
+  with version_status=not_affected and empty replaced_by, plus — when the
+  snapshot is vendored — a verified decisive release_code_matches for that
+  same module, plus a verified decisive symbol_absent over first_party for
+  every symbol the advisory lists for that module's packages, or, when it
+  lists none, a verified decisive absence over first_party of every advisory
+  import path of that module (its package path when an entry lists none).
+  Every required symbol or path needs its own claim: one absence, a parent
+  or a sibling does not stand in for another. The complete form contains a
+  code fact, so a version alone still does not close a case.
 - code_not_reachable: ANY ONE of four forms. (1) A verified decisive absence
   of an importable advisory import path (or package path when the advisory
   lists no import paths) over all_go is decisive on its own: nothing in the
@@ -279,7 +317,24 @@ claim also turns the answer into UNKNOWN. Never force a category: report
   path when first-party code uses that dependency;
   a first-party import absence does not close the case.
 - A version fact alone never clears a product: a version outside the affected
-  ranges is not proof that the code is absent or unreachable.
+  ranges closes a case only through the release-not-affected form, with every
+  listed symbol or advisory import path absent from first_party and, when
+  vendored, a release_code_matches for the same module. A replaced module is
+  never the published release.
+- An import-path absence is measured in quoted form: raw text such as
+  example.com/dep/sub is not the import of example.com/dep, and only a
+  complete scan whose hits are the quoted literal supports the absence. A
+  citation that replays but measures another fact is re-cited to an
+  observation that measures the claim; a citation that does not replay still
+  fails the claim.
+- A module outside the scanned build graph is unreachable only when the scan
+  is ok with no failed root, every advisory id is level=none, and none of the
+  advisory packages' modules is in the scan module list. A module that is
+  loaded without findings is not that fact.
+- symbol_not_live over all_go also counts call sites in the declaring module's
+  own source when the product requires it without vendoring. When that source
+  is unavailable the claim is UNVERIFIED with "build closure incomplete:
+  source of <module> unavailable", never a zero-caller negative.
 - A govulncheck line without a trace (level=module or level=package) is not
   evidence that the vulnerable symbol is called. Do not answer vulnerable on a
   lexical occurrence when the scan says the symbol is not reached; say why the
@@ -344,6 +399,7 @@ func BuildUserPrompt(cfg *Config, adv *Advisory, g *ModuleGraph, seed []Observat
 	b.WriteString("- symbols {\"subject\":\"Identifier\",\"scope\":\"first_party|all_go|vendor|repo|module:<module path>\"} — Go declarations of the identifier.\n")
 	b.WriteString("- modules {\"path\":\"example.com/dep\"} or {} — installed versions and advisory-affected status.\n")
 	b.WriteString("- fixcheck {\"module\":\"example.com/dep\"} — advisory symbols compared between the installed version and the first fixed release; status identical|differs|unknown.\n")
+	b.WriteString("- releasecheck {\"module\":\"example.com/dep\"} — every advisory package compared between the vendor tree and the published release at the installed version; status identical|differs|unknown. A replacement or an unvendored snapshot never verifies.\n")
 	b.WriteString("- govulncheck {\"modules\":[\"example.com/dep\"]} — call-graph reachability scan; when the case carries a measured block, cite it rather than re-running. When it carries none, the call graph was not measured: decide from the lexical forms, do not cite govulncheck_* claims; the runtime may show it later.\n")
 	b.WriteString("- fetch {\"url\":\"<advisory reference URL>\"} — verbatim reference text, allowlisted by the advisory.\n")
 	b.WriteString("Cite observation ids exactly as the runtime returns them (obs-1, obs-2, ...).\n")

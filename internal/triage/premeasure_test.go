@@ -389,3 +389,152 @@ func TestUserPromptListsSeed(t *testing.T) {
 		}
 	}
 }
+
+func TestPreMeasureReleaseCheck(t *testing.T) {
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+
+require (
+	example.com/rel/safe v1.3.0
+	example.com/rel/unknown v1.0.0
+	example.com/rel/vuln v1.0.0
+)
+`)
+	writeLeanTriageFile(t, repo, "vendor/modules.txt", `# example.com/rel/safe v1.3.0
+## explicit; go 1.22
+example.com/rel/safe
+# example.com/rel/unknown v1.0.0
+## explicit; go 1.22
+example.com/rel/unknown
+# example.com/rel/vuln v1.0.0
+## explicit; go 1.22
+example.com/rel/vuln
+`)
+	writeLeanTriageFile(t, repo, "vendor/example.com/rel/safe/safe.go", "package safe\n\nfunc Surface() {}\n")
+	writeLeanTriageFile(t, repo, "vendor/example.com/rel/unknown/unknown.go", "package unknown\n\nfunc Surface() {}\n")
+	writeLeanTriageFile(t, repo, "vendor/example.com/rel/vuln/vuln.go", "package vuln\n\nfunc Surface() {}\n")
+
+	adv := &Advisory{Affected: []AffectedPackage{
+		{Ecosystem: "Go", Package: "example.com/rel/safe", ImportPaths: []string{"example.com/rel/safe"}, Intervals: []VersionInterval{{Introduced: "0", Fixed: "v1.2.0"}}},
+		{Ecosystem: "Go", Package: "example.com/rel/safe", Intervals: []VersionInterval{{Introduced: "0", Fixed: "v1.2.0"}}},
+		{Ecosystem: "Go", Package: "example.com/rel/vuln", ImportPaths: []string{"example.com/rel/vuln"}, Intervals: []VersionInterval{{Introduced: "0", Fixed: "v1.2.0"}}},
+		{Ecosystem: "Go", Package: "example.com/rel/unknown", ImportPaths: []string{"example.com/rel/unknown"}},
+	}}
+	g, err := LoadModuleGraph(repo)
+	if err != nil {
+		t.Fatalf("LoadModuleGraph: %v", err)
+	}
+	sources := MaterializeAdvisoryModules(context.Background(), repo, "", g, adv, false, nil)
+	safeRelease := t.TempDir()
+	writeLeanTriageFile(t, safeRelease, "safe.go", "package safe\n\nfunc Surface() {}\n")
+	vulnRelease := t.TempDir()
+	writeLeanTriageFile(t, vulnRelease, "vuln.go", "package vuln\n\nfunc Surface() {}\n")
+	sources.ReleaseDirs = map[string]string{
+		"example.com/rel/safe@v1.3.0": safeRelease,
+		"example.com/rel/vuln@v1.0.0": vulnRelease,
+	}
+	env := Env{Repo: repo, Sources: sources, Advisory: adv}
+	obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{Mode: GovulncheckModeOff}, nil)
+
+	wantKinds := []ObservationKind{
+		KindModules, KindReleaseCheck, KindModules,
+		KindModules, KindFixCheck, KindModules,
+		KindSearch, KindSearch, KindSearch,
+		KindSearch, KindSearch, KindSearch,
+		KindSearch, KindSearch, KindSearch,
+	}
+	if len(obs) != len(wantKinds) {
+		t.Fatalf("observations = %d, want %d: %+v", len(obs), len(wantKinds), obs)
+	}
+	for i, want := range wantKinds {
+		if obs[i].ID != fmt.Sprintf("pre-%d", i+1) {
+			t.Fatalf("observation %d id = %q", i, obs[i].ID)
+		}
+		if obs[i].Kind != want {
+			t.Fatalf("observation %s kind = %s, want %s", obs[i].ID, obs[i].Kind, want)
+		}
+		if obs[i].Error != "" {
+			t.Fatalf("observation %s errored: %s", obs[i].ID, obs[i].Error)
+		}
+	}
+	if got := obs[1].Args["module"]; got != "example.com/rel/safe" {
+		t.Fatalf("releasecheck module = %v", got)
+	}
+	if !strings.Contains(obs[1].Result, "status=identical") {
+		t.Fatalf("materialized release comparison = %s, want identical", obs[1].Result)
+	}
+	if got := obs[4].Args["module"]; got != "example.com/rel/vuln" {
+		t.Fatalf("fixcheck module = %v", got)
+	}
+	releaseChecks := 0
+	for _, o := range obs {
+		if o.Kind != KindReleaseCheck {
+			continue
+		}
+		releaseChecks++
+		if o.Args["module"] != "example.com/rel/safe" {
+			t.Fatalf("releasecheck seeded for %v, want only the not-affected module", o.Args["module"])
+		}
+	}
+	if releaseChecks != 1 {
+		t.Fatalf("releasechecks = %d, want one after deduplication", releaseChecks)
+	}
+
+	// The seed exists even when no published copy was materialized: the
+	// measurement is unknown, not absent.
+	bareSources := MaterializeAdvisoryModules(context.Background(), repo, "", g, adv, false, nil)
+	bare, _ := PreMeasure(context.Background(), Env{Repo: repo, Sources: bareSources, Advisory: adv}, adv, GovulncheckConfig{Mode: GovulncheckModeOff}, nil)
+	found := false
+	for _, o := range bare {
+		if o.Kind != KindReleaseCheck {
+			continue
+		}
+		found = true
+		if !strings.Contains(o.Result, "status=unknown") {
+			t.Fatalf("unmaterialized release comparison = %s, want unknown", o.Result)
+		}
+	}
+	if !found {
+		t.Fatalf("no releasecheck seeded without a materialized release: %+v", bare)
+	}
+
+	t.Run("comparison cap", func(t *testing.T) {
+		const modules = 6
+		repo := t.TempDir()
+		var goMod, vendorModules strings.Builder
+		goMod.WriteString("module example.com/product\n\ngo 1.22\n\nrequire (\n")
+		var packages []AffectedPackage
+		for i := range modules {
+			mod := fmt.Sprintf("example.com/rel/mod%d", i)
+			fmt.Fprintf(&goMod, "\t%s v1.3.0\n", mod)
+			fmt.Fprintf(&vendorModules, "# %s v1.3.0\n## explicit; go 1.22\n%s\n", mod, mod)
+			writeLeanTriageFile(t, repo, "vendor/"+mod+"/lib.go", "package lib\n")
+			packages = append(packages, AffectedPackage{
+				Ecosystem: "Go",
+				Package:   mod,
+				Intervals: []VersionInterval{{Introduced: "0", Fixed: "v1.2.0"}},
+			})
+		}
+		goMod.WriteString(")\n")
+		writeLeanTriageFile(t, repo, "go.mod", goMod.String())
+		writeLeanTriageFile(t, repo, "vendor/modules.txt", vendorModules.String())
+		adv := &Advisory{Affected: packages}
+		g, err := LoadModuleGraph(repo)
+		if err != nil {
+			t.Fatalf("LoadModuleGraph: %v", err)
+		}
+		sources := MaterializeAdvisoryModules(context.Background(), repo, "", g, adv, false, nil)
+		obs, _ := PreMeasure(context.Background(), Env{Repo: repo, Sources: sources, Advisory: adv}, adv, GovulncheckConfig{Mode: GovulncheckModeOff}, nil)
+		releaseChecks := 0
+		for _, o := range obs {
+			if o.Kind == KindReleaseCheck {
+				releaseChecks++
+			}
+		}
+		if releaseChecks != preMeasureMaxFixChecks {
+			t.Fatalf("releasechecks = %d, want the comparison cap %d", releaseChecks, preMeasureMaxFixChecks)
+		}
+	})
+}

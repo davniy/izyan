@@ -64,6 +64,11 @@ var errGovulncheckMalformed = errors.New("malformed govulncheck output")
 // again.
 var errGovulncheckCacheEntryInvalid = errors.New("govulncheck cache entry invalid")
 
+// errGovulncheckCorroborationBudget is the cause of a best-effort scan cut by
+// its own cap. A context cause names the bound that expired first even when
+// the case deadline ends during process or pipe cleanup.
+var errGovulncheckCorroborationBudget = errors.New("corroboration budget exhausted")
+
 // Finding levels, deepest first. A module-level finding is one frame (the
 // module), a package-level finding is two frames (package set, no function)
 // and a symbol-level finding carries the called function.
@@ -281,7 +286,7 @@ func RunGovulncheck(ctx context.Context, env Env, cfg GovulncheckConfig, purpose
 	if purpose == GovulncheckBestEffort {
 		waitLimit = cfg.bestEffortWait()
 	}
-	return withGovulncheckFlight(ctx, key, waitLimit, func() *GovulncheckScan {
+	return withGovulncheckFlight(ctx, key, purpose, waitLimit, func() *GovulncheckScan {
 		return measureGovulncheck(ctx, env, cfg, purpose, bin, absRepo, key, log, toolVersion, goVersion)
 	})
 }
@@ -388,7 +393,12 @@ func measureGovulncheck(ctx context.Context, env Env, cfg GovulncheckConfig, pur
 	var failedRoots []string
 	if execErr != nil {
 		fullReason := govulncheckFailureReason(stderr, execErr)
-		roots := govulncheckEnumeratedRoots(repo)
+		roots := govulncheckEnumeratedRoots(ctx, repo)
+		if ctx.Err() != nil {
+			scan.Status = govulncheckStatusTimeout
+			scan.Reason = govulncheckCancelledReason
+			return scan
+		}
 		if len(roots) == 0 {
 			scan.Status = govulncheckStatusFailed
 			scan.Reason = fullReason
@@ -455,11 +465,13 @@ func measureGovulncheck(ctx context.Context, env Env, cfg GovulncheckConfig, pur
 
 // measureGovulncheckBestEffort runs a bounded corroboration scan for an answer
 // the policy already accepted. It waits for a slot under the short slot-wait
-// budget, then holds one slot for the whole execution: ./... and, when that
-// pattern does not load, each enumerated root in turn. The execution shares
-// one scan context, so the root fallback cannot restart the clock. It never
-// writes a failure record: the accepted answer stands, and a transient budget
-// must not suppress the deciding scan of a later case with the same key.
+// budget and holds it for the ./... attempt. When that pattern does not load,
+// the slot is released and the root fallback runs through the same parallel
+// root workers as the deciding path, each process acquiring its own slot under
+// the slot limit. The whole execution shares one scan context, so the root
+// fallback cannot restart the clock. It never writes a failure record: the
+// accepted answer stands, and a transient budget must not suppress the
+// deciding scan of a later case with the same key.
 func measureGovulncheckBestEffort(ctx context.Context, env Env, cfg GovulncheckConfig, bin, repo, key string, log func(string, ...any), toolVersion, goVersion string) *GovulncheckScan {
 	scan := &GovulncheckScan{Status: govulncheckStatusFailed}
 	waitCtx, cancelWait := context.WithTimeout(ctx, cfg.bestEffortWait())
@@ -471,15 +483,30 @@ func measureGovulncheckBestEffort(ctx context.Context, env Env, cfg GovulncheckC
 			string(obsTruncateBytes([]byte(govulncheckStartReason("", slotErr)), govulncheckReasonLimit))
 		return scan
 	}
-	defer release()
+	// The ./... attempt holds one slot; the parallel root workers acquire
+	// their own. Release it as soon as the attempt is reaped, so the root
+	// phase is bounded by the slot limit rather than by this caller's one.
+	slotHeld := true
+	releaseSlot := func() {
+		if slotHeld {
+			release()
+			slotHeld = false
+		}
+	}
+	defer releaseSlot()
 
-	runCtx, cancel := context.WithTimeout(ctx, cfg.bestEffortTimeout())
+	// The cap has its own cause so the timeout reason names the bound that
+	// expired first, even if the case deadline ends during cleanup.
+	runCtx, cancel := context.WithTimeoutCause(ctx, cfg.bestEffortTimeout(), errGovulncheckCorroborationBudget)
 	defer cancel()
 
 	runEnv := govulncheckRunEnv(env, cfg, repo)
 
 	patterns := []string{"./..."}
 	stdout, stderr, started, execErr := govulncheckProcess(runCtx, bin, cfg, repo, patterns, runEnv)
+	// The full-pattern process is reaped. The root workers take their own
+	// slots under the slot limit, so this one is free before any root runs.
+	releaseSlot()
 	if execErr != nil && !started {
 		// A start failure is not a measurement. The wait/context path keeps
 		// the timeout status; any other start error is failed.
@@ -491,48 +518,53 @@ func measureGovulncheckBestEffort(ctx context.Context, env Env, cfg GovulncheckC
 			string(obsTruncateBytes([]byte(govulncheckStartReason(stderr, execErr)), govulncheckReasonLimit))
 		return scan
 	}
-	if ctx.Err() != nil {
-		scan.Status = govulncheckStatusTimeout
-		scan.Reason = govulncheckCancelledReason
-		return scan
-	}
-	if runCtx.Err() != nil {
-		scan.Status = govulncheckStatusTimeout
-		scan.Reason = "corroboration budget exhausted"
+	if status, reason, done := govulncheckBestEffortTermination(ctx, runCtx); done {
+		scan.Status = status
+		scan.Reason = reason
 		return scan
 	}
 	var failedRoots []string
 	if execErr != nil {
 		fullReason := govulncheckFailureReason(stderr, execErr)
-		roots := govulncheckEnumeratedRoots(repo)
+		roots := govulncheckEnumeratedRoots(runCtx, repo)
+		// Root discovery itself spends the cap: a scan cut while walking the
+		// tree never gets to report the full-pattern failure.
+		if status, reason, done := govulncheckBestEffortTermination(ctx, runCtx); done {
+			scan.Status = status
+			scan.Reason = reason
+			return scan
+		}
 		if len(roots) == 0 {
 			scan.Status = govulncheckStatusFailed
 			scan.Reason = fullReason
 			return scan
 		}
 		if log != nil {
-			log("triage: govulncheck ./... failed (%s); scanning %d roots separately within the corroboration budget",
+			log("triage: govulncheck ./... failed (%s); scanning %d roots in parallel within the corroboration budget",
 				fullReason, len(roots))
 		}
-		merged, succeeded, failed, overflow, _, rootReason := runGovulncheckRootsSerial(runCtx, bin, cfg, repo, roots, runEnv)
-		if ctx.Err() != nil {
+		merged, succeeded, failed, overflow, _, rootReason := runGovulncheckRoots(runCtx, bin, cfg, repo, roots, runEnv)
+		if status, reason, done := govulncheckBestEffortTermination(ctx, runCtx); done {
 			scan.FailedRoots = failed
-			scan.Status = govulncheckStatusTimeout
-			scan.Reason = govulncheckCancelledReason
-			return scan
-		}
-		if runCtx.Err() != nil {
-			// Successful roots are not an incomplete snapshot: the budget
-			// exhausted before the build closure was measured.
-			scan.FailedRoots = failed
-			scan.Status = govulncheckStatusTimeout
-			scan.Reason = "corroboration budget exhausted"
+			scan.Status = status
+			scan.Reason = reason
 			return scan
 		}
 		if len(succeeded) == 0 {
+			// Nothing was measured; the execution failure is the diagnostic.
 			scan.FailedRoots = failed
 			scan.Status = govulncheckStatusFailed
 			scan.Reason = string(obsTruncateBytes([]byte(firstNonEmpty(rootReason, fullReason)), govulncheckReasonLimit))
+			return scan
+		}
+		if len(failed) > 0 {
+			// A successful prefix is not a measurement of the build closure:
+			// an unscanned root may hold the call the scan is looking for, so
+			// publish nothing and do not let a later caller consume it as
+			// finished.
+			scan.FailedRoots = failed
+			scan.Status = govulncheckStatusFailed
+			scan.Reason = "govulncheck did not scan: " + strings.Join(failed, ", ")
 			return scan
 		}
 		if overflow {
@@ -544,19 +576,29 @@ func measureGovulncheckBestEffort(ctx context.Context, env Env, cfg GovulncheckC
 		patterns = succeeded
 		failedRoots = failed
 	}
-	// A process that exited just as the cap or the case context ended emitted
-	// no admitted measurement, even if its bytes parse.
-	if ctx.Err() != nil {
-		scan.Status = govulncheckStatusTimeout
-		scan.Reason = govulncheckCancelledReason
-		return scan
-	}
-	if runCtx.Err() != nil {
-		scan.Status = govulncheckStatusTimeout
-		scan.Reason = "corroboration budget exhausted"
+	// Every scanner process has been reaped and every slot returned. The
+	// admission check still decides whether the bytes may become a finished
+	// measurement.
+	if status, reason, done := govulncheckBestEffortTermination(ctx, runCtx); done {
+		scan.Status = status
+		scan.Reason = reason
 		return scan
 	}
 	return publishGovulncheckResult(env, key, repo, stdout, patterns, failedRoots, toolVersion, goVersion, log)
+}
+
+// govulncheckBestEffortTermination reports how a best-effort scan ended when
+// its context is done. The context cause records which bound expired first:
+// the scan's own corroboration cap or the caller's case context.
+func govulncheckBestEffortTermination(ctx, runCtx context.Context) (status, reason string, done bool) {
+	cause := context.Cause(runCtx)
+	if errors.Is(cause, errGovulncheckCorroborationBudget) {
+		return govulncheckStatusTimeout, "corroboration budget exhausted", true
+	}
+	if ctx.Err() != nil || cause != nil {
+		return govulncheckStatusTimeout, govulncheckCancelledReason, true
+	}
+	return "", "", false
 }
 
 // publishGovulncheckResult turns one completed raw stream into the cached OK
@@ -640,23 +682,6 @@ func runGovulncheckRoots(ctx context.Context, bin string, cfg GovulncheckConfig,
 	}
 	close(jobs)
 	wg.Wait()
-	return mergeGovulncheckRootRuns(runs)
-}
-
-// runGovulncheckRootsSerial measures the roots one at a time under the one
-// slot a best-effort execution already holds. It reuses the same enumeration
-// and merge semantics as the parallel deciding path.
-func runGovulncheckRootsSerial(ctx context.Context, bin string, cfg GovulncheckConfig, dir string, roots, envv []string) (merged []byte, succeeded, failed []string, tooLarge, anyStarted bool, firstReason string) {
-	runs := make([]govulncheckRootRun, len(roots))
-	for i, root := range roots {
-		run := govulncheckRootRun{root: root}
-		if err := ctx.Err(); err != nil {
-			run.err = err
-		} else {
-			run.stdout, run.stderr, run.started, run.err = govulncheckProcess(ctx, bin, cfg, dir, []string{root}, envv)
-		}
-		runs[i] = run
-	}
 	return mergeGovulncheckRootRuns(runs)
 }
 
@@ -1097,19 +1122,26 @@ var govulncheckExcludedRoots = map[string]bool{
 }
 
 // govulncheckEnumeratedRoots lists the build roots of a snapshot whose `./...`
-// pattern cannot be loaded: every top-level directory holding a non-test Go
-// file anywhere beneath it, plus "." when the root itself holds one. Bare
-// patterns silently match nothing, so the "./" prefix is mandatory.
-func govulncheckEnumeratedRoots(repo string) []string {
+// pattern did not load: the module root when it has non-test Go files at the
+// top, plus every non-excluded top-level directory that contains such a file.
+// It stops on ctx: a partial enumeration is discarded because the caller must
+// report the cancellation, not a snapshot with fewer roots.
+func govulncheckEnumeratedRoots(ctx context.Context, repo string) []string {
+	if ctx.Err() != nil {
+		return nil
+	}
 	entries, err := os.ReadDir(repo)
 	if err != nil {
 		return nil
 	}
 	var roots []string
-	if govulncheckDirHasGo(repo, false) {
+	if govulncheckDirHasGo(ctx, repo, false) {
 		roots = append(roots, ".")
 	}
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if !entry.IsDir() {
 			continue
 		}
@@ -1117,14 +1149,17 @@ func govulncheckEnumeratedRoots(repo string) []string {
 		if strings.HasPrefix(name, ".") || govulncheckExcludedRoots[name] {
 			continue
 		}
-		if govulncheckDirHasGo(filepath.Join(repo, name), true) {
+		if govulncheckDirHasGo(ctx, filepath.Join(repo, name), true) {
 			roots = append(roots, "./"+name+"/...")
 		}
 	}
 	return roots
 }
 
-func govulncheckDirHasGo(dir string, recursive bool) bool {
+func govulncheckDirHasGo(ctx context.Context, dir string, recursive bool) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if !recursive {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -1139,6 +1174,9 @@ func govulncheckDirHasGo(dir string, recursive bool) bool {
 	}
 	found := false
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return fs.SkipAll
+		}
 		if err != nil || d.IsDir() {
 			return nil
 		}
@@ -1808,6 +1846,12 @@ func checkGovulncheckFinding(env Env, c *Claim) (VerifyStatus, string) {
 		}
 		return StatusUnverified, fmt.Sprintf("govulncheck status=%s reason=%s", scan.Status, reason)
 	}
+	// An unscanned root may hold the call the claim says is absent, and a
+	// trace from the scanned prefix cannot prove the build closure reaches it.
+	// Neither direction of the graph check is evidence on partial coverage.
+	if len(scan.FailedRoots) > 0 {
+		return StatusUnverified, "govulncheck did not scan: " + strings.Join(scan.FailedRoots, ", ")
+	}
 	switch c.Check {
 	case CheckGovulncheckReachable:
 		// A package-wide record makes the tool count every function of the
@@ -1829,10 +1873,6 @@ func checkGovulncheckFinding(env Env, c *Claim) (VerifyStatus, string) {
 		return StatusRefuted, fmt.Sprintf(
 			"govulncheck found no symbol-level finding for %s (level=%s)", subject, govulncheckBestLevel(findings))
 	case CheckGovulncheckUnreachable:
-		// An unscanned root may hold the call the claim says is absent.
-		if len(scan.FailedRoots) > 0 {
-			return StatusUnverified, "govulncheck did not scan: " + strings.Join(scan.FailedRoots, ", ")
-		}
 		// Silence is still a fact about every finding, including a
 		// package-wide record: module and package levels prove unreachable.
 		findings := govulncheckAdvisoryFindings(scan, subject, true)
@@ -1846,6 +1886,18 @@ func checkGovulncheckFinding(env Env, c *Claim) (VerifyStatus, string) {
 				"govulncheck symbol-level findings for %s exist only for vendor or test entry points", subject)
 		}
 		if len(findings) == 0 {
+			// Generated output does not import its generator, so govulncheck
+			// cannot see a copy of the vulnerable code in it. The guard
+			// blocks the graph fact: silence about a generator package is no
+			// evidence even when its module is outside the build graph.
+			if !govulncheckPluginOnly(env.Advisory) {
+				if module, pkg, ok := govulncheckAbsentAdvisoryModule(env); ok {
+					if module != "" {
+						return StatusVerified, fmt.Sprintf("govulncheck's build graph does not contain module %s", module)
+					}
+					return StatusVerified, fmt.Sprintf("govulncheck's build graph does not contain a module providing %s", pkg)
+				}
+			}
 			return StatusUnverified, "module not loaded or not affected per govulncheck"
 		}
 		if govulncheckPluginOnly(env.Advisory) {
@@ -1859,6 +1911,85 @@ func checkGovulncheckFinding(env Env, c *Claim) (VerifyStatus, string) {
 		return StatusUnverified, fmt.Sprintf("govulncheck findings for %s are inconclusive (level=%s)", subject, level)
 	}
 	return StatusUnverified, fmt.Sprintf("unknown govulncheck check %q", c.Check)
+}
+
+// govulncheckAbsentAdvisoryModule proves that the advisory's Go packages are
+// outside the build graph the scan measured. It is the deterministic fact the
+// "no finding" path needs: a finished, complete scan whose module inventory
+// provides none of the advisory's affected packages, and in which no covered
+// id (the requested id, an alias or a related record) has any finding. Returns
+// false when that fact cannot be established, so the caller keeps the weaker
+// "not loaded or not affected" reason. Otherwise module names the module that
+// provides the named package, or is empty when no known module does.
+func govulncheckAbsentAdvisoryModule(env Env) (module, pkg string, ok bool) {
+	scan := env.GovulncheckScan
+	if scan == nil || scan.Status != govulncheckStatusOK || len(scan.FailedRoots) > 0 {
+		return "", "", false
+	}
+	adv := env.Advisory
+	if adv == nil {
+		return "", "", false
+	}
+	// A package-wide record is still a finding: the tool counted the module
+	// as vulnerable even when it names no symbol.
+	for _, id := range AdvisoryOSVIDs(adv) {
+		if len(govulncheckAdvisoryFindings(scan, id, true)) > 0 {
+			return "", "", false
+		}
+	}
+	var absent []string
+	for _, p := range adv.GoPackages() {
+		name := strings.TrimSpace(p.Package)
+		if name == "" {
+			continue
+		}
+		// Ownership is exact, or the package sits below the scanned module
+		// at a slash boundary. The product's requirements are irrelevant
+		// here: only the modules the scan actually loaded form the graph.
+		if govulncheckScanProvidesPackage(scan, name) {
+			return "", "", false
+		}
+		absent = append(absent, name)
+	}
+	if len(absent) == 0 {
+		return "", "", false
+	}
+	// The affected package paths order the choice, so the named module is
+	// stable no matter how the advisory lists its entries.
+	sort.Strings(absent)
+	pkg = absent[0]
+	return govulncheckProvidingModule(env, scan, pkg), pkg, true
+}
+
+// govulncheckProvidingModule names the module that provides the advisory
+// package: the longest slash-boundary prefix over the product's module graph
+// when it is known, then over the modules the scan measured. The product graph
+// only names the dependency the reason points at; it never decides the
+// verification condition, which reads the scanned inventory alone.
+func govulncheckProvidingModule(env Env, scan *GovulncheckScan, pkg string) string {
+	if m, ok := moduleForPackage(env.Graph, pkg); ok {
+		return m.Path
+	}
+	best := ""
+	for module := range scan.Modules {
+		if (module == pkg || strings.HasPrefix(pkg, module+"/")) && len(module) > len(best) {
+			best = module
+		}
+	}
+	return best
+}
+
+// govulncheckScanProvidesPackage reports whether one scanned module provides
+// pkg (the advisory's package/module path): the module path is pkg itself, or
+// pkg is a sub-package of it. A sibling that only shares a textual prefix does
+// not provide anything.
+func govulncheckScanProvidesPackage(scan *GovulncheckScan, pkg string) bool {
+	for module := range scan.Modules {
+		if module == pkg || strings.HasPrefix(pkg, module+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func govulncheckAdvisoryID(adv *Advisory, subject string) bool {

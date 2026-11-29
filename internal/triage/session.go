@@ -300,7 +300,7 @@ func (s *session) continueToFinal(ctx context.Context, feedback string) error {
 
 		kind := ObservationKind(strings.TrimSpace(turn.Tool))
 		if !knownTool(kind) {
-			reason := fmt.Sprintf("unknown tool %q; valid tools are read, search, symbols, modules, fixcheck, govulncheck, fetch", turn.Tool)
+			reason := fmt.Sprintf("unknown tool %q; valid tools are read, search, symbols, modules, fixcheck, releasecheck, govulncheck, fetch", turn.Tool)
 			if strings.TrimSpace(turn.Tool) == "" {
 				reason = "missing tool; reply with a tool call or a final answer"
 			}
@@ -428,7 +428,7 @@ func repairInstruction(reason string) string {
 	raw, err := json.Marshal(map[string]any{
 		"repair": reason,
 		"instruction": "Reply with exactly one JSON object and nothing else: either " +
-			`{"tool":"read|search|symbols|modules|fixcheck|govulncheck|fetch","args":{...},"why":"..."} ` +
+			`{"tool":"read|search|symbols|modules|fixcheck|releasecheck|govulncheck|fetch","args":{...},"why":"..."} ` +
 			`or {"final":{"category":"...","confidence":"high|medium|low","summary":"...",` +
 			`"claims":[...],"open_questions":[...]}}.`,
 	})
@@ -445,7 +445,7 @@ func hasFinal(raw json.RawMessage) bool {
 
 func knownTool(k ObservationKind) bool {
 	switch k {
-	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindGovulncheck, KindFetch:
+	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindReleaseCheck, KindGovulncheck, KindFetch:
 		return true
 	}
 	return false
@@ -494,10 +494,12 @@ func unmarshalLenient(raw string, v any) error {
 	return nil
 }
 
-// lenientJSON makes two small-model malformations decodable: raw newlines,
-// carriage returns and tabs inside string literals are escaped, and a comma
-// before a closing brace or bracket is dropped. Bytes outside strings are
-// otherwise untouched, so a valid object round-trips unchanged.
+// lenientJSON makes three small-model malformations decodable: raw newlines,
+// carriage returns and tabs inside string literals are escaped, a comma before
+// a closing brace or bracket is dropped, and a closing-bracket tail that does
+// not match the open stack is rewritten to the closers the stack requires.
+// Bytes outside strings are otherwise untouched, so a valid object round-trips
+// unchanged.
 func lenientJSON(raw string) string {
 	var b strings.Builder
 	b.Grow(len(raw))
@@ -544,7 +546,83 @@ func lenientJSON(raw string) string {
 			b.WriteByte(c)
 		}
 	}
-	return b.String()
+	return repairBracketTail(b.String())
+}
+
+// repairBracketTail rewrites a reply whose first mismatched closing bracket
+// starts a tail made only of closers and JSON whitespace: the prefix is kept
+// and the open stack's closers are written in reverse order. The result is
+// accepted only when it decodes, so a truncation, a mismatch followed by
+// payload, or an earlier syntax error is returned unchanged.
+func repairBracketTail(raw string) string {
+	stack := make([]byte, 0, 8)
+	inString := false
+	escaped := false
+	for i := range len(raw) {
+		c := raw[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{', '[':
+			stack = append(stack, c)
+		case '}', ']':
+			if len(stack) > 0 && bracketCloses(stack[len(stack)-1], c) {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if !closerTailOnly(raw[i:]) {
+				return raw
+			}
+			var b strings.Builder
+			b.Grow(len(raw) + len(stack))
+			b.WriteString(raw[:i])
+			for j := len(stack) - 1; j >= 0; j-- {
+				b.WriteByte(bracketCloser(stack[j]))
+			}
+			candidate := b.String()
+			var probe any
+			if err := json.Unmarshal([]byte(candidate), &probe); err != nil {
+				return raw
+			}
+			return candidate
+		}
+	}
+	return raw
+}
+
+// bracketCloses reports whether closer matches the open bracket.
+func bracketCloses(open, closer byte) bool {
+	return (open == '{' && closer == '}') || (open == '[' && closer == ']')
+}
+
+// bracketCloser returns the closer an open bracket needs.
+func bracketCloser(open byte) byte {
+	if open == '{' {
+		return '}'
+	}
+	return ']'
+}
+
+// closerTailOnly reports whether s is closing brackets and JSON whitespace
+// alone: the only tail the bracket repair may replace.
+func closerTailOnly(s string) bool {
+	for i := range s {
+		if c := s[i]; c != '}' && c != ']' && !isJSONSpace(c) {
+			return false
+		}
+	}
+	return true
 }
 
 func isJSONSpace(c byte) bool {

@@ -145,3 +145,61 @@ What the call graph does and does not settle on this corpus:
   run at once, so the bench runs on two workers and takes three times longer.
   Each failed scan is recorded as `UNVERIFIED` with its reason and the case
   falls back to the lexical forms.
+
+## Lazy scan and the quality round (runs 17–23)
+
+| Run | Scan | Decided | Correct | False-safe | False positive | Abstain | Exploitable recall | Wall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 17 | lazy, undecided answers only | 24/30 | 20 | 0 | 4 | 6 | 6/7 | 56 min |
+| 18 | lazy, best-effort scan for accepted answers | 22/30 | 18 | 0 | 4 | 8 | 4/7 | 43 min |
+| 19 | off, same binary as 18 | 21/30 | 18 | 0 | 3 | 9 | 4/7 | 33 min |
+| 22 | lazy, quality round | 27/30 | 25 | 0 | 2 | 3 | 7/7 | 36 min |
+| 23 | off, same binary as 22 | 25/30 | 21 | 0 | 4 | 5 | 6/7 | 31 min |
+
+What the scan is worth, measured across runs: moby CVE-2026-39883 is correct
+in all six runs that scanned it (13–16, 18, 22) — the scan reports the symbol
+unreachable and that vetoes a lexical positive — and a false positive in four
+of the five runs that did not scan it (11, 17, 19, 23). Nothing else in the
+corpus follows the scan; a single run still moves two or three cases either
+way (cilium CVE-2026-35469 at 43bff35 flips in every pair of runs).
+
+The quality round (`docs/dev/specs/2026-11-29-lean-triage-quality.md`) changed
+what closes a case:
+
+* **Import paths are measured in quoted form.** The subject
+  `github.com/containerd/containerd` occurred in every import of a
+  sub-package, so the absence of a module-root package could never verify
+  (helm CVE-2021-21334, undecided in five of seven earlier runs; decided by
+  the primary in run 22).
+* **Unsupported citations are re-cited** to the observation that measures the
+  claim, never when an original citation fails to replay.
+* **A release outside the affected ranges** closes a case with code evidence
+  (`module_version:not_affected`: no replacement, the vendored bytes identical
+  to the published release, every listed symbol absent from first-party code)
+  and rejects a contradicted positive. It is the commonest closure in
+  practice. Its bench case, podman CVE-2025-47914 at 5ae6347 (x/crypto
+  v0.49.0 against a fix in v0.45.0), is also closed by the lexical forms in
+  runs 17, 18 and 22, so the bench does not isolate the form's effect.
+* **A reply with a bracket slip at its tail** is repaired instead of costing
+  a repair turn (gitleaks CVE-2025-22871 lost its primary in run 16 to three
+  such replies).
+* **Safety.** `symbol_not_live` over the whole closure now counts call sites
+  inside the source of a required, unvendored module and is UNVERIFIED when
+  that source is missing; a scan with a failed root supports neither graph
+  claim; an unfinished scan is never published or cached as finished.
+
+What stays undecided, and why:
+
+* trivy CVE-2024-24791 — a standard-library advisory; there is no module
+  version for `stdlib`, and the trigger is a runtime fact.
+* minikube CVE-2019-5736 — a vulnerability in a C binary; nothing in the Go
+  snapshot to measure.
+* go-zero CVE-2022-32149 — `golang.org/x/text` is in the scanned build graph
+  as a dependency's dependency and govulncheck reports no finding at all for
+  the id, so neither the absent-module rule nor a level applies.
+* k8s CVE-2021-3121 — the generated-code case; decided by a second
+  investigator in some runs only.
+
+The two residual false positives (podman CVE-2024-37298, k8s CVE-2024-24786)
+are lexical truths: the vulnerable call is really made, and the bench's label
+rests on data flow that neither a lexical check nor a call graph sees.

@@ -2,9 +2,11 @@ package triage
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -675,6 +677,152 @@ func TestLenientJSON(t *testing.T) {
 	}
 }
 
+// bracketSlip replaces the closing tail of a well-formed envelope with closers
+// that do not match the open stack: ...[]}} becomes ...[]]}.
+func bracketSlip(reply string) string {
+	return strings.TrimSuffix(reply, "}}") + "]}"
+}
+
+func TestLenientJSONBracketTail(t *testing.T) {
+	valid := sessionMinimalFinal
+	slipped := bracketSlip(valid)
+	if !strings.HasSuffix(slipped, `"open_questions":[]]}`) {
+		t.Fatalf("fixture tail = %q", slipped[len(slipped)-24:])
+	}
+
+	var wantEnvelope, gotEnvelope turnEnvelope
+	if err := json.Unmarshal([]byte(valid), &wantEnvelope); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	if err := unmarshalLenient(slipped, &gotEnvelope); err != nil {
+		t.Fatalf("unmarshalLenient(%q): %v", slipped, err)
+	}
+	if string(gotEnvelope.Final) != string(wantEnvelope.Final) {
+		t.Fatalf("final = %s, want %s", gotEnvelope.Final, wantEnvelope.Final)
+	}
+	if got := lenientJSON(slipped); got != valid {
+		t.Fatalf("lenientJSON(%q) = %q, want %q", slipped, got, valid)
+	}
+
+	cases := []struct {
+		name    string
+		in      string
+		want    string // repaired object; empty means the reply is unchanged
+		wantSum string
+	}{
+		{
+			name:    "closers inside an escaped string",
+			in:      `{"summary":"saw ] and } and \"quoted\"","open_questions":[]]}`,
+			want:    `{"summary":"saw ] and } and \"quoted\"","open_questions":[]}`,
+			wantSum: `saw ] and } and "quoted"`,
+		},
+		{
+			name:    "escaped backslash before the closing quote",
+			in:      `{"summary":"ends with \\","open_questions":[]]}`,
+			want:    `{"summary":"ends with \\","open_questions":[]}`,
+			wantSum: `ends with \`,
+		},
+		{name: "interior mismatch before payload", in: `{"a":[1}, "b":2}`},
+		{name: "mismatched tail followed by a value", in: `{"a":1],"b":2}`},
+		{name: "missing value", in: `{"a":]}`},
+		{name: "truncated string", in: `{"summary":"unterminated]}`},
+		{name: "no closing tail", in: `{"a":{"b":1`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := tc.want
+			if want == "" {
+				want = tc.in
+			}
+			if got := lenientJSON(tc.in); got != want {
+				t.Fatalf("lenientJSON(%q) = %q, want %q", tc.in, got, want)
+			}
+			var decoded struct {
+				Summary string `json:"summary"`
+			}
+			err := unmarshalLenient(tc.in, &decoded)
+			if tc.want == "" {
+				if err == nil {
+					t.Fatalf("unmarshalLenient(%q) accepted a malformed reply", tc.in)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unmarshalLenient(%q): %v", tc.in, err)
+			}
+			if decoded.Summary != tc.wantSum {
+				t.Fatalf("summary = %q, want %q", decoded.Summary, tc.wantSum)
+			}
+		})
+	}
+
+	// Two objects in one reply stay two objects: the first is the action, and
+	// the repair does not touch the second draft.
+	pair := `{"tool":"search","why":"first"}` + "\n" + `{"tool":"read","why":"second"}`
+	if got := lenientJSON(pair); got != pair {
+		t.Fatalf("lenientJSON modified two objects: %q", got)
+	}
+	if got := extractJSONObject(pair); got != `{"tool":"search","why":"first"}` {
+		t.Fatalf("extractJSONObject(%q) = %q, want the first action", pair, got)
+	}
+}
+
+func TestSessionBracketTail(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	run := func(t *testing.T, replies ...string) (*sessionResult, *scriptedTriageCompleter) {
+		t.Helper()
+		scripted := make([]Reply, len(replies))
+		for i, reply := range replies {
+			scripted[i] = Reply{Content: reply}
+		}
+		stub := &scriptedTriageCompleter{replies: scripted}
+		res, err := runSession(context.Background(), Config{
+			Case:      Case{RepoPath: repo},
+			Completer: stub,
+		}, Env{Repo: repo}, nil, nil)
+		if err != nil {
+			t.Fatalf("runSession: %v", err)
+		}
+		return res, stub
+	}
+
+	t.Run("mismatched closing tail is transparent", func(t *testing.T) {
+		res, stub := run(t, bracketSlip(sessionMinimalFinal))
+		if res.Repairs != 0 {
+			t.Fatalf("repairs = %d, want 0: the bracket slip is repaired without consuming a turn", res.Repairs)
+		}
+		if len(stub.calls) != 1 {
+			t.Fatalf("model calls = %d, want 1", len(stub.calls))
+		}
+		var envelope turnEnvelope
+		if err := json.Unmarshal([]byte(sessionMinimalFinal), &envelope); err != nil {
+			t.Fatalf("fixture: %v", err)
+		}
+		var want finalAnswer
+		if err := json.Unmarshal(envelope.Final, &want); err != nil {
+			t.Fatalf("fixture final: %v", err)
+		}
+		if res.Final == nil || !reflect.DeepEqual(*res.Final, want) {
+			t.Fatalf("final = %+v, want %+v", res.Final, want)
+		}
+	})
+
+	t.Run("non-tail mismatch still costs a repair", func(t *testing.T) {
+		// The first mismatched closer is followed by a key, not just closers.
+		bad := `{"final":{"category":"uncertain","confidence":"low","summary":"bad","claims":[}],"open_questions":[]}}`
+		res, stub := run(t, bad, sessionMinimalFinal)
+		if res.Repairs != 1 {
+			t.Fatalf("repairs = %d, want 1", res.Repairs)
+		}
+		if len(stub.calls) != 2 {
+			t.Fatalf("model calls = %d, want 2", len(stub.calls))
+		}
+		if res.Final == nil || res.Final.Summary != "no measurement" {
+			t.Fatalf("final = %+v, want the recovered final answer", res.Final)
+		}
+	})
+}
+
 func TestSessionRecoversFromLenientJSON(t *testing.T) {
 	repo := leanTriageFixtureRepo(t)
 	reply := "{\"final\":{\"category\":\"uncertain\",\"confidence\":\"low\"," +
@@ -745,5 +893,65 @@ func TestElideObservationsKeepsRecentAndIDs(t *testing.T) {
 	}
 	if msgs[2].Content == out[2].Content {
 		t.Fatal("the transcript itself was modified")
+	}
+}
+
+func TestSessionReleaseCheckTool(t *testing.T) {
+	if !knownTool(KindReleaseCheck) {
+		t.Fatal("releasecheck is not a known tool")
+	}
+	if instr := repairInstruction("bad turn"); !strings.Contains(instr, "releasecheck") {
+		t.Fatalf("repair instruction does not list releasecheck: %s", instr)
+	}
+	const modPath = "example.com/demo"
+	repo, vendorDir := releaseCheckRepo(t, modPath, "v1.3.0")
+	body := "package demo\n\nfunc Same() {}\n"
+	writeLeanTriageFile(t, vendorDir, "lib.go", body)
+	releaseDir := t.TempDir()
+	writeLeanTriageFile(t, releaseDir, "lib.go", body)
+	sources := &ModuleSources{ReleaseDirs: map[string]string{modPath + "@v1.3.0": releaseDir}}
+	adv := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     modPath,
+		ImportPaths: []string{modPath},
+		Intervals:   []VersionInterval{{Introduced: "0", Fixed: "v1.2.0"}},
+	}}}
+	g, err := LoadModuleGraph(repo)
+	if err != nil {
+		t.Fatalf("LoadModuleGraph: %v", err)
+	}
+	stub := &scriptedTriageCompleter{replies: []Reply{
+		{Content: `{"tool":"releasecheck","args":{"module":"example.com/demo"},"why":"compare the vendor tree with the published release"}`},
+		{Content: `{"final":{"category":"code_not_present","confidence":"high","summary":"the vendored code matches the published release",` +
+			`"claims":[{"id":"c1","statement":"vendor code matches the published release","role":"decisive",` +
+			`"check":"release_code_matches","subject":"example.com/demo","observations":["obs-1"]}],` +
+			`"open_questions":[]}}`},
+	}}
+	env := Env{Repo: repo, Sources: sources, Advisory: adv}
+	res, err := runSession(context.Background(), Config{Case: Case{CVE: "CVE-2024-0009", RepoPath: repo}, Completer: stub}, env, g, nil)
+	if err != nil {
+		t.Fatalf("runSession: %v", err)
+	}
+	if res.Final == nil || len(res.Final.Claims) != 1 {
+		t.Fatalf("final = %+v", res.Final)
+	}
+	obs, ok := res.Observations["obs-1"]
+	if !ok {
+		t.Fatalf("obs-1 missing from %v", res.Observations)
+	}
+	if obs.Kind != KindReleaseCheck || obs.Hash == "" {
+		t.Fatalf("observation not measured: %+v", obs)
+	}
+	want := "releasecheck example.com/demo installed=v1.3.0 status=identical\n" +
+		"example.com/demo: identical (1 files)"
+	if obs.Result != want {
+		t.Fatalf("result = %q, want %q", obs.Result, want)
+	}
+	if got := lastUserMessage(t, stub.calls[1]); !strings.Contains(got, `"kind":"releasecheck"`) || !strings.Contains(got, "status=identical") {
+		t.Fatalf("observation turn malformed: %s", got)
+	}
+	verified := VerifyClaims(context.Background(), env, res.Final.Claims, res.Observations)
+	if len(verified) != 1 || verified[0].Status != StatusVerified {
+		t.Fatalf("model-requested releasecheck did not verify: %+v", verified)
 	}
 }

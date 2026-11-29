@@ -26,6 +26,10 @@ func VerifyClaims(ctx context.Context, env Env, claims []Claim, obs map[string]O
 		c := claim
 		c.Status = StatusUnverified
 		c.Reason = ""
+		// The version annotations are measurements, not model input: clear
+		// them before any early return so a forged value never survives.
+		c.VersionStatus = ""
+		c.ReplacedBy = ""
 		// No measured scan is a property of the case, not a failed citation:
 		// the graph claim is UNVERIFIED for the reason the model and the report
 		// both need, before the generic replay/support errors can mask it.
@@ -42,16 +46,23 @@ func VerifyClaims(ctx context.Context, env Env, claims []Claim, obs map[string]O
 			continue
 		}
 		if !citedObservationSupports(env, c, obs) {
-			c.Status = StatusUnverified
-			c.Reason = "no cited observation supports this check"
-			out = append(out, c)
-			continue
+			// The cited observations replay but measure another fact. The
+			// claim may be re-cited to one that supports it and replays; the
+			// status still comes from CheckClaim, never from the citation.
+			id := replayingSupportID(ctx, env, c, obs)
+			if id == "" {
+				c.Status = StatusUnverified
+				c.Reason = "no cited observation supports this check"
+				out = append(out, c)
+				continue
+			}
+			c.Observations = []string{id}
 		}
 		binder.bind(ctx, &c)
 		status, reason := CheckClaim(ctx, env, &c)
 		if status == StatusVerified {
-			if refuted, why := thirdPartyReachabilityRefutation(ctx, env, &c); refuted {
-				status = StatusRefuted
+			if guard, why := thirdPartyReachabilityRefutation(ctx, env, &c); guard != StatusVerified {
+				status = guard
 				reason = why
 			}
 		}
@@ -84,6 +95,28 @@ func citedObservationsReplay(ctx context.Context, env Env, ids []string, obs map
 	return true
 }
 
+// replayingSupportID returns the lowest-id observation that measures the claim
+// and replays to its recorded hash. A candidate that fails replay is skipped;
+// an original citation that fails replay is rejected before this is reached,
+// so recovery never hides a broken citation.
+func replayingSupportID(ctx context.Context, env Env, c Claim, obs map[string]Observation) string {
+	best := ""
+	for id, o := range obs {
+		if o.Error != "" || !observationSupportsAdvisory(env, c, o) {
+			continue
+		}
+		if best != "" && !observationIDLess(id, best) {
+			continue
+		}
+		canonical, err := ReplayObservation(ctx, env, o)
+		if err != nil || obsHashText(canonical) != o.Hash {
+			continue
+		}
+		best = id
+	}
+	return best
+}
+
 // citedObservationSupports reports whether one cited, replayed observation
 // measured the fact the claim re-states.
 func citedObservationSupports(env Env, c Claim, obs map[string]Observation) bool {
@@ -110,11 +143,11 @@ func observationSupportsAdvisory(env Env, c Claim, o Observation) bool {
 	switch c.Check {
 	case CheckAbsence, CheckOccurrence:
 		return o.Kind == KindSearch &&
-			obsStringArg(o.Args, "subject") == c.Subject &&
+			observationSubjectMatches(o, c.Subject) &&
 			obsStringArg(o.Args, "scope") == string(c.Scope)
 	case CheckSymbolAbsent, CheckSymbolPresent:
 		return o.Kind == KindSymbols &&
-			obsStringArg(o.Args, "subject") == c.Subject &&
+			observationSubjectMatches(o, c.Subject) &&
 			obsStringArg(o.Args, "scope") == string(c.Scope)
 	case CheckSymbolLive, CheckSymbolNotLive:
 		return o.Kind == KindSearch &&
@@ -132,6 +165,9 @@ func observationSupportsAdvisory(env Env, c Claim, o Observation) bool {
 			advisoryImportPaths(env.Advisory)[subject]
 	case CheckFixedCodePresent:
 		return o.Kind == KindFixCheck &&
+			strings.TrimSpace(obsStringArg(o.Args, "module")) == strings.TrimSpace(c.Subject)
+	case CheckReleaseCodeMatches:
+		return o.Kind == KindReleaseCheck &&
 			strings.TrimSpace(obsStringArg(o.Args, "module")) == strings.TrimSpace(c.Subject)
 	case CheckGovulncheckReachable, CheckGovulncheckUnreachable:
 		return o.Kind == KindGovulncheck &&
@@ -154,6 +190,14 @@ func observationSupportsAdvisory(env Env, c Claim, o Observation) bool {
 	}
 }
 
+// observationSubjectMatches accepts the exact subject or its single
+// equivalent spelling, the subject wrapped in double quotes. Only the search
+// and symbols branches use it; kind, scope and every other check stay exact.
+func observationSubjectMatches(o Observation, subject string) bool {
+	got := obsStringArg(o.Args, "subject")
+	return got == subject || got == `"`+subject+`"`
+}
+
 // declarationBinder ties claim subjects the advisory text does not name to
 // the advisory by measurement: a symbol declared inside an affected module's
 // own source is a fact about the affected code, even when the record only
@@ -166,7 +210,7 @@ type declarationBinder struct {
 	loaded bool
 	memo   map[string]bool
 	// pkgMemo caches the source-layout binding of relative sub-package
-	// names; moduleDirs holds the readable source roots it measures.
+	// names per scope; moduleDirs holds the readable source roots it measures.
 	pkgMemo    map[string]bool
 	moduleDirs []string
 	dirsLoaded bool
@@ -219,7 +263,7 @@ func (b *declarationBinder) bind(ctx context.Context, c *Claim) {
 		}
 	}
 	if !bound && c.Check == CheckAbsence {
-		bound = b.bindPackageSource(ctx, subject)
+		bound = b.bindPackageSource(ctx, c, subject)
 	}
 	b.memo[subject] = bound
 	c.Bound = bound
@@ -229,14 +273,24 @@ func (b *declarationBinder) bind(ctx context.Context, c *Claim) {
 // source layout: a directory with that path under an affected module's own
 // source names a real sub-package of the affected code even when the advisory
 // text stops at the module root. Absence claims only, and only for path-like
-// subjects: when the shorter string never occurs, the full path cannot occur
-// either, so the absence still measures the advisory's component.
-func (b *declarationBinder) bindPackageSource(ctx context.Context, subject string) bool {
+// subjects: the shorter string must not occur at all, because only then does
+// its absence imply the full path's absence.
+func (b *declarationBinder) bindPackageSource(ctx context.Context, c *Claim, subject string) bool {
 	if !strings.Contains(subject, "/") || !importable(subject) || !validModulePath(subject) {
 		return false
 	}
-	if bound, ok := b.pkgMemo[subject]; ok {
+	memoKey := string(c.Scope) + "\x00" + subject
+	if bound, ok := b.pkgMemo[memoKey]; ok {
 		return bound
+	}
+	// The quoted predicate only proves the complete literal absent: a longer
+	// import such as example.org/m/pkg/verification still contains
+	// pkg/verification. Using the relative name as evidence of the package's
+	// absence is sound only when the raw string never occurs in this scope.
+	hits, cov, err := SearchHits(ctx, b.env, c.Scope, subject)
+	if err != nil || cov.Skipped > 0 || len(hits) > 0 {
+		b.pkgMemo[memoKey] = false
+		return false
 	}
 	if !b.dirsLoaded {
 		b.moduleDirs = advisorySourceDirs(b.env)
@@ -256,7 +310,7 @@ func (b *declarationBinder) bindPackageSource(ctx context.Context, subject strin
 			break
 		}
 	}
-	b.pkgMemo[subject] = bound
+	b.pkgMemo[memoKey] = bound
 	return bound
 }
 
@@ -392,36 +446,41 @@ func advisoryDeclarationScopes(env Env, adv *Advisory) []Scope {
 // first-party absence of an advisory import path. When a vendored third-party
 // package imports the vulnerable package and first-party code imports that
 // third party, the absence is not a reachability fact; the claim is refuted so
-// the answer cannot become a false-safe NOT_AFFECTED.
-func thirdPartyReachabilityRefutation(ctx context.Context, env Env, c *Claim) (bool, string) {
+// the answer cannot become a false-safe NOT_AFFECTED. A required scan that did
+// not complete cannot establish "no refutation": it returns UNVERIFIED.
+// StatusVerified with an empty reason leaves the measured absence unchanged.
+func thirdPartyReachabilityRefutation(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 	if c == nil || c.Check != CheckAbsence || !isDecisive(*c) {
-		return false, ""
+		return StatusVerified, ""
 	}
 	if c.Scope != ScopeFirstParty && c.Scope != ScopeAllGo {
-		return false, ""
+		return StatusVerified, ""
 	}
 	adv := env.Advisory
 	if adv == nil {
-		return false, ""
+		return StatusVerified, ""
 	}
 	subject := strings.TrimSpace(c.Subject)
 	if !advisoryPackagePaths(adv)[subject] {
-		return false, ""
+		return StatusVerified, ""
 	}
 	info, err := os.Stat(filepath.Join(env.Repo, "vendor"))
 	if err != nil || !info.IsDir() {
-		return false, ""
+		return StatusVerified, ""
 	}
 	graph, err := LoadModuleGraph(env.Repo)
 	if err != nil || graph == nil {
-		return false, ""
+		return StatusVerified, ""
 	}
-	hits, _, err := SearchHits(ctx, env, ScopeVendor, `"`+subject+`"`)
+	hits, cov, err := SearchHits(ctx, env, ScopeVendor, subject)
 	if err != nil {
-		return false, ""
+		return StatusUnverified, "third-party guard: " + err.Error()
+	}
+	if cov.Skipped > 0 {
+		return StatusUnverified, fmt.Sprintf("third-party guard incomplete: %d files skipped", cov.Skipped)
 	}
 	excluded := advisoryVendorPrefixes(env, graph, adv)
-	for _, hit := range hits {
+	for _, hit := range quotedPathHits(hits, subject) {
 		if underVendorPrefixes(hit.Path, excluded) {
 			continue
 		}
@@ -429,15 +488,53 @@ func thirdPartyReachabilityRefutation(ctx context.Context, env Env, c *Claim) (b
 		if mod == "" {
 			continue
 		}
-		firstParty, _, err := SearchHits(ctx, env, ScopeFirstParty, `"`+mod)
-		if err != nil || len(firstParty) == 0 {
+		firstParty, fcov, err := SearchHits(ctx, env, ScopeFirstParty, mod)
+		if err != nil {
+			return StatusUnverified, "third-party guard: " + err.Error()
+		}
+		if fcov.Skipped > 0 {
+			return StatusUnverified, fmt.Sprintf("third-party guard incomplete: %d files skipped", fcov.Skipped)
+		}
+		uses := quotedModuleRootHits(firstParty, mod)
+		if len(uses) == 0 {
 			continue
 		}
-		return true, fmt.Sprintf(
+		return StatusRefuted, fmt.Sprintf(
 			"third-party %s imports %s (%s:%d) and first-party code imports %s (%s:%d): reachability through %s must be shown or excluded",
-			mod, subject, hit.Path, hit.Line, mod, firstParty[0].Path, firstParty[0].Line, mod)
+			mod, subject, hit.Path, hit.Line, mod, uses[0].Path, uses[0].Line, mod)
 	}
-	return false, ""
+	return StatusVerified, ""
+}
+
+// quotedModuleRootHits keeps the hits whose line quotes mod itself or a
+// package below it at a `/` boundary, in either quote style. A sibling whose
+// path only shares the prefix is not a use of mod.
+func quotedModuleRootHits(hits []Hit, mod string) []Hit {
+	var out []Hit
+	for _, hit := range hits {
+		if lineQuotesModuleRoot(hit.Text, mod) {
+			out = append(out, hit)
+		}
+	}
+	return out
+}
+
+func lineQuotesModuleRoot(text, mod string) bool {
+	for _, quote := range [...]byte{'"', '`'} {
+		needle := string(quote) + mod
+		for offset := 0; ; {
+			i := strings.Index(text[offset:], needle)
+			if i < 0 {
+				break
+			}
+			rest := text[offset+i+len(needle):]
+			if rest != "" && (rest[0] == quote || rest[0] == '/') {
+				return true
+			}
+			offset += i + 1
+		}
+	}
+	return false
 }
 
 // advisoryVendorPrefixes is the set of vendored module directories that hold

@@ -103,6 +103,26 @@ func (s *ModuleSources) FixedDir(modPath string) (dir, version string, ok bool) 
 	return recorded, strings.TrimSpace(s.FixedVersions[modPath]), true
 }
 
+// ReleaseDir returns the readable source directory of the published release
+// module@version materialized for this run. The lookup is keyed by the exact
+// selected version: a published copy of another version is not the installed
+// release.
+func (s *ModuleSources) ReleaseDir(module, version string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	module = strings.TrimSpace(module)
+	version = strings.TrimSpace(version)
+	if module == "" || version == "" {
+		return "", false
+	}
+	recorded := strings.TrimSpace(s.ReleaseDirs[module+"@"+version])
+	if recorded == "" || !isSourceDir(recorded) {
+		return "", false
+	}
+	return recorded, true
+}
+
 // MaterializeAdvisoryModules finds the source of every advisory Go package
 // that maps to a module in the product graph. It tries the snapshot's vendor
 // tree, the hermetic cache under <cacheDir>/gomod, and the global Go module
@@ -221,24 +241,10 @@ func MaterializeFixedVersions(ctx context.Context, repo, cacheDir string, g *Mod
 		if _, _, ok := src.FixedDir(module); ok {
 			continue
 		}
-		var dir string
-		if cacheDir != "" {
-			if candidate := moduleCacheDir(filepath.Join(cacheDir, "gomod"), module, fixed); candidate != "" && isSourceDir(candidate) {
-				dir = candidate
-			}
-		}
-		if dir == "" {
-			if candidate := moduleCacheDir(GoModCache(), module, fixed); candidate != "" && isSourceDir(candidate) {
-				dir = candidate
-			}
-		}
-		if dir == "" && download && cacheDir != "" {
-			downloaded, err := downloadModule(ctx, cacheDir, module, fixed)
-			if err != nil {
-				logf("triage: fixed module source unavailable for %s@%s: %v", module, fixed, err)
-				continue
-			}
-			dir = downloaded
+		dir, err := materializedModuleSource(ctx, cacheDir, module, fixed, download)
+		if err != nil {
+			logf("triage: fixed module source unavailable for %s@%s: %v", module, fixed, err)
+			continue
 		}
 		if dir == "" {
 			logf("triage: fixed module source unavailable for %s@%s; rerun with --download-modules", module, fixed)
@@ -253,6 +259,100 @@ func MaterializeFixedVersions(ctx context.Context, repo, cacheDir string, g *Mod
 		src.FixedDirs[module] = dir
 		src.FixedVersions[module] = fixed
 	}
+}
+
+// MaterializeInstalledReleases finds the published source of the installed
+// release of every advisory module the "release not affected" form needs: a
+// vendored product graph whose selected version the advisory classifies as
+// not affected. The published copy comes only from the hermetic cache, the
+// global module cache, or a download into <cacheDir>/gomod: never from the
+// vendor tree, the advisory module sources or a replacement. It never fails:
+// an unavailable release is logged and left unrecorded, and the observation
+// reports it as unknown.
+func MaterializeInstalledReleases(ctx context.Context, cacheDir string, g *ModuleGraph, adv *Advisory, src *ModuleSources, download bool, log func(format string, args ...any)) {
+	if g == nil || adv == nil || src == nil || !g.Vendored {
+		return
+	}
+	logf := func(format string, args ...any) {
+		if log != nil {
+			log(format, args...)
+		}
+	}
+	targets := map[string]string{}
+	for _, p := range adv.GoPackages() {
+		pkg := strings.TrimSpace(p.Package)
+		if pkg == "" {
+			continue
+		}
+		m, ok := advisoryModuleFor(g, pkg)
+		if !ok || m.Path == "" || strings.TrimSpace(m.Version) == "" {
+			continue
+		}
+		if moduleVersionStatus(adv, g, m.Path, m.Version) != VersionNotAffected {
+			continue
+		}
+		targets[m.Path] = strings.TrimSpace(m.Version)
+	}
+	if len(targets) == 0 {
+		return
+	}
+	modules := make([]string, 0, len(targets))
+	for module := range targets {
+		modules = append(modules, module)
+	}
+	sort.Strings(modules)
+	for _, module := range modules {
+		version := targets[module]
+		if _, ok := src.ReleaseDir(module, version); ok {
+			continue
+		}
+		dir, err := publishedReleaseDir(ctx, cacheDir, module, version, download)
+		if err != nil {
+			logf("triage: installed release source unavailable for %s@%s: %v", module, version, err)
+			continue
+		}
+		if src.ReleaseDirs == nil {
+			src.ReleaseDirs = map[string]string{}
+		}
+		src.ReleaseDirs[module+"@"+version] = dir
+	}
+}
+
+// publishedReleaseDir returns the readable source directory of module@version
+// as published: the hermetic cache first, then the global module cache, then a
+// download into the hermetic cache when downloads are enabled.
+func publishedReleaseDir(ctx context.Context, cacheDir, module, version string, download bool) (string, error) {
+	module = strings.TrimSpace(module)
+	version = strings.TrimSpace(version)
+	if module == "" || version == "" {
+		return "", fmt.Errorf("published release needs a module and a version")
+	}
+	dir, err := materializedModuleSource(ctx, cacheDir, module, version, download)
+	if err != nil {
+		return "", err
+	}
+	if dir == "" {
+		return "", fmt.Errorf("published release %s@%s is unavailable; rerun with --download-modules", module, version)
+	}
+	return dir, nil
+}
+
+// materializedModuleSource is the shared cache acquisition: <cacheDir>/gomod,
+// then the global Go module cache, then one download into the hermetic cache
+// only when downloads are enabled and a hermetic cache exists.
+func materializedModuleSource(ctx context.Context, cacheDir, module, version string, download bool) (string, error) {
+	if cacheDir != "" {
+		if candidate := moduleCacheDir(filepath.Join(cacheDir, "gomod"), module, version); candidate != "" && isSourceDir(candidate) {
+			return candidate, nil
+		}
+	}
+	if candidate := moduleCacheDir(GoModCache(), module, version); candidate != "" && isSourceDir(candidate) {
+		return candidate, nil
+	}
+	if !download || cacheDir == "" {
+		return "", nil
+	}
+	return downloadModule(ctx, cacheDir, module, version)
 }
 
 // fixedReleaseFor returns the smallest `fixed` semver above installed across

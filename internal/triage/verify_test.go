@@ -90,6 +90,94 @@ func TestVerifyClaimsNoObservationsMap(t *testing.T) {
 	}
 }
 
+// TestVerifyClaimsDiscardsVersionAnnotations pins Q3.2's other half: the
+// annotations are output of re-measurement, never model input. A forged claim
+// loses them on every early return, and a re-measured claim carries only the
+// verifier's own facts.
+func TestVerifyClaimsDiscardsVersionAnnotations(t *testing.T) {
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", `module example.com/app
+
+go 1.22
+
+require (
+	example.com/vuln v1.2.0
+	example.com/replaced v2.0.0
+)
+
+replace example.com/replaced v2.0.0 => ../local
+`)
+	adv := &Advisory{Affected: []AffectedPackage{
+		{Ecosystem: "Go", Package: "example.com/vuln", Intervals: []VersionInterval{{Introduced: "0", Fixed: "2.0.0"}}},
+		{Ecosystem: "Go", Package: "example.com/replaced", Intervals: []VersionInterval{{Introduced: "0", Fixed: "2.0.0"}}},
+	}}
+	env := Env{Repo: repo, Advisory: adv}
+	ctx := context.Background()
+	record := func(kind ObservationKind, args map[string]any) Observation {
+		t.Helper()
+		result, hash, err := ExecuteObservation(ctx, env, kind, args)
+		if err != nil {
+			t.Fatalf("ExecuteObservation(%s): %v", kind, err)
+		}
+		return Observation{Kind: kind, Args: args, Result: result, Hash: hash}
+	}
+	modulesVuln := record(KindModules, map[string]any{"path": "example.com/vuln"})
+	modulesReplaced := record(KindModules, map[string]any{"path": "example.com/replaced"})
+	search := record(KindSearch, map[string]any{"subject": "NothingHere", "scope": string(ScopeFirstParty)})
+	tampered := modulesVuln
+	tampered.ID = "obs-4"
+	if tampered.Hash == "" {
+		t.Fatal("modules observation has no hash")
+	}
+	last := tampered.Hash[len(tampered.Hash)-1]
+	replacement := byte('0')
+	if last == '0' {
+		replacement = '1'
+	}
+	tampered.Hash = tampered.Hash[:len(tampered.Hash)-1] + string(replacement)
+	obs := map[string]Observation{
+		"obs-1": modulesVuln,
+		"obs-2": search,
+		"obs-3": modulesReplaced,
+		"obs-4": tampered,
+	}
+
+	claims := []Claim{
+		{ID: "failed replay", Role: RoleDecisive, Check: CheckModuleVersion, Subject: "example.com/vuln", Want: "v1.2.0", Observations: []string{"obs-4"}, VersionStatus: VersionAffected, ReplacedBy: "../forged"},
+		{ID: "unsupported citation", Role: RoleDecisive, Check: CheckModuleVersion, Subject: "example.com/other", Want: "v1.0.0", Observations: []string{"obs-2"}, VersionStatus: VersionAffected, ReplacedBy: "../forged"},
+		{ID: "refuted measurement", Role: RoleDecisive, Check: CheckModuleVersion, Subject: "example.com/vuln", Want: "v9.9.9", Observations: []string{"obs-1"}, VersionStatus: VersionNotAffected, ReplacedBy: "../forged"},
+		{ID: "verified measurement", Role: RoleDecisive, Check: CheckModuleVersion, Subject: "example.com/vuln", Want: "v1.2.0", Observations: []string{"obs-1"}, VersionStatus: VersionNotAffected, ReplacedBy: "../forged"},
+		{ID: "replaced measurement", Role: RoleDecisive, Check: CheckModuleVersion, Subject: "example.com/replaced", Want: "v2.0.0", Observations: []string{"obs-3"}, VersionStatus: VersionAffected, ReplacedBy: "../forged"},
+	}
+	got := VerifyClaims(ctx, env, claims, obs)
+	if len(got) != len(claims) {
+		t.Fatalf("claims = %d, want %d", len(got), len(claims))
+	}
+	if got[0].Status != StatusUnverified || got[0].Reason != "observation does not replay" {
+		t.Fatalf("failed replay = %s (%q), want UNVERIFIED", got[0].Status, got[0].Reason)
+	}
+	if got[1].Status != StatusUnverified || got[1].Reason != "no cited observation supports this check" {
+		t.Fatalf("unsupported citation = %s (%q), want the support-gate rejection", got[1].Status, got[1].Reason)
+	}
+	for _, i := range []int{0, 1, 2} {
+		if got[i].VersionStatus != "" || got[i].ReplacedBy != "" {
+			t.Fatalf("claim %q kept annotations on a non-verified result: %+v", got[i].ID, got[i])
+		}
+	}
+	if got[2].Status != StatusRefuted {
+		t.Fatalf("refuted measurement = %s, want REFUTED", got[2].Status)
+	}
+	if got[3].Status != StatusVerified || got[3].VersionStatus != VersionAffected || got[3].ReplacedBy != "" {
+		t.Fatalf("verified measurement = %+v, want affected with no replacement", got[3])
+	}
+	if got[4].Status != StatusVerified || got[4].VersionStatus != VersionNotAffected || got[4].ReplacedBy != "../local" {
+		t.Fatalf("replaced measurement = %+v, want not_affected replaced by ../local", got[4])
+	}
+	if claims[0].VersionStatus != VersionAffected || claims[0].ReplacedBy != "../forged" {
+		t.Fatalf("VerifyClaims mutated the input annotations: %+v", claims[0])
+	}
+}
+
 func TestVerifyClaimsSymbolLiveSupportGate(t *testing.T) {
 	repo := t.TempDir()
 	modDir := t.TempDir()
@@ -138,13 +226,23 @@ func Quiet() {}
 	if len(got) != len(claims) {
 		t.Fatalf("claims = %d, want %d", len(got), len(claims))
 	}
-	for _, i := range []int{2, 3, 4, 5} {
-		if got[i].Status != StatusUnverified {
-			t.Fatalf("%s status = %s, want UNVERIFIED", got[i].ID, got[i].Status)
+	// A wrong citation recovers when the shared observation map holds one that
+	// measures this claim: the mismatched kind, scope and bare subject are
+	// re-cited to the replayed call-site search.
+	for _, i := range []int{2, 3, 4} {
+		if got[i].Status != StatusVerified {
+			t.Fatalf("%s = %s (%q), want VERIFIED after recitation", got[i].ID, got[i].Status, got[i].Reason)
 		}
-		if got[i].Reason != "no cited observation supports this check" {
-			t.Fatalf("%s reason = %q, want support-gate reason", got[i].ID, got[i].Reason)
+		if len(got[i].Observations) != 1 || got[i].Observations[0] != "obs-live" {
+			t.Fatalf("%s observations = %v, want the supporting call-site search", got[i].ID, got[i].Observations)
 		}
+	}
+	// No observation supports a call-site claim for another method name.
+	if got[5].Status != StatusUnverified {
+		t.Fatalf("%s status = %s, want UNVERIFIED", got[5].ID, got[5].Status)
+	}
+	if got[5].Reason != "no cited observation supports this check" {
+		t.Fatalf("%s reason = %q, want support-gate reason", got[5].ID, got[5].Reason)
 	}
 	if got[0].Status != StatusVerified {
 		t.Fatalf("%s = %+v, want VERIFIED", got[0].ID, got[0])
@@ -228,7 +326,10 @@ go 1.22
 
 require example.com/upstream v1.0.0
 `)
-	writeLeanTriageFile(t, repo, "main.go", "package product\n")
+	writeLeanTriageFile(t, repo, "main.go", `package product
+
+import "example.com/upstream/pkg/verification"
+`)
 	modDir := t.TempDir()
 	writeLeanTriageFile(t, modDir, "dep.go", `package upstream
 
@@ -237,6 +338,10 @@ func Check() {}
 	writeLeanTriageFile(t, modDir, "pkg/verification/verify.go", `package verification
 
 func Verify() {}
+`)
+	writeLeanTriageFile(t, modDir, "pkg/other/other.go", `package other
+
+func Other() {}
 `)
 	sources := &ModuleSources{
 		Dirs:     map[string]string{"example.com/upstream": modDir},
@@ -258,12 +363,18 @@ func Verify() {}
 		return Observation{Kind: kind, Args: args, Result: result, Hash: hash}
 	}
 	obs := map[string]Observation{
+		"obs-full":    record(KindSearch, map[string]any{"subject": "example.com/upstream/pkg/verification", "scope": string(ScopeFirstParty)}),
 		"obs-present": record(KindSearch, map[string]any{"subject": "pkg/verification", "scope": string(ScopeFirstParty)}),
+		"obs-other":   record(KindSearch, map[string]any{"subject": "pkg/other", "scope": string(ScopeFirstParty)}),
 		"obs-missing": record(KindSearch, map[string]any{"subject": "pkg/absent", "scope": string(ScopeFirstParty)}),
 	}
 	claims := []Claim{
+		{ID: "full import occurrence", Role: RoleDecisive, Check: CheckOccurrence,
+			Subject: "example.com/upstream/pkg/verification", Scope: ScopeFirstParty, Observations: []string{"obs-full"}},
 		{ID: "relative child package", Role: RoleDecisive, Check: CheckAbsence,
 			Subject: "pkg/verification", Scope: ScopeFirstParty, Observations: []string{"obs-present"}},
+		{ID: "unused sub-package", Role: RoleDecisive, Check: CheckAbsence,
+			Subject: "pkg/other", Scope: ScopeFirstParty, Observations: []string{"obs-other"}},
 		{ID: "unknown sub-package", Role: RoleDecisive, Check: CheckAbsence,
 			Subject: "pkg/absent", Scope: ScopeFirstParty, Observations: []string{"obs-missing"}},
 	}
@@ -272,22 +383,37 @@ func Verify() {}
 	if len(got) != len(claims) {
 		t.Fatalf("claims = %d, want %d", len(got), len(claims))
 	}
-	if !got[0].Bound {
-		t.Fatalf("relative sub-package was not bound by its source directory: %+v", got[0])
-	}
+	// The full import is exercised first: it is a real first-party use, so the
+	// relative spelling of the same package is no longer evidence of absence.
+	// The quoted predicate sees no complete "pkg/verification" literal, but the
+	// raw string occurs inside the full import and the binding must stay off.
 	if got[0].Status != StatusVerified {
-		t.Fatalf("relative absence = %s (%q), want VERIFIED", got[0].Status, got[0].Reason)
+		t.Fatalf("full import occurrence = %s (%q), want VERIFIED", got[0].Status, got[0].Reason)
 	}
 	if got[1].Bound {
-		t.Fatalf("absent sub-package was bound: %+v", got[1])
+		t.Fatalf("relative package bound although the full import is present: %+v", got[1])
 	}
-	if got[1].Status != StatusVerified {
-		t.Fatalf("unknown sub-package absence = %s (%q), want the measured absence", got[1].Status, got[1].Reason)
+	if got[1].Status != StatusVerified || !strings.Contains(got[1].Reason, "0 quoted occurrences") {
+		t.Fatalf("relative absence = %s (%q), want the quoted absence", got[1].Status, got[1].Reason)
+	}
+	// A source directory the shorter string never occurs in still binds: the
+	// full path cannot occur when the shorter string does not.
+	if !got[2].Bound {
+		t.Fatalf("unused sub-package was not bound by its source directory: %+v", got[2])
+	}
+	if got[2].Status != StatusVerified {
+		t.Fatalf("unused sub-package absence = %s (%q), want VERIFIED", got[2].Status, got[2].Reason)
+	}
+	if got[3].Bound {
+		t.Fatalf("absent sub-package was bound: %+v", got[3])
+	}
+	if got[3].Status != StatusVerified {
+		t.Fatalf("unknown sub-package absence = %s (%q), want the measured absence", got[3].Status, got[3].Reason)
 	}
 }
 
 func TestVerifyClaimsThirdPartyGuard(t *testing.T) {
-	newRepo := func(t *testing.T, firstPartyUsesTool bool) string {
+	newRepo := func(t *testing.T, main, toolImport string) string {
 		t.Helper()
 		repo := t.TempDir()
 		writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
@@ -310,23 +436,8 @@ github.com/third/tool
 
 func NewStream() {}
 `)
-		writeLeanTriageFile(t, repo, "vendor/github.com/third/tool/tool.go", `package tool
-
-import "github.com/moby/spdystream"
-
-func Use() {
-	spdystream.NewStream()
-}
-`)
-		main := "package product\n"
-		if firstPartyUsesTool {
-			main = `package product
-
-import "github.com/third/tool"
-
-var _ = tool.Use
-`
-		}
+		writeLeanTriageFile(t, repo, "vendor/github.com/third/tool/tool.go",
+			"package tool\n\nimport "+toolImport+"\n\nfunc Use() {\n\tspdystream.NewStream()\n}\n")
 		writeLeanTriageFile(t, repo, "main.go", main)
 		return repo
 	}
@@ -358,28 +469,67 @@ var _ = tool.Use
 		return VerifyClaims(ctx, env, []Claim{claim}, obs)[0]
 	}
 
-	got := verify(t, newRepo(t, true))
-	if got.Status != StatusRefuted {
-		t.Fatalf("guarded absence = %s (%q), want REFUTED", got.Status, got.Reason)
-	}
-	for _, want := range []string{
-		"third-party github.com/third/tool imports github.com/moby/spdystream",
-		"vendor/github.com/third/tool/tool.go:3",
-		"first-party code imports github.com/third/tool",
-		"main.go:3",
-		"reachability through github.com/third/tool must be shown or excluded",
-	} {
-		if !strings.Contains(got.Reason, want) {
-			t.Fatalf("reason = %q, want mention of %q", got.Reason, want)
+	t.Run("backtick vendor import and a child first-party import refute", func(t *testing.T) {
+		repo := newRepo(t,
+			"package product\n\nimport \"github.com/third/tool/sub\"\n",
+			"`github.com/moby/spdystream`")
+		got := verify(t, repo)
+		if got.Status != StatusRefuted {
+			t.Fatalf("guarded absence = %s (%q), want REFUTED", got.Status, got.Reason)
 		}
-	}
+		for _, want := range []string{
+			"third-party github.com/third/tool imports github.com/moby/spdystream",
+			"vendor/github.com/third/tool/tool.go:3",
+			"first-party code imports github.com/third/tool",
+			"main.go:3",
+			"reachability through github.com/third/tool must be shown or excluded",
+		} {
+			if !strings.Contains(got.Reason, want) {
+				t.Fatalf("reason = %q, want mention of %q", got.Reason, want)
+			}
+		}
+	})
 
-	// Without a first-party import of the third party, the dependency is not
-	// a reachability path and the measured absence stands.
-	got = verify(t, newRepo(t, false))
-	if got.Status != StatusVerified {
-		t.Fatalf("absence without first-party use = %s (%q), want VERIFIED", got.Status, got.Reason)
-	}
+	t.Run("a first-party sibling prefix is not a dependency use", func(t *testing.T) {
+		repo := newRepo(t,
+			"package product\n\nimport \"github.com/third/toolkit\"\n",
+			"`github.com/moby/spdystream`")
+		got := verify(t, repo)
+		if got.Status != StatusVerified {
+			t.Fatalf("sibling import = %s (%q), want the measured absence to stand", got.Status, got.Reason)
+		}
+	})
+
+	t.Run("a vendor child import is not the advisory package", func(t *testing.T) {
+		repo := newRepo(t,
+			"package product\n\nimport \"github.com/third/tool\"\n",
+			"`github.com/moby/spdystream/stream`")
+		got := verify(t, repo)
+		if got.Status != StatusVerified {
+			t.Fatalf("vendor child import = %s (%q), want no refutation", got.Status, got.Reason)
+		}
+	})
+
+	t.Run("without a first-party use the absence stands", func(t *testing.T) {
+		repo := newRepo(t, "package product\n", "`github.com/moby/spdystream`")
+		got := verify(t, repo)
+		if got.Status != StatusVerified {
+			t.Fatalf("absence without first-party use = %s (%q), want VERIFIED", got.Status, got.Reason)
+		}
+	})
+
+	t.Run("an incomplete vendor scan refutes nothing", func(t *testing.T) {
+		repo := newRepo(t,
+			"package product\n\nimport \"github.com/third/tool\"\n",
+			"`github.com/moby/spdystream`")
+		writeLeanTriageFile(t, repo, "vendor/github.com/third/tool/pad.go",
+			strings.Repeat("// pad\n", scanMaxFileBytes/7+10))
+		got := verify(t, repo)
+		if got.Status != StatusUnverified ||
+			!strings.Contains(got.Reason, "third-party guard incomplete: 1 files skipped") {
+			t.Fatalf("incomplete vendor scan = %s (%q), want UNVERIFIED", got.Status, got.Reason)
+		}
+	})
 }
 
 func TestVerifyClaimsTransitiveImportSupportGate(t *testing.T) {
@@ -438,15 +588,32 @@ var _ = spdystream.NewStream
 	if len(got) != len(claims) {
 		t.Fatalf("claims = %d", len(got))
 	}
-	for _, i := range []int{0, 1} {
+	// Wrong citations recover from the shared map: the vendor search of the
+	// advisory path and the first-party search of the dependency both measure
+	// the claim; the lowest id wins.
+	for _, i := range []int{0, 1, 2, 3} {
 		if got[i].Status != StatusVerified {
 			t.Fatalf("%s = %s (%q), want VERIFIED", got[i].ID, got[i].Status, got[i].Reason)
 		}
 	}
 	for _, i := range []int{2, 3} {
-		if got[i].Status != StatusUnverified || got[i].Reason != "no cited observation supports this check" {
-			t.Fatalf("%s = %s (%q), want unsupported", got[i].ID, got[i].Status, got[i].Reason)
+		if len(got[i].Observations) != 1 || got[i].Observations[0] != "subject-match" {
+			t.Fatalf("%s observations = %v, want the lowest supporting id", got[i].ID, got[i].Observations)
 		}
+	}
+
+	// A claim whose subject and advisory have no supporting observation stays
+	// unsupported: recitation never invents evidence.
+	none := VerifyClaims(ctx, env, []Claim{{
+		ID: "no support", Role: RoleDecisive, Check: CheckTransitiveImport,
+		Subject: "github.com/other/tool", Observations: []string{"wrong-scope"},
+	}}, map[string]Observation{
+		"wrong-kind":  obs["wrong-kind"],
+		"wrong-scope": obs["wrong-scope"],
+	})
+	if len(none) != 1 || none[0].Status != StatusUnverified ||
+		none[0].Reason != "no cited observation supports this check" {
+		t.Fatalf("unsupported transitive claim = %+v", none)
 	}
 }
 
@@ -552,13 +719,20 @@ func TestVerifyClaimsFixedCodeSupportGate(t *testing.T) {
 	claims := []Claim{
 		{ID: "c1", Role: RoleDecisive, Check: CheckFixedCodePresent, Subject: modPath, Observations: []string{"obs-1"}},
 		{ID: "c2", Role: RoleDecisive, Check: CheckFixedCodePresent, Subject: modPath, Observations: []string{"obs-2"}},
+		{ID: "c3", Role: RoleDecisive, Check: CheckFixedCodePresent, Subject: "example.com/absent", Observations: []string{"obs-2"}},
 	}
 	got := VerifyClaims(ctx, env, claims, obs)
 	if got[0].Status != StatusVerified {
 		t.Fatalf("claim with a matching fixcheck = %s (%q), want VERIFIED", got[0].Status, got[0].Reason)
 	}
-	if got[1].Status != StatusUnverified || got[1].Reason != "no cited observation supports this check" {
-		t.Fatalf("claim with another module's fixcheck = %s (%q), want the support-gate rejection", got[1].Status, got[1].Reason)
+	// Another module's fixcheck still replays and the shared map holds the
+	// matching one, so the citation is corrected rather than the claim faked.
+	if got[1].Status != StatusVerified || len(got[1].Observations) != 1 || got[1].Observations[0] != "obs-1" {
+		t.Fatalf("claim with another module's fixcheck = %+v, want recitation to obs-1", got[1])
+	}
+	// Nothing measures a module the observations do not cover.
+	if got[2].Status != StatusUnverified || got[2].Reason != "no cited observation supports this check" {
+		t.Fatalf("claim without any fixcheck = %s (%q), want the support-gate rejection", got[2].Status, got[2].Reason)
 	}
 }
 
@@ -593,12 +767,27 @@ func TestVerifyClaimsSupportGate(t *testing.T) {
 		{ID: "quote cited a search", Role: RoleDecisive, Check: CheckQuote, Subject: "main.go", Quote: "func ServeAgent", Observations: []string{"obs-1"}},
 		{ID: "supported module", Role: RoleDecisive, Check: CheckModuleVersion, Subject: "example.com/vulnlib", Want: "v1.0.0", Observations: []string{"obs-4"}},
 		{ID: "module cited a read", Role: RoleDecisive, Check: CheckModuleVersion, Subject: "example.com/vulnlib", Want: "v1.0.0", Observations: []string{"obs-5"}},
+		{ID: "quote no observation holds", Role: RoleDecisive, Check: CheckQuote, Subject: "main.go", Quote: "not in any measured excerpt", Observations: []string{"obs-1"}},
 	}
 	got := VerifyClaims(ctx, env, claims, obs)
 	if len(got) != len(claims) {
 		t.Fatalf("claims = %d, want %d", len(got), len(claims))
 	}
-	for _, i := range []int{0, 1, 2, 4, 6, 8} {
+	// A replayable but mismatched citation recovers from the same map.
+	for _, i := range []int{0, 1, 2} {
+		if got[i].Status != StatusVerified || len(got[i].Observations) != 1 || got[i].Observations[0] != "obs-1" {
+			t.Fatalf("%s = %+v, want recitation to the supporting search", got[i].ID, got[i])
+		}
+	}
+	if got[6].Status != StatusVerified || got[6].Observations[0] != "obs-5" {
+		t.Fatalf("%s = %+v, want recitation to the read observation", got[6].ID, got[6])
+	}
+	if got[8].Status != StatusVerified || got[8].Observations[0] != "obs-4" {
+		t.Fatalf("%s = %+v, want recitation to the modules observation", got[8].ID, got[8])
+	}
+	// Genuine gaps stay unsupported: no observation measures the symbol, and
+	// no read result contains the quoted text.
+	for _, i := range []int{4, 9} {
 		if got[i].Status != StatusUnverified {
 			t.Fatalf("%s status = %s, want UNVERIFIED", got[i].ID, got[i].Status)
 		}
@@ -614,4 +803,227 @@ func TestVerifyClaimsSupportGate(t *testing.T) {
 	if !strings.Contains(got[5].Reason, "main.go") {
 		t.Fatalf("quote reason = %q", got[5].Reason)
 	}
+}
+
+// TestVerifyClaimsRecitation pins Q2's recovery rule: a citation that replays
+// but does not measure the claim is replaced by the lowest-id observation that
+// does and replays. A broken original citation never recovers, and a quoted
+// subject supports only the search and symbols spellings.
+func TestVerifyClaimsRecitation(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	env := Env{Repo: repo}
+	ctx := context.Background()
+	record := func(kind ObservationKind, args map[string]any) Observation {
+		t.Helper()
+		result, hash, err := ExecuteObservation(ctx, env, kind, args)
+		if err != nil {
+			t.Fatalf("ExecuteObservation(%s): %v", kind, err)
+		}
+		return Observation{Kind: kind, Args: args, Result: result, Hash: hash}
+	}
+	search := func(subject, scope string) Observation {
+		return record(KindSearch, map[string]any{"subject": subject, "scope": scope})
+	}
+	withID := func(o Observation, id string) Observation {
+		o.ID = id
+		return o
+	}
+	broken := func(o Observation, id string) Observation {
+		o = withID(o, id)
+		last := o.Hash[len(o.Hash)-1]
+		replacement := byte('0')
+		if last == '0' {
+			replacement = '1'
+		}
+		o.Hash = o.Hash[:len(o.Hash)-1] + string(replacement)
+		return o
+	}
+
+	serveAgent := search("ServeAgent", "first_party")
+	run := search("Run", "first_party")
+	other := search("OtherSymbol", "first_party")
+	quotedSearch := search(`"example.com/vulnlib"`, "first_party")
+	quotedSymbols := record(KindSymbols, map[string]any{"subject": `"ServeAgent"`, "scope": "first_party"})
+	obs := map[string]Observation{
+		"obs-1": broken(serveAgent, "obs-1"),
+		"obs-2": withID(run, "obs-2"),
+		"obs-3": withID(serveAgent, "obs-3"),
+		"obs-4": withID(other, "obs-4"),
+		"obs-5": withID(serveAgent, "obs-5"),
+		"obs-6": withID(quotedSymbols, "obs-6"),
+		"obs-7": withID(quotedSearch, "obs-7"),
+		"obs-9": broken(run, "obs-9"),
+	}
+	claims := []Claim{
+		{ID: "wrong but replayable", Role: RoleDecisive, Check: CheckOccurrence,
+			Subject: "Run", Scope: ScopeFirstParty, Observations: []string{"obs-4"}},
+		{ID: "empty citations", Role: RoleDecisive, Check: CheckOccurrence,
+			Subject: "Run", Scope: ScopeFirstParty},
+		{ID: "two eligible ids", Role: RoleDecisive, Check: CheckOccurrence,
+			Subject: "ServeAgent", Scope: ScopeFirstParty, Observations: []string{"obs-4"}},
+		{ID: "quoted search subject", Role: RoleDecisive, Check: CheckOccurrence,
+			Subject: "example.com/vulnlib", Scope: ScopeFirstParty, Observations: []string{"obs-7"}},
+		{ID: "quoted symbols subject", Role: RoleDecisive, Check: CheckSymbolPresent,
+			Subject: "ServeAgent", Scope: ScopeFirstParty, Observations: []string{"obs-6"}},
+		{ID: "no support", Role: RoleDecisive, Check: CheckOccurrence,
+			Subject: "MissingSymbol", Scope: ScopeFirstParty, Observations: []string{"obs-4"}},
+		{ID: "broken original", Role: RoleDecisive, Check: CheckOccurrence,
+			Subject: "Run", Scope: ScopeFirstParty, Observations: []string{"obs-9"}},
+	}
+	got := VerifyClaims(ctx, env, claims, obs)
+	if len(got) != len(claims) {
+		t.Fatalf("claims = %d, want %d", len(got), len(claims))
+	}
+
+	for _, tc := range []struct {
+		index int
+		id    string
+	}{
+		{0, "obs-2"},
+		{1, "obs-2"},
+		{2, "obs-3"}, // obs-1 is lower but its hash does not replay
+	} {
+		if got[tc.index].Status != StatusVerified {
+			t.Fatalf("%s = %s (%q), want VERIFIED after recitation",
+				got[tc.index].ID, got[tc.index].Status, got[tc.index].Reason)
+		}
+		if len(got[tc.index].Observations) != 1 || got[tc.index].Observations[0] != tc.id {
+			t.Fatalf("%s observations = %v, want [%s]",
+				got[tc.index].ID, got[tc.index].Observations, tc.id)
+		}
+	}
+
+	// A quoted spelling is accepted for a search subject and a symbols
+	// subject; the claim itself is still measured by CheckClaim.
+	if got[3].Status != StatusVerified {
+		t.Fatalf("%s = %s (%q), want VERIFIED", got[3].ID, got[3].Status, got[3].Reason)
+	}
+	if len(got[3].Observations) != 1 || got[3].Observations[0] != "obs-7" {
+		t.Fatalf("%s observations = %v, want the cited quoted search", got[3].ID, got[3].Observations)
+	}
+	if got[4].Status != StatusVerified {
+		t.Fatalf("%s = %s (%q), want VERIFIED", got[4].ID, got[4].Status, got[4].Reason)
+	}
+	if len(got[4].Observations) != 1 || got[4].Observations[0] != "obs-6" {
+		t.Fatalf("%s observations = %v, want the cited quoted symbols", got[4].ID, got[4].Observations)
+	}
+
+	if got[5].Status != StatusUnverified || got[5].Reason != "no cited observation supports this check" {
+		t.Fatalf("%s = %+v, want the support-gate rejection", got[5].ID, got[5])
+	}
+	if len(got[5].Observations) != 1 || got[5].Observations[0] != "obs-4" {
+		t.Fatalf("%s citations changed without support: %v", got[5].ID, got[5].Observations)
+	}
+
+	// A broken original citation fails the claim before any re-citation, even
+	// though obs-2 supports it.
+	if got[6].Status != StatusUnverified || got[6].Reason != "observation does not replay" {
+		t.Fatalf("%s = %+v, want the replay failure", got[6].ID, got[6])
+	}
+	if len(got[6].Observations) != 1 || got[6].Observations[0] != "obs-9" {
+		t.Fatalf("%s citations changed after a failed replay: %v", got[6].ID, got[6].Observations)
+	}
+
+	if claims[0].Observations[0] != "obs-4" || claims[2].Observations[0] != "obs-4" {
+		t.Fatalf("VerifyClaims mutated its input: %+v", claims)
+	}
+}
+
+func TestVerifyReleaseCheckSupport(t *testing.T) {
+	const alphaMod = "example.com/alpha"
+	const betaMod = "example.com/beta"
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+
+require (
+	example.com/alpha v1.0.0
+	example.com/beta v1.0.0
+)
+`)
+	writeLeanTriageFile(t, repo, "vendor/modules.txt", `# example.com/alpha v1.0.0
+## explicit; go 1.22
+example.com/alpha
+# example.com/beta v1.0.0
+## explicit; go 1.22
+example.com/beta
+`)
+	alphaBody := "package alpha\n\nfunc Same() {}\n"
+	betaBody := "package beta\n\nfunc Same() {}\n"
+	writeLeanTriageFile(t, repo, "vendor/example.com/alpha/lib.go", alphaBody)
+	writeLeanTriageFile(t, repo, "vendor/example.com/beta/lib.go", betaBody)
+	alphaRelease := t.TempDir()
+	writeLeanTriageFile(t, alphaRelease, "lib.go", alphaBody)
+	betaRelease := t.TempDir()
+	writeLeanTriageFile(t, betaRelease, "lib.go", "package beta\n\nfunc Changed() {}\n")
+	sources := &ModuleSources{ReleaseDirs: map[string]string{
+		alphaMod + "@v1.0.0": alphaRelease,
+		betaMod + "@v1.0.0":  betaRelease,
+	}}
+	adv := &Advisory{Affected: []AffectedPackage{
+		{Ecosystem: "Go", Package: alphaMod, ImportPaths: []string{alphaMod}, Intervals: []VersionInterval{{Introduced: "0", Fixed: "v1.2.0"}}},
+		{Ecosystem: "Go", Package: betaMod, ImportPaths: []string{betaMod}, Intervals: []VersionInterval{{Introduced: "0", Fixed: "v1.2.0"}}},
+	}}
+	env := Env{Repo: repo, Sources: sources, Advisory: adv}
+	ctx := context.Background()
+	record := func(kind ObservationKind, args map[string]any) Observation {
+		t.Helper()
+		result, hash, err := ExecuteObservation(ctx, env, kind, args)
+		if err != nil {
+			t.Fatalf("ExecuteObservation(%s): %v", kind, err)
+		}
+		return Observation{Kind: kind, Args: args, Result: result, Hash: hash}
+	}
+	obs := map[string]Observation{
+		"obs-1": record(KindReleaseCheck, map[string]any{"module": alphaMod}),
+		"obs-2": record(KindReleaseCheck, map[string]any{"module": betaMod}),
+		"obs-3": record(KindFixCheck, map[string]any{"module": alphaMod}),
+		"obs-4": record(KindFixCheck, map[string]any{"module": "example.com/absent"}),
+	}
+	claims := []Claim{
+		{ID: "c1", Role: RoleDecisive, Check: CheckReleaseCodeMatches, Subject: alphaMod, Observations: []string{"obs-1"}},
+		{ID: "c2", Role: RoleDecisive, Check: CheckReleaseCodeMatches, Subject: alphaMod, Observations: []string{"obs-2"}},
+		{ID: "c3", Role: RoleDecisive, Check: CheckReleaseCodeMatches, Subject: alphaMod, Observations: []string{"obs-3"}},
+		{ID: "c4", Role: RoleDecisive, Check: CheckReleaseCodeMatches, Subject: "example.com/absent", Observations: []string{"obs-4"}},
+	}
+	got := VerifyClaims(ctx, env, claims, obs)
+	if got[0].Status != StatusVerified {
+		t.Fatalf("claim with a matching releasecheck = %s (%q), want VERIFIED", got[0].Status, got[0].Reason)
+	}
+	// Another module's releasecheck replays but measures the wrong module; the
+	// shared map holds the matching one, so the citation is corrected rather
+	// than the claim faked.
+	if got[1].Status != StatusVerified || len(got[1].Observations) != 1 || got[1].Observations[0] != "obs-1" {
+		t.Fatalf("claim citing another module's releasecheck = %+v, want recitation to obs-1", got[1])
+	}
+	// A fixcheck for the same module is a different measurement: only the
+	// releasecheck supplies support.
+	if got[2].Status != StatusVerified || got[2].Observations[0] != "obs-1" {
+		t.Fatalf("claim citing the module's fixcheck = %+v, want recitation to obs-1", got[2])
+	}
+	if got[3].Status != StatusUnverified || got[3].Reason != "no cited observation supports this check" {
+		t.Fatalf("claim without any releasecheck = %s (%q), want the support-gate rejection", got[3].Status, got[3].Reason)
+	}
+
+	// With only another module's releasecheck in the map there is nothing to
+	// re-cite, so the claim stays unsupported.
+	onlyAlpha := map[string]Observation{"obs-1": obs["obs-1"]}
+	wrong := VerifyClaims(ctx, env, []Claim{
+		{ID: "c5", Role: RoleDecisive, Check: CheckReleaseCodeMatches, Subject: betaMod, Observations: []string{"obs-1"}},
+	}, onlyAlpha)
+	if wrong[0].Status != StatusUnverified || wrong[0].Reason != "no cited observation supports this check" {
+		t.Fatalf("wrong-module-only citation = %s (%q), want the support-gate rejection", wrong[0].Status, wrong[0].Reason)
+	}
+
+	// Once the snapshot changes, the recorded measurement no longer replays:
+	// the claim fails on the citation, never on a re-measured match.
+	writeLeanTriageFile(t, repo, "vendor/example.com/alpha/lib.go", "package alpha\n\nfunc Patched() {}\n")
+	changed := VerifyClaims(ctx, env, []Claim{
+		{ID: "c6", Role: RoleDecisive, Check: CheckReleaseCodeMatches, Subject: alphaMod, Observations: []string{"obs-1"}},
+	}, obs)
+	if changed[0].Status != StatusUnverified || changed[0].Reason != "observation does not replay" {
+		t.Fatalf("changed snapshot = %s (%q), want a failed replay", changed[0].Status, changed[0].Reason)
+	}
+	writeLeanTriageFile(t, repo, "vendor/example.com/alpha/lib.go", alphaBody)
 }

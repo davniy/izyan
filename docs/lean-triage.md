@@ -170,7 +170,11 @@ An import path with an `internal` or `plugin` segment cannot be imported by a
 product, so its absence proves nothing; importability is checked before any
 binding. A relative sub-package name is accepted for an absence only: when the
 shorter string never occurs, the full path cannot occur either. A dotted name
-without a slash is a symbol and never stands in for an import path.
+without a slash is a symbol and never stands in for an import path. Every
+advisory-name comparison strips one pair of surrounding double quotes or
+backticks (and trims), so a subject claimed in its quoted import spelling binds
+the same path; a precise entry still admits only its exact package and import
+paths, so a quoted child path is rejected.
 
 The CVE's OSV record can list `related` advisories; their Go affected entries are
 merged into the advisory (each entry keeps its `Source`), because a CVE often
@@ -179,8 +183,8 @@ covers more Go modules than the primary record names.
 | Category | Required verified claims (any role) |
 |---|---|
 | `vulnerable` | `module_version` of an advisory module when the advisory names Go packages, with no verified `fixed_code_present` for that module, **and** one of: an `occurrence`/`symbol_present` of an advisory symbol in `first_party` (counted only in files importing an advisory import path); `symbol_live` inside the dependency plus an `occurrence` in `first_party` of an importable advisory import path; `transitive_import` plus the `occurrence` in `first_party` of that same dependency; or `generated_code(D)` plus `transitive_import(D)`, the `occurrence` in `first_party` of `D`, and an affected `module_version` of the module that owns the matched generator package — when a decisive `generated_code` is offered, an incomplete or mismatched quartet is rejected instead of falling back to the transitive form. A verified `govulncheck_reachable` corroborates and is listed in `Basis`; a verified `govulncheck_unreachable` (with no reachable) rejects. Rejected with `the installed release of <modules> is outside the advisory's affected ranges` when every verified `module_version` claim for an advisory module has `version_status=not_affected` and an empty `replaced_by`; an unknown, affected or replaced applicable claim prevents only that veto and does not prove vulnerable |
-| `code_not_present` | either `absence` of an advisory import/package path over `all_go`/`vendor`/`repo` plus `module_version` absent or `symbol_absent` over the same broad scope; or `fixed_code_present` plus `module_version` for that module — the installed pseudo-version already carries the fix; or the *release not affected* form: a verified present `module_version` for an advisory module with `version_status=not_affected` and empty `replaced_by`, plus a verified `release_code_matches` for that same module when the snapshot is vendored, plus a verified `symbol_absent` over `first_party` for every symbol the advisory lists for the module's packages, or — when it lists none — a verified `absence` over `first_party` of every advisory import path of that module (the package path when an entry lists none). Basis `module_version:not_affected`. Each listed symbol or path needs its own claim; a parent, sibling or empty set never satisfies the form |
-| `code_not_reachable` | `govulncheck_unreachable` **or** one of: on a **vendored** snapshot, `absence` of every advisory package path and import path over `all_go` (nothing in the build closure imports any of them; a subset, parent or shorthand is rejected with the missing paths named); `absence` of an importable advisory import path over `first_party`/`all_go` plus `absence`/`symbol_absent` of an advisory symbol over `first_party`; `symbol_not_live` over `all_go` plus `absence`/`symbol_absent` of that symbol over `first_party`. Rejected when a verified `govulncheck_reachable` exists and the advisory names the vulnerable symbols: a package-level record makes govulncheck count every function of the module, so its trace says nothing about the bug and does not veto |
+| `code_not_present` | either `absence` of an advisory import/package path over `all_go`/`vendor`/`repo` plus `module_version` absent or `symbol_absent` over the same broad scope; or `fixed_code_present` plus `module_version` for that module — the installed pseudo-version already carries the fix; or the *release not affected* form: a verified present `module_version` for an advisory module with `version_status=not_affected` and empty `replaced_by`, plus a verified `release_code_matches` for that same module when the snapshot is vendored, plus, unless that release match verifies, a verified `symbol_absent` over `first_party` for every symbol the advisory lists for the module's packages, or — when it lists none — a verified `absence` over `first_party` of every advisory import path of that module (the package path when an entry lists none). A verified release match on a vendored snapshot is the code proof and waives the first-party absence. Basis `module_version:not_affected`. Each listed symbol or path needs its own claim; a parent, sibling or empty set never satisfies the form |
+| `code_not_reachable` | `govulncheck_unreachable` **or** one of: on any measured module graph, `absence` of every advisory package path and import path over `all_go` (nothing in the scanned closure imports any of them; a subset, parent or shorthand is rejected with the missing paths named; on an unvendored checkout the scan covers the checkout only and the basis records ` (checkout only)`); `absence` of an importable advisory import path over `first_party`/`all_go` plus `absence`/`symbol_absent` of an advisory symbol over `first_party`; `symbol_not_live` over `all_go` plus `absence`/`symbol_absent` of that symbol over `first_party`. Rejected when a verified `govulncheck_reachable` exists and the advisory names the vulnerable symbols: a package-level record makes govulncheck count every function of the module, so its trace says nothing about the bug and does not veto |
 | `requires_configuration`, `requires_dependency`, `requires_environment` | a verified decisive quote of the blocking condition or control from a first-party or non-vendor, non-test file plus `occurrence`/`symbol_present` of advisory-named code, or `transitive_import` plus the first-party use of that dependency. The model judges whether the quoted condition actually blocks the exploit. The runtime annotates whether it matches the narrow opt-in flag gate (literal `Bool`/`BoolP` false-default registration or `GetBool` of the same literal key in a depth-zero reaching `if`) as `gate_verified`; the annotation is reported and never read by the policy. |
 | `compiler_protected`, `runtime_protected`, `perimeter_protected`, `mitigating_control_protected` | a verified `quote` of the control from a first-party or non-vendor, non-test file plus `occurrence`/`symbol_present` of advisory-named code, or `transitive_import` plus the first-party use of that dependency |
 | `false_positive` | `quote` from a first-party file |
@@ -195,10 +199,13 @@ decisive counters count only decisive claims.
 The *release not affected* form is a complete-coverage rule: every advisory Go
 module must be an unreplaced selected module whose installed release
 `ClassifyVersion` reports `not_affected`, with `module_version` at the installed
-version, a `release_code_matches` when vendored, and first-party absence of every
-listed symbol (or of every listed import path, using the package when an entry
-lists none). A single affected, unknown, unresolved or replaced module leaves
-the set uncovered. After the answer's own verification — including repair,
+version, a `release_code_matches` when vendored, and — unless that release match
+verifies — first-party absence of every listed symbol (or of every listed import
+path, using the package when an entry lists none). A verified release match on a
+vendored snapshot is the code proof and waives the first-party absence; on an
+unvendored snapshot, or without a verified match, the absence stays required. A
+single affected, unknown, unresolved or replaced module leaves the set
+uncovered. After the answer's own verification — including repair,
 call-graph continuation and fallbacks — the runtime synthesizes the missing
 measurements, verifies them, and replaces the category with `code_not_present`
 when the whole set is covered, no verified `govulncheck_reachable` exists, and no
@@ -210,8 +217,11 @@ entry with ` (supporting claims)` when the form rests on supporting evidence.
 No basis is ever prepended to a verdict another form carried, and a
 model-authored complete release proof keeps exactly its original claims. A
 partial proof publishes nothing and adds one open question naming the uncovered
-modules or paths. An advisory path that resolves to no selected module stays an
-uncovered obligation even when a sibling path in the same entry resolves.
+modules or paths; when no module qualified, the open question names the first
+unmet requirement per module (`module_version`, `release_code_matches`,
+`symbol_absent` or `absence`). An advisory path that resolves to no selected
+module stays an uncovered obligation even when a sibling path in the same entry
+resolves.
 
 A measured build selection is a precondition of the release form for both the
 model-authored and the runtime proof. The module loader reads
@@ -224,14 +234,15 @@ release proof therefore fails on the same evidence, and the runtime closure is
 skipped with an open question saying why.
 A known limit of the quoted-form absence: `CheckAbsence` counts the canonical
 quoted import spelling, so an escaped spelling in an interpreted string can
-evade it. Runtime form (a) is restricted to vendored snapshots for the related
-reason that an unvendored `all_go` scan covers only the checkout, not selected
-dependency source.
-The release-not-affected form is not subject to that version-only veto: its
-complete measurement contains a first-party code fact (every listed symbol or
-advisory import path absent), and a vendored snapshot additionally proves the
-installed release is the published one. A version without that code evidence
-still fails. A nil module graph is not "known unvendored": the form never fires
+evade it. Runtime form (a) is admissible on any measured module graph; on an
+unvendored checkout the `all_go` scan covers only the checkout, not selected
+dependency source, and the basis entry records ` (checkout only)`. A nil graph
+rejects the form.
+The release-not-affected form is not subject to that version-only veto: it
+pairs the version with a code fact — a verified byte-identical release on a
+vendored snapshot, or, without that match, first-party absence of every listed
+symbol or advisory import path. A version without that code evidence still
+fails. A nil module graph is not "known unvendored": the form never fires
 without the measured graph.
 The verifier refutes a first-party import absence — decisive or supporting —
 when a vendored third-party package imports the vulnerable package and
@@ -720,6 +731,8 @@ repeat and DeepSeek-V4.1-Flash), one pass each:
 | 24 | same binary, lazy scan, `--reasoning-effort low` | 26/30 | 23 | 0 | 3 | 4 | 0 | 6/7 | 17/23 | 32 min |
 | 25 | same binary, lazy scan, `--reasoning-effort none` | 15/30 | 14 | 0 | 1 | 15 | 0 | 2/7 | 12/23 | 24 min |
 | 26 | reaching sites, gate quote required, `generated_code`, closing rules (commit 4c72651); lazy scan, reasoning `low` | 23/30 | 20 | 0 | 3 | 7 | 0 | 7/7 | 14/23 | 36 min |
+| 27 | gate quote restored as the basis, narrow gate kept as an annotation (commit 176214f); lazy scan, reasoning `low` | 23/30 | 21 | 0 | 2 | 7 | 0 | 7/7 | 14/23 | 24 min |
+| 28 | + quoted subjects under the precise-entry rule, form (a) on unvendored checkouts with a suffix, fixed release closes without the generic-symbol veto (commit d36944a) | 25/30 | 22 | 0 | 3 | 5 | 0 | 7/7 | 15/23 | 25 min |
 
 Across runs 11 and 12 the primary model decided 22–23 cases and the second
 investigators 2 (DeepSeek: podman CVE-2023-48795 and one of helm CVE-2021-21334
@@ -830,6 +843,7 @@ Earlier arms on the same corpus (`eval/baselines/vexbench/`):
 | lean triage, quality round, lazy govulncheck (run 22) | 27/30 | 25 | **0** | 7/7 | 18/23 |
 | lean triage, quality round, scan off (run 23) | 25/30 | 21 | **0** | 6/7 | 15/23 |
 | lean triage, quality round, lazy govulncheck, reasoning `low` (run 24) | 26/30 | 23 | **0** | 6/7 | 17/23 |
+| lean triage, reaching sites, `generated_code`, closing rules, lazy govulncheck, reasoning `low` (run 28, final binary) | 25/30 | 22 | **0** | 7/7 | 15/23 |
 
 The separate Candidate Product B delivery (`VEX-TRIAGE-10.md`) recorded
 0/10 decided cases, 0/9 correct autonomous `REMEDIATE` or `CLOSE` actions,
@@ -904,7 +918,8 @@ investigations of runs 11–25 and a first run on 99 corporate tickets:
   answer's category; a release outside the affected ranges closes the case
   through runtime-synthesized claims unless a `go.work` file makes the build
   selection unmeasured; form (a) of `code_not_reachable` needs every advisory
-  path absent on a vendored snapshot; several advisory identifiers are tried
+  path absent on a measured graph, recording ` (checkout only)` on an
+  unvendored checkout; several advisory identifiers are tried
   in order; the call-graph exclusion for a `plugin/` path needs a generator in
   the package's source; the third-party guard covers every admitted spelling
   of an advisory package; `Bound` is runtime-only; a child path stands for an
@@ -917,6 +932,30 @@ investigator — and go-zero CVE-2022-32149 closed through import absence; the
 requirement turned gitleaks CVE-2025-22871 and cilium CVE-2026-35469 at
 43bff35, both correctly closed before through a quote, into UNKNOWN. That
 trade was reversed in commit 176214f: the gate became an annotation. cilium
-CVE-2026-33186 stayed a false positive — the model answered `vulnerable` on a
-symbol occurrence although the reaching sites and the prerequisite searches
-were in its prompt. The runs on the final binary are recorded below.
+CVE-2026-33186 stayed a false positive in that run — the model answered
+`vulnerable` on a symbol occurrence although the reaching sites and the
+prerequisite searches were in its prompt — and closed correctly through a
+quote in runs 27 and 28. Run 27 also lost helm's two module-level cases and a
+rancher case to two over-tight rules (the quoted subject under the
+precise-entry rule, form (a) limited to vendored snapshots); both were
+corrected and run 28, the final binary, sits in the band of runs 22–28:
+23–27 decided, 20–25 correct, 2–3 false positives, 0 false-safe, 24–36
+minutes. k8s CVE-2021-3121 is decided in every run since the `generated_code`
+form exists. Across the band the model still flips cilium CVE-2026-35469 at
+43bff35, istio CVE-2023-48795 and gitleaks CVE-2025-22871 between a correct
+closure and UNKNOWN; one run moves two or three cases either way.
+
+A corporate set of 99 tickets on two Go components (33 the human triage
+marked exploitable, 66 not) was run against those decisions before and after
+this round. Before: 83 decided, 73 agreeing, 16 undecided, 9 failed on a CVE
+that OSV does not know. On the final binary: 94 decided, 84 agreeing, 5
+undecided, 0 failed, 48 minutes. The four disagreements in the exploitable
+direction are tickets the human closed by upgrading the library — three of
+the mapped snapshots already carry the fixed release; in the fourth the
+vulnerable propagator is not instantiated. The six in the other direction are
+trust-boundary decisions the ticket records (an administrator-controlled
+broker address, configuration-only XPath expressions), a TLS minimum version
+set in the product that the model did not quote, and one advisory whose
+package the tool attributed to the standard library. Corporate identifiers
+and paths stay out of this repository; the artifacts live next to the VEX
+runs.

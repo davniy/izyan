@@ -37,6 +37,14 @@ func VerifyClaims(ctx context.Context, env Env, claims []Claim, obs map[string]O
 		// Gate classifications are measurements of this replay too; the
 		// category-aware verifier sets them after CheckClaim has run.
 		clearDerivedClaimAnnotations(&c)
+		// A quoted subject is the source spelling of the same path or
+		// identifier. Normalise it before the citation gate and the predicate,
+		// so either spelling cites the same observation and an imported path
+		// is never mistaken for an absent one.
+		switch c.Check {
+		case CheckAbsence, CheckOccurrence, CheckSymbolAbsent, CheckSymbolPresent:
+			c.Subject = normalizeSubject(c.Subject)
+		}
 		// No measured scan is a property of the case, not a failed citation:
 		// the graph claim is UNVERIFIED for the reason the model and the report
 		// both need, before the generic replay/support errors can mask it.
@@ -606,7 +614,7 @@ func guardPackagePathsWithGraph(ctx context.Context, env Env, graph *ModuleGraph
 	if len(paths) == 0 {
 		return nil
 	}
-	subject := strings.TrimSpace(c.Subject)
+	subject := normalizeSubject(c.Subject)
 	if subject == "" {
 		return nil
 	}

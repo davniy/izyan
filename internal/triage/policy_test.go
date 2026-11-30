@@ -235,11 +235,11 @@ func TestPolicyTable(t *testing.T) {
 			accepted: true,
 		},
 		{
-			name:     "code not reachable all_go absence needs a vendored snapshot",
+			name:     "code not reachable all_go absence needs a measured graph",
 			category: CategoryCodeNotReachable,
 			claims:   []Claim{claimOn("i5", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib/agent")},
 			adv:      adv,
-			reason:   "needs a vendored snapshot",
+			reason:   "needs a measured module graph",
 		},
 		{
 			name:     "code not reachable import absent from first_party alone",
@@ -409,6 +409,14 @@ func TestDecideAdvisoryBinding(t *testing.T) {
 	}
 	if got := decide(CategoryCodeNotPresent, bound, adv, nil); !got.Accepted {
 		t.Fatalf("bound absence should be accepted: %+v", got)
+	}
+
+	quotedUnbound := claimOn("c4", RoleDecisive, StatusVerified, CheckAbsence, ScopeVendor,
+		`"example.org/unrelated/pkg"`)
+	got = decide(CategoryCodeNotPresent, []Claim{quotedUnbound}, adv, nil)
+	wantQuoted := "c4: subject example.org/unrelated/pkg is not named by the advisory"
+	if !strings.Contains(strings.Join(got.Reasons, " "), wantQuoted) {
+		t.Fatalf("reasons=%v do not mention the normalized subject %q", got.Reasons, wantQuoted)
 	}
 
 	presence := claimOn("c3", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "ServeAgent")
@@ -1063,10 +1071,31 @@ func TestDecideCodeNotReachableAllGoImportAbsenceAlone(t *testing.T) {
 	}
 	got = decide(CategoryCodeNotReachable, complete, completeAdv, nil)
 	if got.Accepted {
-		t.Fatalf("the all_go form decided on an unvendored snapshot: %+v", got)
+		t.Fatalf("the all_go form decided without a measured graph: %+v", got)
 	}
-	if !strings.Contains(strings.Join(got.Reasons, " "), "needs a vendored snapshot") {
-		t.Fatalf("reasons = %v, want the unvendored form-a rejection", got.Reasons)
+	if !strings.Contains(strings.Join(got.Reasons, " "), "needs a measured module graph") {
+		t.Fatalf("reasons = %v, want the nil-graph form-a rejection", got.Reasons)
+	}
+
+	unvendored := &ModuleGraph{MainPath: "example.com/product", Source: "gomod"}
+	got = decide(CategoryCodeNotReachable, complete, completeAdv, unvendored)
+	if !got.Accepted {
+		t.Fatalf("every advisory path absent from all_go should decide on an unvendored checkout: %+v", got)
+	}
+	if !basisContains(got.Basis, "lexical:import_absence_all_go (checkout only)") {
+		t.Fatalf("basis = %v, want the checkout-only suffix", got.Basis)
+	}
+	supporting := []Claim{
+		{ID: "c1", Role: RoleSupporting, Status: StatusVerified, Check: CheckAbsence, Subject: "example.com/vulnlib", Scope: ScopeAllGo},
+		{ID: "c2", Role: RoleSupporting, Status: StatusVerified, Check: CheckAbsence, Subject: "example.com/vulnlib/agent", Scope: ScopeAllGo},
+		{ID: "c3", Role: RoleSupporting, Status: StatusVerified, Check: CheckAbsence, Subject: "example.com/vulnlib/client", Scope: ScopeAllGo},
+	}
+	got = decide(CategoryCodeNotReachable, supporting, completeAdv, unvendored)
+	if !got.Accepted {
+		t.Fatalf("a complete supporting checkout proof was rejected: %+v", got)
+	}
+	if !basisContains(got.Basis, "lexical:import_absence_all_go (checkout only; supporting claims)") {
+		t.Fatalf("basis = %v, want both suffixes joined", got.Basis)
 	}
 
 	firstParty := claimOn("c2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib/agent")
@@ -1321,6 +1350,47 @@ func TestDecideRelativeChildPathAbsenceBinding(t *testing.T) {
 	unrelated := claimOn("u1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "libnetwork/other")
 	if isImportSubject(unrelated, docker) {
 		t.Fatal("an unrelated relative path must not bind")
+	}
+}
+
+// A model may copy an import path in its quoted source spelling. The quoted
+// subject binds a precise entry's exact path, while a quoted child path stays
+// outside the entry's exact set.
+func TestDecideQuotedSubjectBinding(t *testing.T) {
+	adv := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     "github.com/containerd/containerd",
+		ImportPaths: []string{"github.com/containerd/containerd"},
+		Symbols:     []string{"New"},
+	}}}
+	symbol := claimOn("s1", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, "New")
+	quotedExact := claimOn("e1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty,
+		`"github.com/containerd/containerd"`)
+	got := decide(CategoryCodeNotReachable, []Claim{quotedExact, symbol}, adv, nil)
+	if !got.Accepted {
+		t.Fatalf("a quoted exact path was not admitted: %+v", got)
+	}
+	if !basisContains(got.Basis, "lexical:import_absence+symbol_absence") {
+		t.Fatalf("basis = %v, want the import-plus-symbol form", got.Basis)
+	}
+
+	quotedChild := claimOn("e2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty,
+		`"github.com/containerd/containerd/content"`)
+	got = decide(CategoryCodeNotReachable, []Claim{quotedChild, symbol}, adv, nil)
+	if got.Accepted {
+		t.Fatalf("a quoted child path was admitted by a precise entry: %+v", got)
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "is not named by the advisory") {
+		t.Fatalf("reasons = %v, want the unbound child diagnostic", got.Reasons)
+	}
+
+	// code_not_present compares the absence subject to the exact path set too.
+	allGoQuoted := claimOn("a1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo,
+		`"github.com/containerd/containerd"`)
+	allGoSymbol := claimOn("a2", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeAllGo, "New")
+	got = decide(CategoryCodeNotPresent, []Claim{allGoQuoted, allGoSymbol}, adv, nil)
+	if !got.Accepted {
+		t.Fatalf("code_not_present rejected a quoted exact path: %+v", got)
 	}
 }
 
@@ -1586,6 +1656,54 @@ func TestDecideReleaseNotAffected(t *testing.T) {
 		}
 		if !basisContains(got.Basis, "module_version:not_affected") {
 			t.Fatalf("basis = %v, want module_version:not_affected", got.Basis)
+		}
+	})
+
+	t.Run("vendored identical release needs no first-party symbol absence", func(t *testing.T) {
+		release := claimOn("r1", RoleDecisive, StatusVerified, CheckReleaseCodeMatches, "", "example.com/vulnlib")
+		// A first-party declaration refutes a symbol absence, but the verified
+		// release match is the code proof and the absence is not required.
+		declared := claimOn("s1", RoleSupporting, StatusRefuted, CheckSymbolAbsent, ScopeFirstParty, "Handler")
+		got := decide(CategoryCodeNotPresent, []Claim{
+			releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected),
+			release,
+			declared,
+		}, adv, releaseNotAffectedGraph(true))
+		if !got.Accepted {
+			t.Fatalf("a verified vendored release match still required symbol absence: %+v", got)
+		}
+		if !basisContains(got.Basis, "module_version:not_affected") {
+			t.Fatalf("basis = %v, want module_version:not_affected", got.Basis)
+		}
+	})
+
+	t.Run("vendored differing release does not close", func(t *testing.T) {
+		release := claimOn("r1", RoleSupporting, StatusRefuted, CheckReleaseCodeMatches, "", "example.com/vulnlib")
+		got := decide(CategoryCodeNotPresent, []Claim{
+			releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected),
+			releaseSymbolClaim("s1", "ServeAgent"),
+			releaseSymbolClaim("s2", "Handler"),
+			release,
+		}, adv, releaseNotAffectedGraph(true))
+		if got.Accepted {
+			t.Fatalf("a differing release with symbol absence was accepted: %+v", got)
+		}
+		if !strings.Contains(strings.Join(got.Reasons, " "), "code_not_present requires") {
+			t.Fatalf("missing unmet-form reason: %v", got.Reasons)
+		}
+	})
+
+	t.Run("unvendored present symbol does not close", func(t *testing.T) {
+		present := claimOn("p1", RoleDecisive, StatusVerified, CheckSymbolPresent, ScopeFirstParty, "New")
+		got := decide(CategoryCodeNotPresent, []Claim{
+			releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected),
+			present,
+		}, adv, releaseNotAffectedGraph(false))
+		if got.Accepted {
+			t.Fatalf("an unvendored present symbol was accepted: %+v", got)
+		}
+		if !strings.Contains(strings.Join(got.Reasons, " "), "code_not_present requires") {
+			t.Fatalf("missing unmet-form reason: %v", got.Reasons)
 		}
 	})
 

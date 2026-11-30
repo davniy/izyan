@@ -2710,6 +2710,24 @@ func claimForSubject(d *Decision, check CheckKind, subject string) *Claim {
 	return nil
 }
 
+// openQuestionNames reports whether one open question contains every wanted
+// fragment.
+func openQuestionNames(questions []string, wants ...string) bool {
+	for _, q := range questions {
+		matched := true
+		for _, want := range wants {
+			if !strings.Contains(q, want) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 // TestRunReleaseClosure covers the runtime release proof at the publication
 // boundary: the model may answer uncertain, code_not_reachable or an accepted
 // vulnerable, but a complete verified release proof replaces the category and
@@ -2793,6 +2811,40 @@ func TestRunReleaseClosure(t *testing.T) {
 		}
 		if claimForSubject(d, CheckReleaseCodeMatches, "example.com/vulnlib") != nil {
 			t.Fatal("a failed release measurement became evidence")
+		}
+		if !openQuestionNames(d.OpenQuestions, "release_code_matches") {
+			t.Fatalf("open questions = %v, want the failed release requirement named", d.OpenQuestions)
+		}
+	})
+
+	t.Run("vendored identical release closes over a first-party New declaration", func(t *testing.T) {
+		const body = "package vuln\n\nfunc Run(s string) {\n\t_ = s\n}\n"
+		repo := releaseClosureVendoredRepo(t, body)
+		writeLeanTriageFile(t, repo, "new.go", "package product\n\nfunc New() {}\n")
+		cacheDir := t.TempDir()
+		writeLeanTriageFile(t, cacheDir, "gomod/example.com/vulnlib@v1.3.0/vuln.go", body)
+		d := runReleaseClosure(t, repo, cacheDir, releaseClosureAdvisory("New"), uncertain, Config{})
+		if d.Category != CategoryCodeNotPresent || d.Verdict != VerdictNotAffected || !d.Policy.Accepted {
+			t.Fatalf("verdict/category/policy = %s/%s/%+v, want the vendored release proof", d.Verdict, d.Category, d.Policy)
+		}
+		if !basisContains(d.Policy.Basis, "module_version:not_affected") {
+			t.Fatalf("basis = %v, want module_version:not_affected", d.Policy.Basis)
+		}
+		release := claimForSubject(d, CheckReleaseCodeMatches, "example.com/vulnlib")
+		if release == nil || release.Status != StatusVerified {
+			t.Fatalf("runtime release_code_matches = %+v", release)
+		}
+	})
+
+	t.Run("unvendored present symbol stays open and names the requirement", func(t *testing.T) {
+		repo := releaseClosureRepo(t)
+		writeLeanTriageFile(t, repo, "new.go", "package product\n\nfunc New() {}\n")
+		d := runReleaseClosure(t, repo, t.TempDir(), releaseClosureAdvisory("New"), uncertain, Config{})
+		if d.Category != CategoryUncertain || d.Verdict != VerdictUnknown {
+			t.Fatalf("an unvendored present symbol closed: %s/%s", d.Verdict, d.Category)
+		}
+		if !openQuestionNames(d.OpenQuestions, "symbol_absent", "New", "example.com/vulnlib") {
+			t.Fatalf("open questions = %v, want the failed symbol requirement named", d.OpenQuestions)
 		}
 	})
 

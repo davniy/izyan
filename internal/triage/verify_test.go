@@ -511,6 +511,14 @@ func NewStream() {}
 		}
 	})
 
+	t.Run("a quoted exact subject reaches the guard", func(t *testing.T) {
+		repo := newRepo(t,
+			"package product\n\nimport \"github.com/third/tool\"\n",
+			"`github.com/moby/spdystream`")
+		got := verify(t, Env{Repo: repo, Advisory: adv}, `"github.com/moby/spdystream"`, false)
+		assertRefutedAt(t, got, "github.com/moby/spdystream")
+	})
+
 	t.Run("a precise entry does not admit the parent of a listed import", func(t *testing.T) {
 		repo := newRepo(t,
 			"package product\n\nimport \"github.com/third/tool\"\n",
@@ -1095,6 +1103,36 @@ func TestVerifyClaimsRecitation(t *testing.T) {
 
 	if claims[0].Observations[0] != "obs-4" || claims[2].Observations[0] != "obs-4" {
 		t.Fatalf("VerifyClaims mutated its input: %+v", claims)
+	}
+}
+
+func TestVerifyClaimsQuotedSubjectMeasuresBarePath(t *testing.T) {
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", "module example.com/product\n\ngo 1.22\n")
+	writeLeanTriageFile(t, repo, "main.go", "package product\n\nimport \"example.com/vulnlib\"\n")
+	env := Env{Repo: repo}
+	ctx := context.Background()
+	args := map[string]any{"subject": `"example.com/vulnlib"`, "scope": string(ScopeFirstParty)}
+	result, hash, err := ExecuteObservation(ctx, env, KindSearch, args)
+	if err != nil {
+		t.Fatalf("ExecuteObservation: %v", err)
+	}
+	obs := map[string]Observation{
+		"obs-1": {ID: "obs-1", Kind: KindSearch, Args: args, Result: result, Hash: hash},
+	}
+	claims := []Claim{{
+		ID: "c1", Role: RoleDecisive, Check: CheckAbsence,
+		Subject: `"example.com/vulnlib"`, Scope: ScopeFirstParty, Observations: []string{"obs-1"},
+	}}
+	got := VerifyClaims(ctx, env, claims, obs)[0]
+	if got.Status != StatusRefuted {
+		t.Fatalf("quoted absence of an imported path = %s (%q), want REFUTED", got.Status, got.Reason)
+	}
+	if got.Subject != "example.com/vulnlib" {
+		t.Fatalf("subject = %q, want the measured bare path", got.Subject)
+	}
+	if claims[0].Subject != `"example.com/vulnlib"` {
+		t.Fatalf("VerifyClaims mutated its input subject: %q", claims[0].Subject)
 	}
 }
 

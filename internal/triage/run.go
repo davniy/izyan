@@ -574,7 +574,7 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 	eligibleAnswer := dropUnstructuredPrerequisiteClaims(answer.Claims, adv)
 	var candidates []Claim
 	for _, module := range modules {
-		for _, req := range requirements[module] {
+		for _, req := range releaseRequiredProof(requirements[module], module, eligibleAnswer, env.Graph) {
 			if releaseRequirementMet(req, eligibleAnswer, env.Graph) {
 				continue
 			}
@@ -617,8 +617,26 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 	coverageEvidence := dropUnstructuredPrerequisiteClaims(evidence, adv)
 	covered, uncovered := releaseProofCoverage(requirements, coverageEvidence, env.Graph)
 	if len(covered) == 0 {
-		// Nothing about the advisory's release was established; the model's
-		// outcome stands without a release open question.
+		// A module with no requirements has no release proof to attempt:
+		// affected, replaced, unresolved or unclassifiable modules never
+		// reach the closure. Only a module whose release is outside its
+		// ranges and whose code proof can be formed makes it an attempt.
+		attempted := false
+		for _, required := range requirements {
+			if len(required) > 0 {
+				attempted = true
+				break
+			}
+		}
+		if !attempted {
+			return
+		}
+		// The closure was attempted and no module qualified. Name the first
+		// unmet requirement per module so a human sees why the fixed release
+		// did not close the case; the model's outcome stands.
+		answer.OpenQuestions = appendOpenQuestion(answer.OpenQuestions,
+			"release closure incomplete: no advisory module qualified: "+
+				strings.Join(releaseUnmetReasons(requirements, coverageEvidence, env.Graph), "; "))
 		return
 	}
 	if len(uncovered) > 0 {
@@ -646,7 +664,54 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 	answer.RuntimeObservations = citedRuntimeObservations(obs, evidence)
 	answer.Summary = "[runtime] every advisory module is installed at an unreplaced release " +
 		"outside the advisory's affected ranges (" + strings.Join(covered, ", ") +
-		") and the advisory code is absent from first-party code"
+		") and the advisory code is absent from first-party code or, on a vendored snapshot, byte-identical to the published release"
+}
+
+// releaseUnmetReasons names, per module, the first requirement the evidence
+// did not meet. A module whose requirements could not be formed (unresolved
+// advisory path, replaced module, release not outside every affected range)
+// names the release itself as unproven. Modules are listed in stable order.
+func releaseUnmetReasons(requirements map[string][]Claim, claims []Claim, graph *ModuleGraph) []string {
+	modules := make([]string, 0, len(requirements))
+	for module := range requirements {
+		modules = append(modules, module)
+	}
+	sort.Strings(modules)
+	var reasons []string
+	for _, module := range modules {
+		required := releaseRequiredProof(requirements[module], module, claims, graph)
+		if graph == nil || len(required) == 0 ||
+			strings.TrimSpace(graph.Replacements[module]) != "" {
+			reasons = append(reasons, fmt.Sprintf(
+				"%s: the installed release is not proven outside the advisory's affected ranges", module))
+			continue
+		}
+		for _, req := range required {
+			if releaseRequirementMet(req, claims, graph) {
+				continue
+			}
+			reasons = append(reasons, releaseRequirementFailure(module, req))
+			break
+		}
+	}
+	return reasons
+}
+
+// releaseRequirementFailure words the first unmet requirement of one module.
+func releaseRequirementFailure(module string, req Claim) string {
+	subject := normalizeSubject(req.Subject)
+	switch req.Check {
+	case CheckModuleVersion:
+		return fmt.Sprintf("%s: module_version at %s is not verified", module, strings.TrimSpace(req.Want))
+	case CheckReleaseCodeMatches:
+		return fmt.Sprintf("%s: release_code_matches is not verified", module)
+	case CheckSymbolAbsent:
+		return fmt.Sprintf("%s: symbol_absent %s over %s is not verified", module, subject, req.Scope)
+	case CheckAbsence:
+		return fmt.Sprintf("%s: absence %s over %s is not verified", module, subject, req.Scope)
+	default:
+		return fmt.Sprintf("%s: %s is not verified", module, req.Check)
+	}
 }
 
 // citedRuntimeObservations returns the runtime-synthesized observations the

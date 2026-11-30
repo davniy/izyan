@@ -157,7 +157,7 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 				unbound[i] = true
 				if isDecisive(c) {
 					res.Reasons = append(res.Reasons, fmt.Sprintf("%s: subject %s is not named by the advisory",
-						claimLabel(c, i), strings.TrimSpace(c.Subject)))
+						claimLabel(c, i), normalizeSubject(c.Subject)))
 				}
 			}
 		case CheckFixedCodePresent:
@@ -165,7 +165,7 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 				unbound[i] = true
 				if isDecisive(c) {
 					res.Reasons = append(res.Reasons, fmt.Sprintf("%s: subject %s is not a module that provides an advisory package",
-						claimLabel(c, i), strings.TrimSpace(c.Subject)))
+						claimLabel(c, i), normalizeSubject(c.Subject)))
 				}
 			}
 		}
@@ -213,14 +213,26 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 		}
 		return false
 	}
-	addBasis := func(name string, anyRole, decisive bool) {
+	addBasisWith := func(name string, anyRole, decisive bool, extra ...string) {
 		if !anyRole {
 			return
 		}
+		suffixes := make([]string, 0, len(extra)+1)
+		for _, suffix := range extra {
+			if suffix != "" {
+				suffixes = append(suffixes, suffix)
+			}
+		}
 		if !decisive {
-			name += " (supporting claims)"
+			suffixes = append(suffixes, "supporting claims")
+		}
+		if len(suffixes) > 0 {
+			name += " (" + strings.Join(suffixes, "; ") + ")"
 		}
 		basis = append(basis, name)
+	}
+	addBasis := func(name string, anyRole, decisive bool) {
+		addBasisWith(name, anyRole, decisive)
 	}
 	presence := func(c Claim) bool {
 		return c.Check == CheckOccurrence || c.Check == CheckSymbolPresent
@@ -482,10 +494,10 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 
 	case CategoryCodeNotPresent:
 		absenceOK := verifiedBound(func(c Claim) bool {
-			return c.Check == CheckAbsence && packageScope(c.Scope) && pkgPaths[strings.TrimSpace(c.Subject)]
+			return c.Check == CheckAbsence && packageScope(c.Scope) && pkgPaths[normalizeSubject(c.Subject)]
 		})
 		absenceOKDecisive := verifiedDecisiveBound(func(c Claim) bool {
-			return c.Check == CheckAbsence && packageScope(c.Scope) && pkgPaths[strings.TrimSpace(c.Subject)]
+			return c.Check == CheckAbsence && packageScope(c.Scope) && pkgPaths[normalizeSubject(c.Subject)]
 		})
 		moduleGone := verifiedModule(moduleAbsent)
 		moduleGoneDecisive := verifiedModuleDecisive(moduleAbsent)
@@ -524,8 +536,14 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 		sort.Strings(packagePaths)
 		// all_go covers the build closure only on a vendored snapshot. On an
 		// unvendored checkout the scan sees the product tree, not the source
-		// of selected dependency modules, so this form is unavailable.
-		formAAvailable := graph != nil && graph.Vendored
+		// of selected dependency modules; the form is still admissible, and
+		// its basis says the measurement covered the checkout only.
+		formAAvailable := graph != nil
+		checkoutOnly := formAAvailable && !graph.Vendored
+		checkoutSuffix := ""
+		if checkoutOnly {
+			checkoutSuffix = "checkout only"
+		}
 		allGoAbsenceCoverage := func(pick func(Claim) bool) (bool, []string) {
 			if !formAAvailable || len(packagePaths) == 0 {
 				return false, nil
@@ -539,7 +557,7 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 							continue
 						}
 						if c.Check == CheckAbsence && c.Scope == ScopeAllGo &&
-							strings.TrimSpace(c.Subject) == path {
+							normalizeSubject(c.Subject) == path {
 							covered = true
 							break
 						}
@@ -589,16 +607,16 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 			(notLive && symbolAbsent) || gvUnreachableForm
 		if !formsDecide {
 			switch {
-			case allGoAttempted && !formAAvailable:
+			case allGoAttempted && graph == nil:
 				res.Reasons = append(res.Reasons,
-					"code_not_reachable through import absence needs a vendored snapshot: all_go covers the build closure only there")
+					"code_not_reachable through import absence needs a measured module graph")
 			case allGoAttempted && len(packagePaths) > 0:
 				res.Reasons = append(res.Reasons, fmt.Sprintf(
 					"code_not_reachable through import absence needs every advisory import path absent from all_go; present: %s",
 					strings.Join(allGoMissing, ", ")))
 			default:
 				res.Reasons = append(res.Reasons,
-					"code_not_reachable needs one of four forms: every advisory import path absent from all_go on a vendored snapshot; an import path absent from first_party or all_go plus a symbol absent from first_party; symbol_not_live over all_go plus a symbol absent from first_party; or a govulncheck_unreachable finding")
+					"code_not_reachable needs one of four forms: every advisory import path absent from all_go (on an unvendored checkout the scan covers only the checkout); an import path absent from first_party or all_go plus a symbol absent from first_party; symbol_not_live over all_go plus a symbol absent from first_party; or a govulncheck_unreachable finding")
 			}
 		}
 		// A reachable trace vetoes the negative only when the advisory names
@@ -613,7 +631,8 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 		}
 		addBasis("govulncheck_unreachable", gvUnreachableForm,
 			verifiedDecisive(func(c Claim) bool { return c.Check == CheckGovulncheckUnreachable }))
-		addBasis("lexical:import_absence_all_go", allGoImportAbsent, allGoImportAbsentDecisive)
+		addBasisWith("lexical:import_absence_all_go", allGoImportAbsent, allGoImportAbsentDecisive,
+			checkoutSuffix)
 		addBasis("lexical:import_absence+symbol_absence", importAbsent && symbolAbsent,
 			importAbsentDecisive && symbolAbsentDecisive)
 		addBasis("lexical:symbol_not_live+symbol_absence", notLive && symbolAbsent,
@@ -677,7 +696,9 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 // installed version, a release_code_matches claim when the snapshot is
 // vendored, and first-party absence of every symbol the advisory lists for the
 // module's packages — or, when it lists none, of every listed import path,
-// using the entry's package when it lists none. A module that cannot satisfy a
+// using the entry's package when it lists none. A verified release match on a
+// vendored snapshot is the code proof and waives the first-party absence
+// requirements (releaseRequiredProof). A module that cannot satisfy a
 // requirement, an unresolved advisory package and a replaced module stay in
 // the map with no claims so coverage reports them as uncovered, never as
 // omitted.
@@ -835,8 +856,10 @@ func releaseProofRequirements(adv *Advisory, graph *ModuleGraph) map[string][]Cl
 
 // releaseProofCoverage applies releaseProofRequirements to verified claims,
 // whatever their role. Replacement is a graph fact, never a claim annotation:
-// a replaced module is uncovered even when every claim verifies. Both results
-// are sorted, so a reason or summary reads the same across runs.
+// a replaced module is uncovered even when every claim verifies. A verified
+// release match on a vendored snapshot waives the first-party absence
+// requirements for that module. Both results are sorted, so a reason or
+// summary reads the same across runs.
 func releaseProofCoverage(requirements map[string][]Claim, claims []Claim, graph *ModuleGraph) (covered, uncovered []string) {
 	for module, required := range requirements {
 		if graph == nil || len(required) == 0 ||
@@ -844,6 +867,7 @@ func releaseProofCoverage(requirements map[string][]Claim, claims []Claim, graph
 			uncovered = append(uncovered, module)
 			continue
 		}
+		required = releaseRequiredProof(required, module, claims, graph)
 		ok := true
 		for _, req := range required {
 			if !releaseRequirementMet(req, claims, graph) {
@@ -860,6 +884,39 @@ func releaseProofCoverage(requirements map[string][]Claim, claims []Claim, graph
 	sort.Strings(covered)
 	sort.Strings(uncovered)
 	return covered, uncovered
+}
+
+// verifiedReleaseMatch reports whether a verified release_code_matches claim
+// proves the module's vendored bytes are the published release the advisory's
+// ranges exclude.
+func verifiedReleaseMatch(claims []Claim, module string) bool {
+	module = normalizeSubject(module)
+	for _, c := range claims {
+		if c.Status == StatusVerified && c.Check == CheckReleaseCodeMatches &&
+			normalizeSubject(c.Subject) == module {
+			return true
+		}
+	}
+	return false
+}
+
+// releaseRequiredProof drops a vendored module's first-party absence
+// requirements when its release match is verified: the vendored bytes are
+// byte-identical to the published release, which the advisory's ranges
+// exclude. Without that verified match the symbol or import-path absence
+// requirement stays, and a nil graph never waives anything.
+func releaseRequiredProof(required []Claim, module string, claims []Claim, graph *ModuleGraph) []Claim {
+	if graph == nil || !graph.Vendored || !verifiedReleaseMatch(claims, module) {
+		return required
+	}
+	kept := make([]Claim, 0, len(required))
+	for _, req := range required {
+		if req.Check == CheckSymbolAbsent || req.Check == CheckAbsence {
+			continue
+		}
+		kept = append(kept, req)
+	}
+	return kept
 }
 
 // releaseRequirementMet reports whether one verified claim supplies a required
@@ -990,11 +1047,26 @@ func boundToAdvisory(c Claim, adv *Advisory) bool {
 	return boundToNames(c.Subject, advisoryNames(adv))
 }
 
+// normalizeSubject strips one pair of matching surrounding double quotes or
+// backticks and trims spaces. The model may copy a subject from Go source,
+// where an import path appears quoted; every advisory-name comparison reads
+// that spelling as the bare path.
+func normalizeSubject(subject string) string {
+	s := strings.TrimSpace(subject)
+	if len(s) < 2 {
+		return s
+	}
+	if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '`' && s[len(s)-1] == '`') {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
 func boundToNames(subject string, names map[string]bool) bool {
 	if len(names) == 0 {
 		return true
 	}
-	return names[strings.TrimSpace(subject)]
+	return names[normalizeSubject(subject)]
 }
 
 // moduleVersionBound reports whether a module_version subject is an advisory
@@ -1007,7 +1079,7 @@ func moduleVersionBound(subject string, adv *Advisory) bool {
 	if len(pkgs) == 0 {
 		return false
 	}
-	subject = strings.TrimSpace(subject)
+	subject = normalizeSubject(subject)
 	if subject == "" {
 		return false
 	}
@@ -1101,7 +1173,7 @@ func isSymbolSubject(c Claim, adv *Advisory) bool {
 	// A measured binding is role-specific: an identifier was found declared in
 	// the affected module. A bound path is not a symbol, so it cannot stand in
 	// for the symbol absence a negative needs.
-	if c.Bound && !strings.Contains(strings.TrimSpace(c.Subject), "/") {
+	if c.Bound && !strings.Contains(normalizeSubject(c.Subject), "/") {
 		return true
 	}
 	return boundToNames(c.Subject, advisorySymbols(adv))
@@ -1114,7 +1186,7 @@ func isSymbolSubject(c Claim, adv *Advisory) bool {
 // starting with a tail of an advisory path. A claim the verifier bound by
 // measurement passes regardless of advisory text.
 func isImportSubject(c Claim, adv *Advisory) bool {
-	subject := strings.TrimSpace(c.Subject)
+	subject := normalizeSubject(c.Subject)
 	// Importability is checked first and always: a measured binding to the
 	// affected module (a plugin or internal sub-package exists there) must not
 	// turn a non-importable path into evidence of absence.
@@ -1198,7 +1270,7 @@ func moduleLevelAdvisoryPaths(adv *Advisory) map[string]bool {
 // the parent and relative-tail forms bind an importable subject to the
 // advisory path that owns the vulnerable occurrence.
 func importSubjectDenotes(c Claim, path string, moduleLevel bool) bool {
-	subject := strings.TrimSpace(c.Subject)
+	subject := normalizeSubject(c.Subject)
 	// A non-importable advisory path (internal/ or plugin/) never supplies
 	// the exact, shortened or child spelling of an admitted absence; a
 	// measured binding cannot make it importable.

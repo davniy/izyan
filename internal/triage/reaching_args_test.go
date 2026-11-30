@@ -2,6 +2,7 @@ package triage
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -18,10 +19,14 @@ const reachingArgsConfigSource = "package config\n\n" +
 	"func (t *TLSConfig) Clone() *TLSConfig { return t }\n\n" +
 	"type Other struct{}\n\n" +
 	"func (o *Other) Clone() *Other { return o }\n\n" +
+	"type NestedConfig struct {\n" +
+	"\tProtocol string `yaml:\"protocol\"`\n" +
+	"}\n\n" +
 	"type Settings struct {\n" +
-	"\tTLS   *TLSConfig `mapstructure:\"tls\"`\n" +
-	"\tAddr  string     `mapstructure:\"addr\"`\n" +
-	"\tPlain string\n" +
+	"\tTLS    *TLSConfig `mapstructure:\"tls\"`\n" +
+	"\tAddr   string     `mapstructure:\"addr\"`\n" +
+	"\tPlain  string\n" +
+	"\tNested NestedConfig\n" +
 	"}\n"
 
 // reachingArgsBuildSource declares the builders of reaching-call arguments: a
@@ -146,6 +151,147 @@ func Escaped(cfg *config.Settings) {
 func Unresolved(load func() *config.Other) {
 	x := load()
 	vuln.Run(x.Clone())
+}
+
+func SwitchNoDefault(flag int) {
+	v := alias.Default()
+	switch flag {
+	case 1:
+		v = alias.Leaf()
+	}
+	vuln.Run(v)
+}
+
+func SwitchWithDefault(flag int) {
+	v := alias.Default()
+	switch flag {
+	case 1:
+		v = alias.Leaf()
+	default:
+		v = alias.Leaf()
+	}
+	vuln.Run(v)
+}
+
+func RangeEmpty(vals []*config.TLSConfig) {
+	v := alias.Default()
+	for range vals {
+		v = alias.Leaf()
+	}
+	vuln.Run(v)
+}
+
+func RangeAssignEmpty() {
+	v := alias.Leaf()
+	for _, v = range alias.Defaults() {
+	}
+	vuln.Run(v)
+}
+
+func LoopChanged() {
+	v := alias.Default()
+	for i := 0; i < 2; i++ {
+		vuln.Run(v)
+		v = alias.Leaf()
+	}
+}
+
+func LoopStable() {
+	v := alias.Default()
+	for i := 0; i < 2; i++ {
+		_ = i
+		vuln.Run(v)
+	}
+}
+
+func LoopBreak(vals []*config.TLSConfig) {
+	v := alias.Default()
+	for _, item := range vals {
+		v = alias.Leaf()
+		if item == nil {
+			break
+		}
+		v = alias.Default()
+	}
+	vuln.Run(v)
+}
+
+func Overwritten(cfg *config.Settings, request string) {
+	cfg.Addr = request
+	vuln.Run(cfg.Addr)
+}
+
+func AliasedField(cfg *config.Settings) {
+	local := cfg
+	vuln.Run(local.TLS)
+}
+
+func GotoValue(cfg *config.Settings) {
+	v := cfg.TLS
+	goto done
+done:
+	vuln.Run(v)
+}
+
+func Fallthrough(flag int) {
+	v := alias.Default()
+	switch flag {
+	case 1:
+		v = alias.Leaf()
+		fallthrough
+	case 2:
+		vuln.Run(v)
+	}
+}
+
+func FallthroughSame(flag int) {
+	v := alias.Default()
+	switch flag {
+	case 1:
+		v = alias.Default()
+		fallthrough
+	case 2:
+		vuln.Run(v)
+	}
+}
+
+func NestedRange(vals []*config.TLSConfig) {
+	v := alias.Default()
+	for i := 0; i < 2; i++ {
+		for _, v = range vals {
+		}
+		vuln.Run(v)
+	}
+}
+
+func Reassigned(cfg *config.Settings, request *config.Settings) {
+	cfg = request
+	vuln.Run(cfg.TLS)
+}
+
+func ReassignedInner(cfg *config.Settings, request *config.Settings) {
+	cfg = request
+	vuln.Run(cfg.Nested.Protocol)
+}
+
+func EarlyBreak(flag int, stop bool) {
+	x := alias.Default()
+	switch flag {
+	case 1:
+		if stop {
+			break
+		}
+		x = alias.Leaf()
+	default:
+		x = alias.Leaf()
+	}
+	vuln.Run(x)
+}
+
+func RangeReassign(cfg *config.Settings, requests []*config.Settings) {
+	for _, cfg = range requests {
+		vuln.Run(cfg.TLS)
+	}
 }
 `
 
@@ -349,6 +495,90 @@ func TestReachingArgumentSources(t *testing.T) {
 		if unresolved.kind != reachingArgUnknown || !strings.Contains(unresolved.description, "not a proven first-party function") {
 			t.Fatalf("unresolved call = %+v, want unknown", unresolved)
 		}
+
+		// A switch without a default can execute no case: the post-switch
+		// origin is unknown unless every path assigns the same value.
+		if got := firstOrigin(byName["SwitchNoDefault"]); got.kind != reachingArgUnknown {
+			t.Fatalf("switch without default = %+v, want unknown", got)
+		}
+		if got := firstOrigin(byName["SwitchWithDefault"]); got.kind != reachingArgCall ||
+			got.builder == nil || got.builder.name != "Leaf" {
+			t.Fatalf("switch with agreeing default = %+v, want the Leaf builder", got)
+		}
+		// A range may run zero times: the pre-loop origin survives then, so a
+		// body assignment that disagrees makes the post-loop origin unknown.
+		if got := firstOrigin(byName["RangeEmpty"]); got.kind != reachingArgUnknown {
+			t.Fatalf("range whose body assigns = %+v, want unknown", got)
+		}
+		if got := firstOrigin(byName["RangeAssignEmpty"]); got.kind != reachingArgUnknown {
+			t.Fatalf("range with an assignment target = %+v, want unknown", got)
+		}
+		// A call inside a loop sees the first entry and the previous
+		// iteration: unknown when they disagree, definite when they agree.
+		if got := firstOrigin(byName["LoopChanged"]); got.kind != reachingArgUnknown {
+			t.Fatalf("loop-changed value = %+v, want unknown", got)
+		}
+		if got := firstOrigin(byName["LoopStable"]); got.kind != reachingArgCall ||
+			got.builder == nil || got.builder.name != "Default" {
+			t.Fatalf("loop-stable value = %+v, want the Default builder", got)
+		}
+		if got := firstOrigin(byName["LoopBreak"]); got.kind != reachingArgUnknown {
+			t.Fatalf("loop with early break = %+v, want unknown", got)
+		}
+		// An overwritten field is not a configuration source any more.
+		overwritten := firstOrigin(byName["Overwritten"])
+		if overwritten.kind != reachingArgUnknown || !strings.Contains(overwritten.description, "mutated") {
+			t.Fatalf("overwritten field = %+v, want unknown after the mutation", overwritten)
+		}
+		// An alias of a parameter is still a field container; only an
+		// invalidated root loses the field source.
+		aliased := firstOrigin(byName["AliasedField"])
+		if aliased.kind != reachingArgField || !aliased.config ||
+			aliased.description != "configuration field local.TLS" {
+			t.Fatalf("parameter alias field = %+v, want the configuration field", aliased)
+		}
+		// goto re-executes a statement with another state; the textual order
+		// does not establish a source.
+		if got := firstOrigin(byName["GotoValue"]); got.kind != reachingArgUnknown ||
+			!strings.Contains(got.description, "goto") {
+			t.Fatalf("goto position = %+v, want unknown control flow", got)
+		}
+		// A case reached by fallthrough sees the previous case's assignment;
+		// when the tag path and the fallthrough path disagree it is unknown,
+		// and when they agree the origin survives.
+		if got := firstOrigin(byName["Fallthrough"]); got.kind != reachingArgUnknown {
+			t.Fatalf("fallthrough with disagreeing paths = %+v, want unknown", got)
+		}
+		if got := firstOrigin(byName["FallthroughSame"]); got.kind != reachingArgCall ||
+			got.builder == nil || got.builder.name != "Default" {
+			t.Fatalf("fallthrough with agreeing paths = %+v, want the Default builder", got)
+		}
+		// A nested range in an outer loop probe assigns its targets before
+		// merging, so the value cannot look unchanged on the next iteration.
+		if got := firstOrigin(byName["NestedRange"]); got.kind != reachingArgUnknown {
+			t.Fatalf("nested range target = %+v, want unknown", got)
+		}
+		// A wholesale root replacement no longer carries a configuration tag,
+		// including a tagged field reached through an untagged field.
+		reassigned := firstOrigin(byName["Reassigned"])
+		if reassigned.kind != reachingArgUnknown || !strings.Contains(reassigned.description, "reassigned") {
+			t.Fatalf("reassigned root field = %+v, want unknown reassigned", reassigned)
+		}
+		reassignedInner := firstOrigin(byName["ReassignedInner"])
+		if reassignedInner.kind != reachingArgUnknown || !strings.Contains(reassignedInner.description, "reassigned") {
+			t.Fatalf("reassigned nested field = %+v, want unknown reassigned", reassignedInner)
+		}
+		// A break can exit the case before its textual end; the later call
+		// must not take the builder the complete path leaves.
+		if got := firstOrigin(byName["EarlyBreak"]); got.kind != reachingArgUnknown {
+			t.Fatalf("early break = %+v, want unknown", got)
+		}
+		// An existing range target is a replacement, not an anchored
+		// parameter value.
+		rangeReassigned := firstOrigin(byName["RangeReassign"])
+		if rangeReassigned.kind != reachingArgUnknown || !strings.Contains(rangeReassigned.description, "reassigned") {
+			t.Fatalf("range target replacement = %+v, want unknown reassigned", rangeReassigned)
+		}
 	})
 
 	t.Run("builder reads and caps", func(t *testing.T) {
@@ -495,5 +725,128 @@ func TestReachingArgumentSources(t *testing.T) {
 		if !results[1].done || results[1].obs.Error == "" || results[1].obs.readMeta != nil {
 			t.Fatalf("errored read = %+v, want an error and no argument evidence", results[1])
 		}
+	})
+}
+
+// TestPreMeasureReachingReadWindow pins the focused call window: the reader
+// clips a long call line around the call's byte span and uses the returned
+// window for the byte cap, so the call is citable and visible in the prompt.
+func TestPreMeasureReachingReadWindow(t *testing.T) {
+	run := func(t *testing.T, src string) (Observation, Env, []Observation) {
+		t.Helper()
+		repo := reachingVendoredRepo(t)
+		writeLeanTriageFile(t, repo, "main.go", src)
+		adv := reachingVulnAdvisory()
+		env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv}
+		obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{Mode: GovulncheckModeOff}, nil)
+		for _, o := range obs {
+			if o.Kind != KindRead || o.Args["path"] != "main.go" {
+				continue
+			}
+			return o, env, obs
+		}
+		t.Fatalf("no main.go read: %+v", obs)
+		return Observation{}, env, obs
+	}
+	roundTrip := func(t *testing.T, env Env, read Observation) Observation {
+		t.Helper()
+		raw, err := json.Marshal(read)
+		if err != nil {
+			t.Fatalf("marshal read: %v", err)
+		}
+		var decoded Observation
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("unmarshal read: %v", err)
+		}
+		if decoded.Focus == nil {
+			t.Fatalf("the serialized read lost its focus: %s", raw)
+		}
+		replayed, err := ReplayObservation(context.Background(), env, decoded)
+		if err != nil || replayed != read.Result || obsHashText(replayed) != read.Hash {
+			t.Fatalf("round-tripped replay = %q, err=%v; want %q", replayed, err, read.Result)
+		}
+		return decoded
+	}
+
+	t.Run("a long line keeps the call", func(t *testing.T) {
+		long := strings.Repeat("x", 700)
+		src := `package product
+
+import "example.com/vulnlib"
+
+func LongCall() {
+	/* ` + long + ` */ vuln.Run("x")
+}
+`
+		read, env, obs := run(t, src)
+		if read.Error != "" {
+			t.Fatalf("focused read errored: %s", read.Error)
+		}
+		if !strings.Contains(read.Result, `vuln.Run("x")`) {
+			t.Fatalf("the call was clipped out of the read:\n%s", read.Result)
+		}
+		if !strings.Contains(read.Result, "…") {
+			t.Fatalf("the long line was not clipped around the call:\n%s", read.Result)
+		}
+		replayed, err := ReplayObservation(context.Background(), env, read)
+		if err != nil || replayed != read.Result {
+			t.Fatalf("focused read replay = %q, err=%v; want %q", replayed, err, read.Result)
+		}
+		roundTrip(t, env, read)
+		g, err := LoadModuleGraph(env.Repo)
+		if err != nil {
+			t.Fatalf("LoadModuleGraph: %v", err)
+		}
+		prompt := BuildUserPrompt(&Config{Case: Case{RepoPath: env.Repo}}, env.Advisory, g, obs)
+		if !strings.Contains(prompt, `vuln.Run("x")`) {
+			t.Fatalf("the prompt lost the call:\n%s", prompt)
+		}
+	})
+
+	t.Run("a byte-capped window still measures the call", func(t *testing.T) {
+		var src strings.Builder
+		src.WriteString("package product\n\nimport \"example.com/vulnlib\"\n\nfunc HugeWindow() {\n")
+		for i := 0; i < 30; i++ {
+			src.WriteString("\t_ = \"" + strings.Repeat("a", 2000) + "\"\n")
+		}
+		src.WriteString("\tvuln.Run(\"x\")\n")
+		for i := 0; i < 80; i++ {
+			src.WriteString("\t_ = \"" + strings.Repeat("b", 2000) + "\"\n")
+		}
+		src.WriteString("}\n")
+		read, env, _ := run(t, src.String())
+		if read.Error != "" {
+			t.Fatalf("focused read rejected the window: %s", read.Error)
+		}
+		if !strings.Contains(read.Result, `vuln.Run("x")`) {
+			t.Fatalf("the call was lost in the byte-capped window:\n%s", read.Result)
+		}
+		replayed, err := ReplayObservation(context.Background(), env, read)
+		if err != nil || replayed != read.Result {
+			t.Fatalf("focused replay = %q, err=%v; want %q", replayed, err, read.Result)
+		}
+		roundTrip(t, env, read)
+	})
+
+	t.Run("a call span that fits is kept whole", func(t *testing.T) {
+		long := strings.Repeat("z", 480)
+		prefix := strings.Repeat("x", 300)
+		src := `package product
+
+import "example.com/vulnlib"
+
+func LongSpan() {
+	/* ` + prefix + ` */ vuln.Run("` + long + `")
+}
+`
+		read, env, _ := run(t, src)
+		call := `vuln.Run("` + long + `")`
+		if len(call) >= readMaxLineBytes {
+			t.Fatalf("fixture call span = %d bytes, want < %d", len(call), readMaxLineBytes)
+		}
+		if !strings.Contains(read.Result, call) {
+			t.Fatalf("the fitting call span was cut by leading context:\n%s", read.Result)
+		}
+		roundTrip(t, env, read)
 	})
 }

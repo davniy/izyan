@@ -749,6 +749,83 @@ func TestPromptReachingArguments(t *testing.T) {
 		t.Fatalf("prompt rendering changed the canonical read: %+v", o)
 	}
 
+	// A footer that cannot fit the group is dropped by whole lines, with a
+	// notice, and the separators stay inside the cap.
+	var footerGroup strings.Builder
+	footer := "control candidate: One at components/one/config.go:10\n" +
+		"control candidate: Two at components/two/config.go:20\n" +
+		"control candidate: Three at components/three/config.go:30\n"
+	writeObservationGroup(&footerGroup, "## H\n", "intro\n", 120, "reads", nil, footer)
+	bounded := footerGroup.String()
+	if len(bounded) > 120 {
+		t.Fatalf("bounded group = %d bytes, want <= 120:\n%s", len(bounded), bounded)
+	}
+	if !strings.Contains(bounded, "footer truncated (section cap)") {
+		t.Fatalf("dropped footer lines were not named:\n%s", bounded)
+	}
+	if !strings.Contains(bounded, "control candidate: One at components/one/config.go:10\n") {
+		t.Fatalf("the first whole footer line was dropped or cut:\n%s", bounded)
+	}
+	if strings.Contains(bounded, "control candidate: Two") {
+		t.Fatalf("an over-budget footer line survived:\n%s", bounded)
+	}
+
+	// A long argument header must never push the reaching call out of the
+	// read: its line is reserved first.
+	callText := "vuln.Run(" + strings.Repeat("x", 2600) + ")"
+	var callResult strings.Builder
+	callResult.WriteString("read main.go:1-80\n")
+	for line := 1; line <= 80; line++ {
+		if line == 40 {
+			fmt.Fprintf(&callResult, "40: %s\n", callText)
+			continue
+		}
+		fmt.Fprintf(&callResult, "%d: \t%s\n", line, strings.Repeat("y", 80))
+	}
+	callArgs := make([]reachingArg, 0, 8)
+	for i := 1; i <= 8; i++ {
+		callArgs = append(callArgs, reachingArg{
+			pos: i, text: strings.Repeat("t", 120), kind: reachingArgUnknown,
+			description: strings.Repeat("d", 120), callPos: 1, callLine: 40,
+		})
+	}
+	callObs := Observation{
+		ID: "pre-call", Kind: KindRead,
+		Args:     map[string]any{"path": "main.go", "start": 1, "end": 80},
+		Result:   callResult.String(),
+		readMeta: &reachingReadMeta{callLine: 40, args: callArgs},
+	}
+	callBlock := preMeasurePromptBlock(callObs)
+	if !strings.Contains(callBlock, "40: "+callText+"\n") {
+		t.Fatalf("the reserved reaching call was cut by the argument header:\n%s", callBlock)
+	}
+	if !strings.Contains(callBlock, "call at line 40:") {
+		t.Fatalf("the argument header was dropped instead of bounded:\n%s", callBlock)
+	}
+	if len(callBlock) > reachingResultPromptLimit+512 {
+		t.Fatalf("read block = %d bytes, want the %d budget", len(callBlock), reachingResultPromptLimit)
+	}
+
+	// A call that alone fills the budget drops the argument header instead of
+	// cutting the call.
+	nearLimit := strings.Repeat("z", reachingResultPromptLimit-30)
+	nearObs := Observation{
+		ID: "pre-near", Kind: KindRead,
+		Args:     map[string]any{"path": "main.go", "start": 1, "end": 2},
+		Result:   "read main.go:1-2\n1: \tprefix\n2: " + nearLimit + "\n",
+		readMeta: &reachingReadMeta{callLine: 2, args: callArgs},
+	}
+	nearBlock := preMeasurePromptBlock(nearObs)
+	if !strings.Contains(nearBlock, "2: "+nearLimit) {
+		t.Fatalf("the near-limit call was cut by the argument header:\n%s", nearBlock)
+	}
+	if strings.Contains(nearBlock, "arg 1:") {
+		t.Fatalf("argument headers survived with no room for the call:\n%s", nearBlock)
+	}
+	if len(nearBlock) > reachingResultPromptLimit+512 {
+		t.Fatalf("near-limit block = %d bytes, want the %d budget", len(nearBlock), reachingResultPromptLimit)
+	}
+
 	// The control footer is the last line of the reaching group.
 	var b strings.Builder
 	writePreMeasuredObservations(&b, []Observation{o}, []controlHit{{token: "MinVersion", path: "pkg/tls/type.go", line: 9}})

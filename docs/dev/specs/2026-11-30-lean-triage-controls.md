@@ -48,21 +48,26 @@ closed by its own claims before the category is accepted; a form that closes
 one entry while another is open is rejected with reason
 `<category> closes entry <i> (<package>) but not entry <j> (<package>)`.
 
-### E2. The standard library is versioned by a measured toolchain
+### E2. The standard library is versioned by the enforced language minimum
 
 New observation `toolchain` with no arguments. It reads `go.mod` of the
-snapshot: the `go` directive (the language minimum) and the `toolchain`
-directive when present. Canonical text:
-`toolchain minimum=<go directive> toolchain=<directive|none> status=measured|minimum|unknown`
-followed by `limitation <text>`: for `measured` none; for `minimum`
-`the go directive is a lower bound; the build toolchain is not pinned in the snapshot`.
-It is pre-measured for every advisory that has a `stdlib` entry. A
-`module_version` claim whose subject is `stdlib` verifies against it: with a
-`toolchain` directive the version is compared with the advisory's intervals;
-with only a `go` directive it verifies `not_affected` when the minimum is at
-or above every fixed version of the entry, and is otherwise UNVERIFIED with
-the limitation text. The runtime release closure (closing spec C2) treats a
-`stdlib` entry the same way.
+snapshot: the `go` directive (the enforced language minimum) and the
+`toolchain` directive when present (a suggestion, not a measurement of the
+toolchain that built the product). Canonical text:
+`toolchain minimum=<go directive|none> toolchain=<directive|none> status=minimum|unknown toolchain_status=enforced|suggested|none`
+followed by exactly one `limitation <text>` when the measurement is not an
+exact build fact: `the go directive is a lower bound; the build toolchain is
+not pinned in the snapshot`, `the toolchain directive is a suggestion; the
+build toolchain is not measured`, or `no usable Go toolchain version is
+recorded in go.mod`. It is pre-measured for every advisory that has a
+`stdlib` entry. A `module_version` claim whose subject is `stdlib` verifies
+`not_affected` only when the enforced `go` minimum is at or above every fixed
+version of the scoped entry under Go's own version ordering (`go/version`;
+the language version `1.26` sorts below the release `1.26.0` and its
+candidates). A `toolchain` directive at or above every fix with a lower `go`
+directive, an exact release want, or an `affected` want is UNVERIFIED with the
+applicable limitation; there is no measured installed toolchain. The runtime
+release closure (closing spec C2) treats a `stdlib` entry the same way.
 
 ### E3. Conflicting accepted fallbacks decide nothing
 

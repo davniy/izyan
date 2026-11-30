@@ -2,6 +2,8 @@ package triage
 
 import (
 	"context"
+	"fmt"
+	pathpkg "path"
 	"strings"
 )
 
@@ -39,14 +41,41 @@ func advisoryHasStdlibEntry(adv *Advisory) bool {
 	return false
 }
 
-// advisoryStdlibEntry returns the first stdlib entry's index.
-func advisoryStdlibEntry(adv *Advisory) int {
+// advisoryStdlibEntries lists every stdlib entry in advisory order.
+func advisoryStdlibEntries(adv *Advisory) []int {
+	var out []int
 	for i, p := range advisoryEntries(adv) {
 		if strings.TrimSpace(p.Package) == stdlibPackage {
-			return i
+			out = append(out, i)
 		}
 	}
-	return noAdvisoryEntry
+	return out
+}
+
+// stdlibEntryNamesPackage reports whether subject is a package or import path
+// the advisory's stdlib entry names. The standard library is not a module:
+// such a subject has no module version and is never an absent module.
+func stdlibEntryNamesPackage(adv *Advisory, subject string) bool {
+	subject = strings.TrimSpace(subject)
+	if subject == "" || subject == stdlibPackage {
+		return false
+	}
+	for _, entry := range advisoryStdlibEntries(adv) {
+		p, ok := advisoryEntryAt(adv, entry)
+		if !ok {
+			continue
+		}
+		for _, ip := range p.ImportPaths {
+			ip = strings.TrimSpace(ip)
+			if ip == "" {
+				continue
+			}
+			if subject == ip || strings.HasPrefix(subject, ip+"/") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // entryPackageLabel names an advisory entry in a reason. The package path is
@@ -79,11 +108,101 @@ func entryKeys(p AffectedPackage) []string {
 	return keys
 }
 
+// entryPresentInProduct reports whether the product contains any code the
+// advisory entry names. A stdlib entry is always present: the standard
+// library ships with every Go build and has no selected module. With no
+// measured graph (nil or no selected module) nothing can be called absent, so
+// every entry counts as present. Otherwise an entry is present when one of
+// its package or import paths is the product's own module or lies under it,
+// or resolves to a selected module. A path with a major-version suffix is its
+// own module and is present only when that module is selected.
+func entryPresentInProduct(adv *Advisory, graph *ModuleGraph, entry int) bool {
+	p, ok := advisoryEntryAt(adv, entry)
+	if !ok {
+		return false
+	}
+	if strings.TrimSpace(p.Package) == stdlibPackage {
+		return true
+	}
+	if graph == nil || len(graph.Modules) == 0 {
+		return true
+	}
+	main := strings.TrimSpace(graph.MainPath)
+	for _, key := range entryKeys(p) {
+		if main != "" && (key == main || strings.HasPrefix(key, main+"/")) {
+			return true
+		}
+		if majorVersionPath(key) {
+			if _, ok := graph.Lookup(key); ok {
+				return true
+			}
+			continue
+		}
+		if _, ok := advisoryModuleFor(graph, key); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// majorVersionPath reports whether an import path ends in a module
+// major-version suffix (v2, v10, …): such a path belongs to the module of
+// that name, never to the module of its parent path.
+func majorVersionPath(path string) bool {
+	i := strings.LastIndexByte(path, '/')
+	if i < 0 || i+2 >= len(path) || path[i+1] != 'v' {
+		return false
+	}
+	digits := path[i+2:]
+	for j := range digits {
+		if digits[j] < '0' || digits[j] > '9' {
+			return false
+		}
+	}
+	return digits[0] >= '2' || len(digits) > 1
+}
+
+// presentEntryOwners keeps the candidate owners the product actually
+// contains. An entry whose module is not selected can neither be reached nor
+// measured, so it is not a stamp the claim can carry.
+func presentEntryOwners(env Env, owners []int) []int {
+	if len(owners) == 0 {
+		return nil
+	}
+	present := make([]int, 0, len(owners))
+	for _, owner := range owners {
+		if entryPresentInProduct(env.Advisory, env.Graph, owner) {
+			present = append(present, owner)
+		}
+	}
+	return present
+}
+
+// claimEntryOwners lists every entry a claim's measurement named: the recorded
+// owner list when verification measured one, otherwise the single stamped
+// entry. An empty result means the claim names no entry.
+func claimEntryOwners(c Claim) []int {
+	if len(c.entryOwners) > 0 {
+		return c.entryOwners
+	}
+	if c.Entry >= 0 {
+		return []int{c.Entry}
+	}
+	return nil
+}
+
 // chooseEntry turns the candidate owners of a measurement into the claim's
-// runtime entry. A scoped verification only accepts its target: an owner list
-// that does not contain it is ineligible, never silently re-stamped. With
-// several candidates the claim covers no single entry and stays -1.
+// runtime entry. Owners the product does not contain are dropped first: they
+// are not candidates at all. A scoped verification only accepts its target: an
+// owner list that does not contain it is ineligible, never silently
+// re-stamped. With several present candidates the claim covers no single entry
+// and stays -1.
 func chooseEntry(env Env, owners []int) (int, bool) {
+	return choosePresentEntry(env, presentEntryOwners(env, owners))
+}
+
+// choosePresentEntry is chooseEntry over an already filtered owner list.
+func choosePresentEntry(env Env, owners []int) (int, bool) {
 	if len(owners) == 0 {
 		return noAdvisoryEntry, true
 	}
@@ -101,13 +220,17 @@ func chooseEntry(env Env, owners []int) (int, bool) {
 	return noAdvisoryEntry, true
 }
 
-// stampEntry records the measured owner on the claim. It reports false when a
+// stampEntry records the measured owners on the claim. It reports false when a
 // scoped verification measured a different entry: the caller must leave the
 // claim UNVERIFIED rather than stamping a target the predicate did not reach.
+// The full present-owner list is retained even when the match is ambiguous, so
+// the policy can tell that the claim is a fact about every one of them.
 func stampEntry(env Env, c *Claim, owners []int) bool {
-	entry, ok := chooseEntry(env, owners)
+	owners = presentEntryOwners(env, owners)
+	entry, ok := choosePresentEntry(env, owners)
 	if !ok {
 		c.Entry = noAdvisoryEntry
+		c.entryOwners = nil
 		return false
 	}
 	if entry == noAdvisoryEntry && c.boundEntrySet {
@@ -116,11 +239,13 @@ func stampEntry(env Env, c *Claim, owners []int) bool {
 		// owner this replay measured.
 		if env.entryScoped && c.boundEntry != env.entryTarget {
 			c.Entry = noAdvisoryEntry
+			c.entryOwners = nil
 			return false
 		}
 		entry = c.boundEntry
 	}
 	c.Entry = entry
+	c.entryOwners = append(c.entryOwners[:0], owners...)
 	return true
 }
 
@@ -235,83 +360,215 @@ func advisoryEntriesForPathSubject(adv *Advisory, c Claim, subject string) []int
 	return owners
 }
 
-// advisoryEntriesForSymbolMeasurement narrows symbol owners by the module
-// whose source the winning declaration or call site actually lives in. The
-// measured location breaks a name collision; a repository-wide name alone
-// does not.
-func advisoryEntriesForSymbolMeasurement(ctx context.Context, env Env, scope Scope, subject string, hits []Hit) []int {
+// symbolWitness is the located hit that made an entry eligible: the hit's Go
+// package path and declaration.
+type symbolWitness struct {
+	packagePath string
+	declaration string
+}
+
+// advisoryEntriesForSymbolMeasurement narrows symbol owners by the measured
+// witness and keeps the hit that established each entry. The hit's Go package
+// must be the entry's package or one of its listed import paths; module
+// membership alone is not ownership. A first-party symbol_present hit can only
+// name an entry that explicitly lists the symbol. With no locatable package
+// the hit is ineligible for measured binding.
+func advisoryEntriesForSymbolMeasurement(ctx context.Context, env Env, scope Scope, check CheckKind, subject string, hits []Hit) ([]int, map[int]symbolWitness) {
 	owners := advisoryEntriesForSymbol(env.Advisory, subject)
-	if len(owners) <= 1 || env.Advisory == nil {
-		return owners
+	if len(owners) == 0 || env.Advisory == nil {
+		return owners, nil
 	}
-	modules := measuredHitModules(ctx, env, scope, hits)
-	if len(modules) == 0 {
-		return owners
+	if len(hits) == 0 {
+		// An absence has no declaration to locate; only the advisory's own
+		// names can own it, and the policy still requires a binding or a
+		// listed symbol.
+		return owners, nil
 	}
 	graph, _ := LoadModuleGraph(env.Repo)
-	var narrowed []int
+	hitPackages := make([]string, len(hits))
+	for i, hit := range hits {
+		hitPackages[i] = hitPackagePath(graph, hit.Path)
+	}
+	if check == CheckSymbolPresent && (scope == ScopeFirstParty || allFirstPartyPackages(graph, hitPackages)) {
+		return advisoryEntriesListingSymbol(env.Advisory, subject), nil
+	}
 	entries := advisoryEntries(env.Advisory)
+	var narrowed []int
+	witnesses := map[int]symbolWitness{}
 	for _, owner := range owners {
-		for _, module := range modules {
-			if affectedPackageProvidedBy(entries[owner], graph, module) {
-				narrowed = append(narrowed, owner)
-				break
+		var matched []int
+		for i, pkg := range hitPackages {
+			if pkg != "" && entryMatchesHitPackage(entries[owner], []string{pkg}) {
+				matched = append(matched, i)
+			}
+		}
+		if len(matched) == 0 {
+			continue
+		}
+		narrowed = append(narrowed, owner)
+		// Several located hits of the same entry may belong to different
+		// owners (an entry spanning modules). Keep the witness only when the
+		// owner is unambiguous; otherwise the caller leaves OwnerModule empty.
+		ownersSeen := map[string]bool{}
+		for _, i := range matched {
+			ownersSeen[pathOwnerModule(env, entries[owner], hitPackages[i])] = true
+		}
+		if len(ownersSeen) == 1 {
+			first := hits[matched[0]]
+			witnesses[owner] = symbolWitness{
+				packagePath: hitPackages[matched[0]],
+				declaration: fmt.Sprintf("%s:%d", first.Path, first.Line),
 			}
 		}
 	}
-	return narrowed
+	return narrowed, witnesses
 }
 
-// measuredHitModules lists the dependency modules a measurement's winning
-// hits belong to. A module scope names its module directly; vendor paths map
-// through the graph; first-party paths name no dependency module.
-func measuredHitModules(ctx context.Context, env Env, scope Scope, hits []Hit) []string {
+// pathOwnerModule resolves one entry path to the module or stdlib owner. An
+// unresolved path returns the empty owner.
+func pathOwnerModule(env Env, p AffectedPackage, path string) string {
+	if strings.TrimSpace(p.Package) == stdlibPackage {
+		return stdlibPackage
+	}
+	graph := moduleGraphForEnv(env)
+	if mod, ok := advisoryModuleFor(graph, path); ok && strings.TrimSpace(mod.Path) != "" {
+		return strings.TrimSpace(mod.Path)
+	}
+	return sourceModulePath(env.Sources, path)
+}
+
+// allFirstPartyPackages reports whether every measured package belongs to the
+// main module (or no package was locatable).
+func allFirstPartyPackages(graph *ModuleGraph, packages []string) bool {
+	if graph == nil || strings.TrimSpace(graph.MainPath) == "" || len(packages) == 0 {
+		return false
+	}
+	for _, pkg := range packages {
+		if pkg == "" {
+			continue
+		}
+		if pkg != graph.MainPath && !strings.HasPrefix(pkg, graph.MainPath+"/") {
+			return false
+		}
+	}
+	return true
+}
+
+// advisoryEntriesListingSymbol lists entries that explicitly list the symbol
+// or its last dot segment. A package-wide entry does not list it and cannot
+// own an unlocated first-party hit by name alone.
+func advisoryEntriesListingSymbol(adv *Advisory, subject string) []int {
+	subject = normalizeSubject(subject)
+	if subject == "" {
+		return nil
+	}
+	last := lastSegment(subject, ".")
+	var owners []int
+	for i, p := range advisoryEntries(adv) {
+		if len(p.Symbols) == 0 {
+			continue
+		}
+		if affectedPackageNamesSymbol(p, subject, last) {
+			owners = append(owners, i)
+		}
+	}
+	return owners
+}
+
+// measuredHitPackages lists the Go package paths of a measurement's winning
+// hits: the hit file's directory under its module, first-party or vendored.
+// An unresolvable hit contributes nothing.
+func measuredHitPackages(ctx context.Context, graph *ModuleGraph, hits []Hit) []string {
 	seen := map[string]bool{}
 	var out []string
-	add := func(module string) {
-		module = strings.TrimSpace(module)
-		if module == "" || seen[module] {
-			return
-		}
-		seen[module] = true
-		out = append(out, module)
-	}
-	if module, ok := moduleScopePath(scope); ok {
-		add(module)
-	}
-	graph, _ := LoadModuleGraph(env.Repo)
 	for _, hit := range hits {
 		if ctx.Err() != nil {
 			return out
 		}
-		add(hitModulePath(graph, hit.Path))
+		pkg := hitPackagePath(graph, hit.Path)
+		if pkg == "" || seen[pkg] {
+			continue
+		}
+		seen[pkg] = true
+		out = append(out, pkg)
 	}
 	return out
 }
 
-// hitModulePath extracts the dependency module of a display path: the
-// module:<path>@<version>/ prefix of a materialized source, or the selected
-// module owning a vendor/ path. A first-party or repository path names none.
-func hitModulePath(graph *ModuleGraph, display string) string {
+// hitPackagePath turns a display path into the Go package path of its
+// directory: mod:<module>@<version>/<rel>, vendor/<module>/<rel>, or a
+// first-party path below the main module. A path with no module or main
+// module is unlocated and returns "".
+func hitPackagePath(graph *ModuleGraph, display string) string {
 	display = strings.TrimSpace(display)
 	if strings.HasPrefix(display, "mod:") {
 		rest := strings.TrimPrefix(display, "mod:")
-		if at := strings.IndexByte(rest, '@'); at >= 0 {
-			return rest[:at]
+		at := strings.IndexByte(rest, '@')
+		if at <= 0 {
+			return ""
 		}
-		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
-			return rest[:slash]
+		module := rest[:at]
+		tail := rest[at+1:]
+		slash := strings.IndexByte(tail, '/')
+		if slash < 0 {
+			return module
 		}
-		return rest
+		return packagePathForDir(module, tail[slash+1:])
 	}
 	if strings.HasPrefix(display, "vendor/") {
-		return longestGraphModule(graph, strings.TrimPrefix(display, "vendor/"))
+		rel := strings.TrimPrefix(display, "vendor/")
+		module := longestGraphModule(graph, rel)
+		if module == "" {
+			return ""
+		}
+		if rel == module {
+			return module
+		}
+		return packagePathForDir(module, strings.TrimPrefix(rel, module+"/"))
 	}
-	return ""
+	if graph == nil || strings.TrimSpace(graph.MainPath) == "" {
+		return ""
+	}
+	return packagePathForDir(graph.MainPath, display)
+}
+
+// packagePathForDir appends a file's directory to a module root.
+func packagePathForDir(module, file string) string {
+	module = strings.TrimSpace(module)
+	file = strings.TrimSpace(file)
+	if module == "" || file == "" {
+		return ""
+	}
+	dir := pathpkg.Dir(file)
+	if dir == "." || dir == "" {
+		return module
+	}
+	return module + "/" + dir
+}
+
+// entryMatchesHitPackage reports whether a measured package is the entry's
+// package or one of its listed import paths. A package in the same module but
+// outside that set is a different package and owns nothing.
+func entryMatchesHitPackage(p AffectedPackage, packages []string) bool {
+	for _, pkg := range packages {
+		if pkg == "" {
+			continue
+		}
+		if strings.TrimSpace(p.Package) == pkg {
+			return true
+		}
+		for _, ip := range p.ImportPaths {
+			if strings.TrimSpace(ip) == pkg {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // claimCoversEntry reports whether one verified measurement is a fact about
-// the advisory entry. A claim stamped with the entry covers it; a
+// the advisory entry. A claim stamped with the entry covers it; a claim whose
+// measured subject named several present entries covers every one of them; a
 // module-scoped companion covers every entry that module provides; a complete
 // outside-build-graph negative covers them all. A claim with no entry covers
 // none.
@@ -322,8 +579,15 @@ func claimCoversEntry(c Claim, entry int, adv *Advisory, graph *ModuleGraph) boo
 	if c.Entry == entry {
 		return true
 	}
-	if c.graphAllEntries {
-		return true
+	for _, covered := range c.entryOwners {
+		if covered == entry {
+			return true
+		}
+	}
+	for _, covered := range c.graphEntries {
+		if covered == entry {
+			return true
+		}
 	}
 	if module := strings.TrimSpace(c.coverageModule); module != "" {
 		return affectedPackageProvidedBy(advisoryEntries(adv)[entry], graph, module)
@@ -383,4 +647,49 @@ func itoa(n int) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+// setClaimOwnerModule records the selected module (or stdlib) that owns the
+// measured entry path. A preferred key lets a transitive edge, matched import
+// or located hit name the exact nested module. Without a measured key, an
+// entry that spans several modules has no single owner and stays empty.
+func setClaimOwnerModule(env Env, c *Claim, entry int, preferred string) {
+	if c == nil || entry < 0 {
+		return
+	}
+	p, ok := advisoryEntryAt(env.Advisory, entry)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(p.Package) == stdlibPackage {
+		c.OwnerModule = stdlibPackage
+		return
+	}
+	graph := moduleGraphForEnv(env)
+	resolve := func(key string) string {
+		key = strings.TrimSpace(key)
+		if key == "" || key == stdlibPackage {
+			return ""
+		}
+		if mod, ok := advisoryModuleFor(graph, key); ok && strings.TrimSpace(mod.Path) != "" {
+			return strings.TrimSpace(mod.Path)
+		}
+		return sourceModulePath(env.Sources, key)
+	}
+	if mod := resolve(preferred); mod != "" {
+		c.OwnerModule = mod
+		return
+	}
+	owners := map[string]bool{}
+	for _, key := range entryKeys(p) {
+		if mod := resolve(key); mod != "" {
+			owners[mod] = true
+		}
+	}
+	if len(owners) != 1 {
+		return
+	}
+	for mod := range owners {
+		c.OwnerModule = mod
+	}
 }

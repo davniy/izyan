@@ -40,6 +40,16 @@ func VerifyClaims(ctx context.Context, env Env, claims []Claim, obs map[string]O
 		// Gate classifications are measurements of this replay too; the
 		// category-aware verifier sets them after CheckClaim has run.
 		clearDerivedClaimAnnotations(&c)
+		// Graph coverage is also a measurement of this replay. gate.go's
+		// annotation clear does not know these fields, so clear them here
+		// before any early return.
+		c.graphEntries = nil
+		c.graphRecord = ""
+		c.graphPackage = ""
+		c.graphModule = ""
+		c.boundPackage = ""
+		c.boundDeclaration = ""
+		c.OwnerModule = ""
 		// A quoted subject is the source spelling of the same path or
 		// identifier. Normalise it before the citation gate and the predicate,
 		// so either spelling cites the same observation and an imported path
@@ -139,7 +149,11 @@ func entryBoundCheck(check CheckKind) bool {
 // transitive_import of that exact D. Conflicting edges leave the occurrence
 // unbound rather than choosing one.
 func bindTransitiveUseEntries(claims []Claim) {
-	edges := map[string]int{}
+	type edgeOwner struct {
+		entry int
+		owner string
+	}
+	edges := map[string]edgeOwner{}
 	conflict := map[string]bool{}
 	for _, c := range claims {
 		if c.Status != StatusVerified || c.Check != CheckTransitiveImport {
@@ -149,11 +163,12 @@ func bindTransitiveUseEntries(claims []Claim) {
 		if subject == "" {
 			continue
 		}
-		if existing, ok := edges[subject]; ok && existing != c.Entry {
+		next := edgeOwner{entry: c.Entry, owner: strings.TrimSpace(c.OwnerModule)}
+		if existing, ok := edges[subject]; ok && (existing.entry != next.entry || existing.owner != next.owner) {
 			conflict[subject] = true
 			continue
 		}
-		edges[subject] = c.Entry
+		edges[subject] = next
 	}
 	for i := range claims {
 		c := &claims[i]
@@ -161,11 +176,26 @@ func bindTransitiveUseEntries(claims []Claim) {
 			continue
 		}
 		subject := strings.TrimSpace(c.Subject)
-		entry, ok := edges[subject]
-		if !ok || conflict[subject] || entry < 0 {
+		edge, ok := edges[subject]
+		if !ok || conflict[subject] || edge.entry < 0 {
 			continue
 		}
-		c.Entry = entry
+		if c.Entry == noAdvisoryEntry {
+			c.Entry = edge.entry
+			c.OwnerModule = edge.owner
+			continue
+		}
+		if c.Entry != edge.entry {
+			// A wrapper edge for the same subject must not overwrite a
+			// different measured owner: keep the conflict visible.
+			c.Entry = noAdvisoryEntry
+			continue
+		}
+		if owner := strings.TrimSpace(c.OwnerModule); owner == "" {
+			c.OwnerModule = edge.owner
+		} else if edge.owner != "" && owner != edge.owner {
+			c.Entry = noAdvisoryEntry
+		}
 	}
 }
 
@@ -319,8 +349,10 @@ type declarationBinder struct {
 // binderBinding is one measured binding: whether the subject was found in
 // affected source and which advisory entry owns the declaration or root.
 type binderBinding struct {
-	bound bool
-	entry int
+	bound       bool
+	entry       int
+	pkg         string
+	declaration string
 }
 
 // declarationScope is one dependency source scope and the advisory entries
@@ -364,6 +396,8 @@ func (b *declarationBinder) bind(ctx context.Context, c *Claim) {
 		if binding.bound {
 			c.boundEntry = binding.entry
 			c.boundEntrySet = true
+			c.boundPackage = binding.pkg
+			c.boundDeclaration = binding.declaration
 		}
 		return
 	}
@@ -381,22 +415,28 @@ func (b *declarationBinder) bind(ctx context.Context, c *Claim) {
 			forms = append(forms, last)
 		}
 		for _, scope := range b.scopes {
-			entry, eligible := b.scopeOwner(scope, subject)
-			if !eligible {
-				continue
-			}
-			found := false
+			var foundHits []Hit
 			for _, form := range forms {
 				hits, _, err := DeclarationHits(ctx, b.env, scope.scope, form)
 				if err == nil && len(hits) > 0 {
-					found = true
+					foundHits = hits
 					break
 				}
 			}
-			if found {
-				binding = binderBinding{bound: true, entry: entry}
-				break
+			if len(foundHits) == 0 {
+				continue
 			}
+			entry, witness, eligible := b.scopeOwner(ctx, scope, subject, foundHits)
+			if !eligible {
+				continue
+			}
+			binding = binderBinding{
+				bound:       true,
+				entry:       entry,
+				pkg:         witness.packagePath,
+				declaration: witness.declaration,
+			}
+			break
 		}
 	}
 	if !binding.bound && c.Check == CheckAbsence {
@@ -407,50 +447,80 @@ func (b *declarationBinder) bind(ctx context.Context, c *Claim) {
 	if binding.bound {
 		c.boundEntry = binding.entry
 		c.boundEntrySet = true
+		c.boundPackage = binding.pkg
+		c.boundDeclaration = binding.declaration
 	}
 }
 
-// scopeOwner picks the entry a declaration in scope can bind. A scoped
-// verification accepts only its target; otherwise the entry's name list
-// narrows a vendor scope that serves several entries. A scope anchored to
-// exactly one entry owns an unnamed symbol declared in its source.
-func (b *declarationBinder) scopeOwner(scope declarationScope, subject string) (int, bool) {
-	if b.env.entryScoped {
-		for _, entry := range scope.entries {
-			if entry == b.env.entryTarget {
-				return entry, true
+// scopeOwner picks the entry a declaration in scope can bind. The measured
+// hits decide first: the module that actually holds the declaration must be
+// provided by the entry. A scoped verification then accepts only its target;
+// otherwise an entry that names the symbol wins, and an unnamed declaration in
+// one affected entry's own module binds that entry. A vendor scope serving
+// several entries without a located owner stays ambiguous.
+func (b *declarationBinder) scopeOwner(ctx context.Context, scope declarationScope, subject string, hits []Hit) (int, symbolWitness, bool) {
+	graph := moduleGraphForEnv(b.env)
+	entries := advisoryEntries(b.env.Advisory)
+	type witnessEntry struct {
+		witness symbolWitness
+		ok      bool
+	}
+	witnesses := map[int]witnessEntry{}
+	var measuredOwners []int
+	for _, entry := range scope.entries {
+		var matched []int
+		for i, hit := range hits {
+			pkg := hitPackagePath(graph, hit.Path)
+			if pkg != "" && entryMatchesHitPackage(entries[entry], []string{pkg}) {
+				matched = append(matched, i)
 			}
 		}
-		return noAdvisoryEntry, false
+		if len(matched) == 0 {
+			continue
+		}
+		measuredOwners = append(measuredOwners, entry)
+		ownersSeen := map[string]bool{}
+		for _, i := range matched {
+			ownersSeen[pathOwnerModule(b.env, entries[entry], hitPackagePath(graph, hits[i].Path))] = true
+		}
+		if len(ownersSeen) == 1 {
+			first := hits[matched[0]]
+			witnesses[entry] = witnessEntry{
+				witness: symbolWitness{
+					packagePath: hitPackagePath(graph, first.Path),
+					declaration: fmt.Sprintf("%s:%d", first.Path, first.Line),
+				},
+				ok: true,
+			}
+		}
+	}
+	if len(measuredOwners) == 0 {
+		// A hit in a package none of the entries names, or an unlocated hit,
+		// is no ownership witness.
+		return noAdvisoryEntry, symbolWitness{}, false
+	}
+	if b.env.entryScoped {
+		if containsEntry(measuredOwners, b.env.entryTarget) {
+			return b.env.entryTarget, witnesses[b.env.entryTarget].witness, true
+		}
+		return noAdvisoryEntry, symbolWitness{}, false
 	}
 	candidates := advisoryEntriesForSymbol(b.env.Advisory, subject)
-	if len(scope.entries) == 1 {
-		if len(candidates) == 0 {
-			return scope.entries[0], true
-		}
-		for _, candidate := range candidates {
-			if candidate == scope.entries[0] {
-				return candidate, true
-			}
-		}
-		return noAdvisoryEntry, true
-	}
-	matched := -1
-	for _, entry := range scope.entries {
-		for _, candidate := range candidates {
-			if candidate != entry {
-				continue
-			}
-			if matched >= 0 && matched != entry {
-				return noAdvisoryEntry, true
-			}
-			matched = entry
+	var named []int
+	for _, entry := range measuredOwners {
+		if containsEntry(candidates, entry) {
+			named = append(named, entry)
 		}
 	}
-	if matched >= 0 {
-		return matched, true
+	if len(named) == 1 {
+		return named[0], witnesses[named[0]].witness, true
 	}
-	return noAdvisoryEntry, true
+	if len(named) > 1 || len(measuredOwners) > 1 {
+		// The declaration sits in affected source, but several entries claim
+		// it: keep the measured binding with no single owner.
+		return noAdvisoryEntry, symbolWitness{}, true
+	}
+	return measuredOwners[0], witnesses[measuredOwners[0]].witness, true
 }
 
 // bindPackageSource ties a relative sub-package subject to the advisory by

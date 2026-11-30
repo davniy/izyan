@@ -157,7 +157,8 @@ func runPreMeasureSpecs(ctx context.Context, env Env, specs []preMeasureSpec) []
 				}
 				spec := specs[i]
 				obs := Observation{Kind: spec.kind, Args: spec.args}
-				result, hash, err := ExecuteObservation(ctx, env, spec.kind, spec.args)
+				focus := spec.readMeta.readFocus()
+				result, hash, err := executeObservation(ctx, env, spec.kind, spec.args, focus)
 				if err != nil {
 					// A context that ended mid-scan did not measure anything;
 					// only a completed scan (with a real error) is observable.
@@ -168,6 +169,7 @@ func runPreMeasureSpecs(ctx context.Context, env Env, specs []preMeasureSpec) []
 				} else {
 					obs.Result = result
 					obs.Hash = hash
+					obs.Focus = focus
 					obs.readMeta = spec.readMeta
 				}
 				results[i] = preMeasureResult{obs: obs, done: true}

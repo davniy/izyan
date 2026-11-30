@@ -1783,8 +1783,8 @@ func ServeAgent() {}
 // applies to a lexical negative.
 const lazyGovulncheckSymbolStream = `{"config":{"scanner_version":"v1.9.0","go_version":"go1.26.1","db":"https://vuln.go.dev","db_last_modified":"2026-11-24T15:56:00Z"}}
 {"SBOM":{"go_version":"go1.26.1","modules":[{"path":"example.com/vulnlib","version":"v1.0.0"}]}}
-{"osv":{"id":"GO-2024-0001","aliases":["CVE-2024-0001"],"affected":[{"package":{"ecosystem":"Go","name":"example.com/vulnlib"},"ecosystem_specific":{"imports":[{"path":"example.com/vulnlib","symbols":["Run"]}]}}]}}
-{"finding":{"osv":"GO-2024-0001","fixed_version":"v1.2.0","trace":[{"module":"example.com/vulnlib","package":"example.com/vulnlib","function":"Run","position":{"filename":"run.go","line":10}},{"module":"example.com/product","function":"ServeAgent","position":{"filename":"main.go","line":5}}]}}
+{"osv":{"id":"CVE-2024-0001","aliases":["GO-2024-0001"],"affected":[{"package":{"ecosystem":"Go","name":"example.com/vulnlib"},"ecosystem_specific":{"imports":[{"path":"example.com/vulnlib","symbols":["Run"]}]}}]}}
+{"finding":{"osv":"CVE-2024-0001","fixed_version":"v1.2.0","trace":[{"module":"example.com/vulnlib","package":"example.com/vulnlib","function":"Run","position":{"filename":"run.go","line":10}},{"module":"example.com/product","function":"ServeAgent","position":{"filename":"main.go","line":5}}]}}
 `
 
 // lazyNoSymbolOSV is the same advisory package without a symbol list: the
@@ -3046,7 +3046,21 @@ replace example.com/vulnlib => ../vulnlib
 			Package:   "example.com/affected",
 			Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.0.0"}},
 		})
-		d := runReleaseClosure(t, releaseClosureRepo(t), t.TempDir(), adv, uncertain, Config{})
+		// The second entry's module must be selected for the product to own
+		// an obligation: a module outside the build is closed by absence, not
+		// reported as uncovered. The selected release lies inside the range,
+		// so the release form cannot clear it.
+		repo := releaseClosureRepo(t)
+		writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+
+require (
+	example.com/affected v0.9.0
+	example.com/vulnlib v1.3.0
+)
+`)
+		d := runReleaseClosure(t, repo, t.TempDir(), adv, uncertain, Config{})
 		if d.Category != CategoryUncertain || d.Verdict != VerdictUnknown {
 			t.Fatalf("a partial release proof decided the case: %s/%s", d.Verdict, d.Category)
 		}
@@ -3489,7 +3503,7 @@ replace example.com/vulnlib => ../vulnlib
 		}
 	})
 
-	t.Run("accepted positive is replaced", func(t *testing.T) {
+	t.Run("a not_affected version does not carry a positive; closure still closes", func(t *testing.T) {
 		repo := releaseClosureRepo(t)
 		adv := releaseClosureAdvisory("Run")
 		graph, err := LoadModuleGraph(repo)
@@ -3518,8 +3532,11 @@ replace example.com/vulnlib => ../vulnlib
 			Claims:   claims,
 			Policy:   decide(CategoryVulnerable, claims, adv, nil),
 		}
-		if !answer.Policy.Accepted {
-			t.Fatalf("the positive fixture is not accepted before closure: %+v", answer.Policy)
+		if answer.Policy.Accepted {
+			t.Fatalf("a known not_affected version carried a positive: %+v", answer.Policy)
+		}
+		if !strings.Contains(strings.Join(answer.Policy.Reasons, " "), "vulnerable needs the module version and the reachability from one advisory entry") {
+			t.Fatalf("positive rejection = %v, want the entry-eligibility reason", answer.Policy.Reasons)
 		}
 		applyReleaseClosure(ctx, env, adv, obs, &answer)
 		if answer.Category != CategoryCodeNotPresent || !answer.Policy.Accepted {

@@ -203,3 +203,33 @@ What stays undecided, and why:
 The two residual false positives (podman CVE-2024-37298, k8s CVE-2024-24786)
 are lexical truths: the vulnerable call is really made, and the bench's label
 rests on data flow that neither a lexical check nor a call graph sees.
+
+## The advisory-entries round (runs 53–54)
+
+The final binary decides 21 of 30 VEX cases (19 correct, 0 false-safe) and 75
+of 99 corporate tickets (67 agreeing, 1 false-safe, 7 false positives). The
+abstentions are not one mechanism:
+
+* **Ten negatives whose claims do not cover every advisory path.** A grpc
+  entry lists `internal/transport` and `internal/xds/server`; the model
+  measured the second absent and left the first unmeasured although the
+  product imports it. The per-entry and the advisory-wide forms both refuse
+  this, correctly: the present path is where the vulnerable code lives.
+* **Six failed decisive claims.** `govulncheck` reports UNVERIFIED for a
+  generator's output, and the model had marked the graph claim decisive; a
+  failing decisive claim vetoes the answer by design, and the lexical paths
+  stay open because the model did not measure them.
+* **Two control-gap rejections.** The TLS minimum-version and x/net tickets
+  carry a verified reachable trace and a quoted control the tracer did not
+  place on that path; they were false positives before and are UNKNOWN now.
+* **Three model abstentions and two mixed-entry positives.** One advisory
+  entry names the route, another the version; the ownership pairing wants the
+  same one, and the model split them.
+* **One present advisory path.** A module-level record whose module the
+  product imports cannot close by import absence.
+
+The five symbol-occurrence false positives and the two fuzz-harness
+transitive ones are lexical truths of the bench's data-flow labels, the class
+the corpus has always carried (podman CVE-2024-37298, k8s CVE-2024-24786 at
+the VEX side). The release-form false-safe is the ticket the human closed by
+upgrading; the mapped snapshot already carries the fixed release.

@@ -4,6 +4,9 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"go/ast"
+	"go/build"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -35,6 +38,16 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 	}
 	c.coverageModule = ""
 	c.graphAllEntries = false
+	c.graphEntries = nil
+	c.graphRecord = ""
+	c.graphPackage = ""
+	c.graphModule = ""
+	c.entryOwners = nil
+	if !env.binderTrusted {
+		c.boundPackage = ""
+		c.boundDeclaration = ""
+	}
+	c.OwnerModule = ""
 	c.generatedModules = nil
 	c.generatedPackages = nil
 	subject := strings.TrimSpace(c.Subject)
@@ -50,10 +63,15 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 		if err != nil {
 			return StatusUnverified, err.Error()
 		}
-		owners := advisoryEntriesForSymbolMeasurement(ctx, env, c.Scope, c.Subject, hits)
+		owners, witnesses := advisoryEntriesForSymbolMeasurement(ctx, env, c.Scope, c.Check, c.Subject, hits)
 		if !stampEntry(env, c, owners) {
 			return StatusUnverified, entryVerificationReason(env)
 		}
+		preferred := ""
+		if witness, ok := witnesses[c.Entry]; ok {
+			preferred = witness.packagePath
+		}
+		setClaimOwnerModule(env, c, c.Entry, preferred)
 		present := len(hits) > 0
 		if c.Check == CheckSymbolPresent {
 			if present {
@@ -96,6 +114,7 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 		if !stampEntry(env, c, owners) {
 			return StatusUnverified, entryVerificationReason(env)
 		}
+		setClaimOwnerModule(env, c, c.Entry, subject)
 		if c.Check == CheckOccurrence {
 			if len(hits) > 0 {
 				return StatusVerified, describeHits(hits, "occurrence", "occurrences", c.Subject, c.Scope)
@@ -188,12 +207,18 @@ func dependencySourceScope(scope Scope) bool {
 
 // checkSymbolCallSites decides symbol_live and symbol_not_live from the call
 // sites of the symbol's last name segment inside the packages that declare it.
-// A comment mention, the symbol's own declaration and a same-named call in
-// another package never make it live: the question is whether the library's
-// code in the declaring package invokes it.
+// A comment mention, the symbol's own declaration and a call on another
+// explicit receiver type never make it live: the question is whether the
+// library's code in the declaring package invokes that method. A qualified
+// subject is searched by the bare method name so a method value is visible;
+// individual AST selectors decide the receiver.
 func checkSymbolCallSites(ctx context.Context, env Env, c *Claim, subject string) (VerifyStatus, string) {
 	name := lastSegment(subject, ".")
-	hits, cov, err := SearchHits(ctx, env, c.Scope, name+"(")
+	search := name + "("
+	if strings.Contains(subject, ".") {
+		search = name
+	}
+	hits, cov, err := SearchHits(ctx, env, c.Scope, search)
 	if err != nil {
 		return StatusUnverified, err.Error()
 	}
@@ -241,12 +266,11 @@ func checkSymbolCallSites(ctx context.Context, env Env, c *Claim, subject string
 		return StatusUnverified, fmt.Sprintf("symbol not declared in %s nor in an affected module source: %s", c.Scope, name)
 	}
 	sortHits(hits)
-	declared := make(map[string]struct{}, len(decls))
 	dirs := make(map[string]bool, len(decls))
 	for _, h := range decls {
-		declared[fmt.Sprintf("%s:%d", h.Path, h.Line)] = struct{}{}
 		dirs[hitDir(h.Path)] = true
 	}
+	classifier := newSymbolHitClassifier(env, subject, name)
 	callSites := make([]Hit, 0, len(hits))
 	for _, h := range hits {
 		// Inside one dependency source only the declaring package counts:
@@ -258,10 +282,7 @@ func checkSymbolCallSites(ctx context.Context, env Env, c *Claim, subject string
 		if strings.HasPrefix(strings.TrimSpace(h.Text), "//") {
 			continue
 		}
-		if _, ok := declared[fmt.Sprintf("%s:%d", h.Path, h.Line)]; ok {
-			continue
-		}
-		if !strings.Contains(h.Text, name+"(") {
+		if classifier.classify(h) == symbolCallNone {
 			continue
 		}
 		callSites = append(callSites, h)
@@ -275,10 +296,15 @@ func checkSymbolCallSites(ctx context.Context, env Env, c *Claim, subject string
 	if c.Check == CheckSymbolNotLive {
 		measured = decls
 	}
-	owners := advisoryEntriesForSymbolMeasurement(ctx, env, c.Scope, subject, measured)
+	owners, witnesses := advisoryEntriesForSymbolMeasurement(ctx, env, c.Scope, c.Check, subject, measured)
 	if !stampEntry(env, c, owners) {
 		return StatusUnverified, entryVerificationReason(env)
 	}
+	preferred := ""
+	if witness, ok := witnesses[c.Entry]; ok {
+		preferred = witness.packagePath
+	}
+	setClaimOwnerModule(env, c, c.Entry, preferred)
 	live := len(callSites) > 0
 	if c.Check == CheckSymbolLive {
 		if live {
@@ -338,7 +364,11 @@ func measureSymbolClosure(ctx context.Context, env Env, subject, name string) (s
 		if err != nil {
 			return m, err
 		}
-		hits, hitCov, err := SearchHits(ctx, env, scope, name+"(")
+		search := name + "("
+		if strings.Contains(subject, ".") {
+			search = name
+		}
+		hits, hitCov, err := SearchHits(ctx, env, scope, search)
 		if err != nil {
 			return m, err
 		}
@@ -546,6 +576,612 @@ func hitDir(path string) string {
 	return ""
 }
 
+// symbolCallClass is how one hit line uses a method name.
+type symbolCallClass int
+
+const (
+	symbolCallNone symbolCallClass = iota
+	symbolCallAmbiguous
+	symbolCallMatch
+)
+
+// symbolHitClassifier resolves the receiver of every selector expression that
+// names the subject's method on a hit line. A method is live when a selector
+// or method expression names it on the advisory receiver type. A selector is
+// not live only on a receiver the hit file and its package establish as
+// another type: a plain struct the file declares, bound to that declaration
+// at the selector, that the advisory receiver is not aliased or promoted to.
+// Everything else (a variable, a parameter, an index, a call result, a field,
+// an import, a type declared elsewhere, an interface, a struct that embeds
+// something, an identity the package does not settle) is ambiguous and stays
+// live, so a negative never turns an unproven receiver into absence.
+type symbolHitClassifier struct {
+	env       Env
+	name      string
+	receiver  string
+	qualified bool
+	declPkg   string
+	mainPath  string
+	pkgTypes  map[string]pkgTypeTable
+	fset      *token.FileSet
+	files     map[string]map[int]symbolCallClass
+	failed    map[string]bool
+}
+
+func newSymbolHitClassifier(env Env, subject, name string) *symbolHitClassifier {
+	parts := strings.Split(subject, ".")
+	c := &symbolHitClassifier{
+		env:       env,
+		name:      name,
+		qualified: len(parts) > 1,
+		fset:      token.NewFileSet(),
+		files:     map[string]map[int]symbolCallClass{},
+		pkgTypes:  map[string]pkgTypeTable{},
+		failed:    map[string]bool{},
+	}
+	if c.qualified {
+		c.receiver = strings.Trim(parts[len(parts)-2], "()*[] \t")
+	}
+	c.declPkg = advisorySymbolPackage(env.Advisory, subject)
+	if env.Graph != nil {
+		c.mainPath = env.Graph.MainPath
+	}
+	return c
+}
+
+// classify reports how one hit line uses the symbol. An unreadable or
+// unparseable hit file is ambiguous, never a negative.
+func (c *symbolHitClassifier) classify(hit Hit) symbolCallClass {
+	lines, cached := c.files[hit.Path]
+	if !cached {
+		parsed := false
+		lines, parsed = c.classifyFile(hit.Path)
+		c.files[hit.Path] = lines
+		c.failed[hit.Path] = !parsed
+	}
+	if c.failed[hit.Path] {
+		return symbolCallAmbiguous
+	}
+	return lines[hit.Line]
+}
+
+func (c *symbolHitClassifier) classifyFile(display string) (map[int]symbolCallClass, bool) {
+	full := c.filePath(display)
+	if full == "" {
+		return nil, false
+	}
+	src, err := os.ReadFile(full)
+	if err != nil || len(src) > scanMaxFileBytes {
+		return nil, false
+	}
+	// Object resolution stays on: a receiver identifier is trusted only when
+	// it resolves at the selector, so a local binding that shadows a type or an
+	// import is never mistaken for it.
+	file, err := parser.ParseFile(c.fset, display, src, 0)
+	if err != nil || file == nil {
+		return nil, false
+	}
+	lines := map[int]symbolCallClass{}
+	record := func(line int, class symbolCallClass) {
+		if line <= 0 {
+			return
+		}
+		if class > lines[line] {
+			lines[line] = class
+		}
+	}
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.SelectorExpr:
+			if n.Sel == nil || n.Sel.Name != c.name {
+				return true
+			}
+			class := symbolCallMatch
+			if c.qualified {
+				class = c.receiverClass(n.X, filepath.Dir(full), c.packagePath(display))
+			}
+			record(c.fset.Position(n.Pos()).Line, class)
+			record(c.fset.Position(n.Sel.Pos()).Line, class)
+		case *ast.CallExpr:
+			fun, ok := n.Fun.(*ast.Ident)
+			if !ok || fun.Name != c.name {
+				return true
+			}
+			if c.qualified {
+				// A bare call can name a promoted method of an embedded
+				// field; its receiver is not established by the syntax.
+				record(c.fset.Position(n.Pos()).Line, symbolCallAmbiguous)
+				return true
+			}
+			record(c.fset.Position(n.Pos()).Line, symbolCallMatch)
+		}
+		return true
+	})
+	return lines, true
+}
+
+// receiverClass compares one selector's X expression with the subject's
+// receiver. The receiver is another type only when its identifier is
+// established at that selector as a declaration the hit file makes: a struct
+// with no embedded field that the package shows to be a different type from
+// the receiver. Every other spelling (a local binding, an index, a call
+// result, a field, an import — which may re-export the method as a value — a
+// type declared in another file, an identity the package does not settle)
+// proves nothing.
+func (c *symbolHitClassifier) receiverClass(expr ast.Expr, dir, pkgPath string) symbolCallClass {
+	if c.receiver == "" {
+		return symbolCallAmbiguous
+	}
+	id, plain := receiverIdent(expr)
+	if !plain || id == nil {
+		return symbolCallAmbiguous
+	}
+	if id.Name == c.receiver {
+		return symbolCallMatch
+	}
+	// The parser binds every identifier a declaration of this file reaches,
+	// including a local binding that shadows a type. An unbound identifier is
+	// an import of this file or a declaration of another file; what it denotes
+	// is not resolved here.
+	if id.Obj == nil {
+		return symbolCallAmbiguous
+	}
+	if spec, ok := id.Obj.Decl.(*ast.TypeSpec); ok && plainStructType(spec, c.name) {
+		return c.receiverDiffersFrom(spec.Name.Name, dir, pkgPath)
+	}
+	return symbolCallAmbiguous
+}
+
+// aliasMaxDepth bounds the chain of type aliases one identifier is followed
+// through; a longer chain, or a cycle, leaves the identity unresolved.
+const aliasMaxDepth = 8
+
+// pkgTypeTable is what one package directory declares at package scope. A
+// name declared in more than one file is kept as a conflict: build
+// constraints and test files decide which declaration is active, and the
+// table reads every file alike. methods counts, per type, the methods
+// declared in files without a build constraint: a method declared only under
+// one is not known to exist in the build.
+type pkgTypeTable struct {
+	specs    map[string][]*ast.TypeSpec
+	methods  map[string]map[string]int
+	complete bool
+}
+
+// packageTypes reads every Go file of the directory once. complete is false
+// when a file could not be read or parsed: a type missing from the table is
+// then unresolved rather than declared elsewhere.
+func (c *symbolHitClassifier) packageTypes(dir string) pkgTypeTable {
+	if table, ok := c.pkgTypes[dir]; ok {
+		return table
+	}
+	table := pkgTypeTable{
+		specs:    map[string][]*ast.TypeSpec{},
+		methods:  map[string]map[string]int{},
+		complete: true,
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		table.complete = false
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		info, err := entry.Info()
+		if err != nil || info.Size() > scanMaxFileBytes {
+			table.complete = false
+			continue
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			table.complete = false
+			continue
+		}
+		// Comments are kept: a build constraint is read from them.
+		parsed, err := parser.ParseFile(token.NewFileSet(), path, src, parser.SkipObjectResolution|parser.ParseComments)
+		if err != nil || parsed == nil {
+			table.complete = false
+			continue
+		}
+		// A method counts only when its file is in the package under every
+		// platform: without a build constraint, a platform suffix or a test
+		// name. It is checked once per file, when a method is met.
+		neutral, checked := false, false
+		for _, decl := range parsed.Decls {
+			switch d := decl.(type) {
+			case *ast.GenDecl:
+				if d.Tok != token.TYPE {
+					continue
+				}
+				for _, spec := range d.Specs {
+					if ts, ok := spec.(*ast.TypeSpec); ok {
+						table.specs[ts.Name.Name] = append(table.specs[ts.Name.Name], ts)
+					}
+				}
+			case *ast.FuncDecl:
+				if d.Recv == nil || len(d.Recv.List) != 1 {
+					continue
+				}
+				receiver, ok := methodReceiverName(d.Recv.List[0].Type)
+				if !ok {
+					continue
+				}
+				if !checked {
+					neutral = !hasBuildConstraint(parsed) && !importsC(parsed) && platformNeutral(dir, name)
+					checked = true
+				}
+				if !neutral || strings.HasSuffix(name, "_test.go") {
+					continue
+				}
+				if table.methods[receiver] == nil {
+					table.methods[receiver] = map[string]int{}
+				}
+				table.methods[receiver][d.Name.Name]++
+			}
+		}
+	}
+	c.pkgTypes[dir] = table
+	return table
+}
+
+// hasBuildConstraint reports whether a file carries a build constraint: the
+// active set of its declarations then depends on the build.
+func hasBuildConstraint(file *ast.File) bool {
+	for _, group := range file.Comments {
+		for _, comment := range group.List {
+			if constraint.IsGoBuild(comment.Text) || constraint.IsPlusBuild(comment.Text) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// importsC reports whether a file is a cgo file: the toolchain leaves it out
+// of a build with cgo disabled.
+func importsC(file *ast.File) bool {
+	for _, spec := range file.Imports {
+		if spec.Path == nil {
+			continue
+		}
+		if path, err := strconv.Unquote(spec.Path.Value); err == nil && path == "C" {
+			return true
+		}
+	}
+	return false
+}
+
+// platformNeutral reports whether the toolchain includes a file in its package
+// under every platform: an implicit filename constraint such as _windows or
+// _amd64, a name starting with an underscore or a dot, or a build constraint
+// selects it for some platforms only.
+func platformNeutral(dir, name string) bool {
+	for _, platform := range [][2]string{{"linux", "amd64"}, {"windows", "arm64"}, {"darwin", "amd64"}, {"js", "wasm"}} {
+		ctx := build.Default
+		ctx.GOOS, ctx.GOARCH = platform[0], platform[1]
+		if match, err := ctx.MatchFile(dir, name); err != nil || !match {
+			return false
+		}
+	}
+	return true
+}
+
+// methodReceiverName is the type name a method is declared on, under a star,
+// parentheses or a type parameter list.
+func methodReceiverName(expr ast.Expr) (string, bool) {
+	switch e := expr.(type) {
+	case *ast.IndexExpr:
+		return methodReceiverName(e.X)
+	case *ast.IndexListExpr:
+		return methodReceiverName(e.X)
+	}
+	id, plain := receiverIdent(expr)
+	if !plain {
+		return "", false
+	}
+	return id.Name, true
+}
+
+// receiverDiffersFrom reports whether the advisory receiver is a type other
+// than the plain struct a selector is called on. The identity is settled only
+// inside the package the advisory names for the symbol, by a declaration that
+// package makes exactly once in files that were all read: a same-named type
+// in another package is not the receiver, and a receiver the package does not
+// declare may be a public alias another package gives to the struct. When
+// the receiver is another type, its method may still be the called struct's,
+// promoted through an embedded field, unless the receiver's own declaration
+// settles it. Anything unsettled is ambiguous.
+func (c *symbolHitClassifier) receiverDiffersFrom(structName, dir, pkgPath string) symbolCallClass {
+	if pkgPath == "" || pkgPath != c.declPkg {
+		return symbolCallAmbiguous
+	}
+	table := c.packageTypes(dir)
+	if !table.complete || len(table.specs[c.receiver]) != 1 {
+		return symbolCallAmbiguous
+	}
+	name, ok := resolveTypeAlias(table, table.specs[c.receiver][0], 0)
+	if !ok {
+		return symbolCallAmbiguous
+	}
+	if name == structName {
+		return symbolCallMatch
+	}
+	return receiverImplementationDiffers(table, name, c.name)
+}
+
+// receiverImplementationDiffers reports whether the method name reached
+// through a receiver type is an implementation other than the called
+// struct's. A receiver whose underlying structure embeds nothing promotes
+// nothing; one that declares the method itself shadows any promoted one; every
+// other receiver may promote the called struct's method and stays live.
+func receiverImplementationDiffers(table pkgTypeTable, receiver, name string) symbolCallClass {
+	specs := table.specs[receiver]
+	if len(specs) != 1 {
+		return symbolCallAmbiguous
+	}
+	settled, embeds := underlyingEmbeds(table, specs[0], 0)
+	if !settled || (embeds && table.methods[receiver][name] == 0) {
+		return symbolCallAmbiguous
+	}
+	return symbolCallNone
+}
+
+// underlyingEmbeds follows a defined type's underlying structure and reports
+// whether it can promote a method: a struct with an embedded field, or an
+// interface. settled is false when the structure cannot be followed to the
+// end.
+func underlyingEmbeds(table pkgTypeTable, spec *ast.TypeSpec, depth int) (settled, embeds bool) {
+	return underlyingExprEmbeds(table, spec.Type, depth)
+}
+
+func underlyingExprEmbeds(table pkgTypeTable, expr ast.Expr, depth int) (settled, embeds bool) {
+	if depth >= aliasMaxDepth {
+		return false, false
+	}
+	switch t := expr.(type) {
+	case *ast.StructType:
+		if t.Fields != nil {
+			for _, field := range t.Fields.List {
+				if len(field.Names) == 0 {
+					return true, true
+				}
+			}
+		}
+		return true, false
+	case *ast.InterfaceType:
+		return true, true
+	case *ast.ParenExpr:
+		return underlyingExprEmbeds(table, t.X, depth+1)
+	case *ast.Ident:
+		switch len(table.specs[t.Name]) {
+		case 0:
+			// A basic type can promote nothing; any other name the package
+			// does not declare may be a dot-imported interface.
+			if basicGoType(t.Name) {
+				return true, false
+			}
+			return false, false
+		case 1:
+			return underlyingEmbeds(table, table.specs[t.Name][0], depth+1)
+		}
+		return false, false
+	case *ast.SelectorExpr:
+		// A type of another package may be an interface the called struct
+		// implements; its structure is not read here.
+		return false, false
+	case *ast.IndexExpr:
+		return underlyingInstantiationEmbeds(table, t.X, depth)
+	case *ast.IndexListExpr:
+		return underlyingInstantiationEmbeds(table, t.X, depth)
+	}
+	return true, false
+}
+
+// underlyingInstantiationEmbeds follows the generic type an instantiation
+// names to its declaration.
+func underlyingInstantiationEmbeds(table pkgTypeTable, expr ast.Expr, depth int) (settled, embeds bool) {
+	id, ok := expr.(*ast.Ident)
+	if !ok || len(table.specs[id.Name]) != 1 {
+		return false, false
+	}
+	return underlyingEmbeds(table, table.specs[id.Name][0], depth+1)
+}
+
+// packagePath is the Go package path of a hit: a module source's module path
+// and the file's directory, a vendored package's directory, or the product's
+// module path and the file's directory. It is empty when it cannot be
+// established.
+func (c *symbolHitClassifier) packagePath(display string) string {
+	display = strings.TrimSpace(display)
+	if rest, ok := strings.CutPrefix(display, "mod:"); ok {
+		at := strings.IndexByte(rest, '@')
+		if at <= 0 {
+			return ""
+		}
+		module, tail := rest[:at], rest[at+1:]
+		// tail is <version>/<file>.
+		slash := strings.IndexByte(tail, '/')
+		if slash < 0 {
+			return ""
+		}
+		file := tail[slash+1:]
+		if dir := strings.LastIndexByte(file, '/'); dir >= 0 {
+			return module + "/" + file[:dir]
+		}
+		return module
+	}
+	if rest, ok := strings.CutPrefix(display, "vendor/"); ok {
+		if slash := strings.LastIndexByte(rest, '/'); slash >= 0 {
+			return rest[:slash]
+		}
+		return ""
+	}
+	if c.mainPath == "" {
+		return ""
+	}
+	if slash := strings.LastIndexByte(display, '/'); slash >= 0 {
+		return c.mainPath + "/" + display[:slash]
+	}
+	return c.mainPath
+}
+
+// advisorySymbolPackage is the import path that declares a symbol, when the
+// advisory names exactly one for it. Several import paths leave the package
+// unknown: the advisory keeps one symbol list for all of them.
+func advisorySymbolPackage(adv *Advisory, subject string) string {
+	if adv == nil {
+		return ""
+	}
+	found := ""
+	for _, pkg := range adv.Affected {
+		declared := false
+		for _, symbol := range pkg.Symbols {
+			if symbol == subject {
+				declared = true
+				break
+			}
+		}
+		if !declared {
+			continue
+		}
+		if len(pkg.ImportPaths) > 1 {
+			return ""
+		}
+		path := pkg.Package
+		if len(pkg.ImportPaths) == 1 {
+			path = pkg.ImportPaths[0]
+		}
+		if found != "" && found != path {
+			return ""
+		}
+		found = path
+	}
+	return found
+}
+
+// resolveTypeAlias follows a chain of type aliases declared in the package to
+// the type it denotes. ok is false unless the chain ends at a type this
+// package declares once: a type outside it may be an interface the called
+// struct implements, a cycle or a name declared in several files settles
+// nothing, and an unnamed or instantiated target is not followed.
+func resolveTypeAlias(table pkgTypeTable, spec *ast.TypeSpec, depth int) (name string, ok bool) {
+	if !spec.Assign.IsValid() {
+		return spec.Name.Name, true
+	}
+	if depth >= aliasMaxDepth {
+		return "", false
+	}
+	id, isIdent := unwrapType(spec.Type).(*ast.Ident)
+	if !isIdent || len(table.specs[id.Name]) != 1 {
+		return "", false
+	}
+	return resolveTypeAlias(table, table.specs[id.Name][0], depth+1)
+}
+
+// basicGoType reports whether a name is one of Go's predeclared basic types,
+// whose method sets are always empty.
+func basicGoType(name string) bool {
+	switch name {
+	case "bool", "string",
+		"int", "int8", "int16", "int32", "int64",
+		"uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+		"byte", "rune", "float32", "float64", "complex64", "complex128":
+		return true
+	}
+	return false
+}
+
+// plainStructType reports whether a type specification declares a
+// non-generic, non-alias struct with no embedded field and no field of the
+// selector's name: the one kind of declared type whose selector of that name
+// can neither promote the receiver's method nor hold it as a value.
+func plainStructType(ts *ast.TypeSpec, name string) bool {
+	if ts.TypeParams != nil || ts.Assign.IsValid() {
+		return false
+	}
+	st, ok := ts.Type.(*ast.StructType)
+	if !ok || st.Fields == nil {
+		return ok
+	}
+	for _, field := range st.Fields.List {
+		if len(field.Names) == 0 {
+			return false
+		}
+		for _, id := range field.Names {
+			if id.Name == name {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// unwrapType strips parentheses and stars from a type expression.
+func unwrapType(expr ast.Expr) ast.Expr {
+	for {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.StarExpr:
+			expr = e.X
+		default:
+			return expr
+		}
+	}
+}
+
+// receiverIdent unwraps a receiver expression to its type identifier, under
+// a star, parentheses or a composite literal's type. plain is false for
+// everything else: an index into a value, a call result, a field, a
+// qualified name.
+func receiverIdent(expr ast.Expr) (id *ast.Ident, plain bool) {
+	if lit, ok := expr.(*ast.CompositeLit); ok {
+		expr = unwrapType(lit.Type)
+	}
+	switch expr.(type) {
+	case *ast.Ident, *ast.ParenExpr, *ast.StarExpr:
+		id, _ := unwrapType(expr).(*ast.Ident)
+		return id, id != nil
+	}
+	return nil, false
+}
+
+// filePath resolves a hit's display path to the file the scan read: a module
+// source (mod:<module>@<version>/<file>) or a snapshot-relative path.
+func (c *symbolHitClassifier) filePath(display string) string {
+	display = strings.TrimSpace(display)
+	if strings.HasPrefix(display, "mod:") {
+		if c.env.Sources == nil {
+			return ""
+		}
+		rest := strings.TrimPrefix(display, "mod:")
+		at := strings.IndexByte(rest, '@')
+		if at <= 0 {
+			return ""
+		}
+		module := rest[:at]
+		tail := rest[at+1:]
+		slash := strings.IndexByte(tail, '/')
+		if slash < 0 {
+			return ""
+		}
+		tail = tail[slash+1:]
+		dir, _, ok := c.env.Sources.Resolve(module)
+		if !ok || dir == "" {
+			return ""
+		}
+		return filepath.Join(dir, filepath.FromSlash(tail))
+	}
+	_, full, err := snapshotPath(c.env.Repo, display)
+	if err != nil {
+		return ""
+	}
+	return full
+}
+
 // describeCallSites names the measured call sites, at most three, so the
 // reason carries evidence without growing with the library.
 func describeCallSites(sites []Hit, name string, scope Scope, dirs []string) string {
@@ -622,6 +1258,7 @@ func checkImportScopedOccurrence(env Env, c *Claim, subject string, hits []Hit, 
 	kept := 0
 	skipped := cov.Skipped
 	ownerSet := map[int]bool{}
+	ownerImports := map[int]map[string]bool{}
 	paths := make([]string, 0, len(counts))
 	for path := range counts {
 		paths = append(paths, path)
@@ -629,7 +1266,7 @@ func checkImportScopedOccurrence(env Env, c *Claim, subject string, hits []Hit, 
 	sort.Strings(paths)
 	for _, path := range paths {
 		n := counts[path]
-		owners, ok := fileImportsAdvisoryEntries(env, path, subject)
+		owners, matchedImports, ok := fileImportsAdvisoryEntries(env, path, subject)
 		if !ok {
 			skipped++
 			continue
@@ -651,6 +1288,12 @@ func checkImportScopedOccurrence(env Env, c *Claim, subject string, hits []Hit, 
 		kept += n
 		for _, owner := range owners {
 			ownerSet[owner] = true
+			if ownerImports[owner] == nil {
+				ownerImports[owner] = map[string]bool{}
+			}
+			for _, importPath := range matchedImports[owner] {
+				ownerImports[owner][importPath] = true
+			}
 		}
 	}
 	if kept == 0 {
@@ -668,6 +1311,36 @@ func checkImportScopedOccurrence(env Env, c *Claim, subject string, hits []Hit, 
 	if !stampEntry(env, c, owners) {
 		return StatusUnverified, entryVerificationReason(env)
 	}
+	selectedOwners := owners
+	if env.entryScoped {
+		selectedOwners = []int{env.entryTarget}
+	}
+	entryOwners := map[string]bool{}
+	for _, owner := range selectedOwners {
+		p, found := advisoryEntryAt(env.Advisory, owner)
+		if !found {
+			continue
+		}
+		for importPath := range ownerImports[owner] {
+			entryOwners[pathOwnerModule(env, p, importPath)] = true
+		}
+	}
+	if len(selectedOwners) != 1 || len(entryOwners) != 1 {
+		// Several entries, or several modules of one entry, supplied the
+		// matching imports: the owner is ambiguous, not the first import.
+		c.Entry = noAdvisoryEntry
+		c.OwnerModule = ""
+	} else {
+		// The matched import itself is the witness. Pick a deterministic
+		// spelling when several imports share the one owner module.
+		chosen := ""
+		for importPath := range ownerImports[selectedOwners[0]] {
+			if chosen == "" || importPath < chosen {
+				chosen = importPath
+			}
+		}
+		setClaimOwnerModule(env, c, c.Entry, chosen)
+	}
 	reason := fmt.Sprintf("%d of %d occurrences are in files importing %s (%q)", kept, len(hits), label, subject)
 	if skipped > 0 {
 		reason += fmt.Sprintf("; %d files skipped", skipped)
@@ -679,18 +1352,19 @@ func checkImportScopedOccurrence(env Env, c *Claim, subject string, hits []Hit, 
 // advisory entries that both own an imported path and name the symbol. ok is
 // false when the file cannot be read or parsed; such a file is skipped, never
 // counted against the file.
-func fileImportsAdvisoryEntries(env Env, path, subject string) (owners []int, ok bool) {
+func fileImportsAdvisoryEntries(env Env, path, subject string) (owners []int, matchedImports map[int][]string, ok bool) {
+	matchedImports = map[int][]string{}
 	_, full, err := snapshotPath(env.Repo, path)
 	if err != nil {
-		return nil, false
+		return nil, matchedImports, false
 	}
 	info, err := os.Stat(full)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > scanMaxFileBytes {
-		return nil, false
+		return nil, matchedImports, false
 	}
 	f, err := parser.ParseFile(token.NewFileSet(), full, nil, parser.ImportsOnly)
 	if err != nil || f == nil {
-		return nil, false
+		return nil, matchedImports, false
 	}
 	last := lastSegment(subject, ".")
 	seen := map[int]bool{}
@@ -711,10 +1385,11 @@ func fileImportsAdvisoryEntries(env Env, path, subject string) (owners []int, ok
 				seen[owner] = true
 				owners = append(owners, owner)
 			}
+			matchedImports[owner] = appendUniqueString(matchedImports[owner], importPath)
 		}
 	}
 	sort.Ints(owners)
-	return owners, true
+	return owners, matchedImports, true
 }
 
 // advisorySymbolImportScope scopes an advisory symbol occurrence to the import
@@ -959,6 +1634,7 @@ func checkTransitiveImport(ctx context.Context, env Env, c *Claim, subject strin
 		if !stampEntry(env, c, owners) {
 			return StatusUnverified, entryVerificationReason(env)
 		}
+		setClaimOwnerModule(env, c, c.Entry, terminal)
 		if match.advisoryPath != "" {
 			return StatusVerified, fmt.Sprintf("%s:%d imports %s, which imports %s",
 				match.file, match.line, match.importPath, match.advisoryPath)
@@ -1482,6 +2158,13 @@ func checkModuleVersion(env Env, c *Claim, subject string) (VerifyStatus, string
 	if subject == stdlibPackage {
 		return checkStdlibModuleVersion(env, c, want)
 	}
+	if stdlibEntryNamesPackage(env.Advisory, subject) {
+		if strings.EqualFold(want, "absent") {
+			return StatusRefuted, fmt.Sprintf("%s is a standard-library package named by the advisory's stdlib entry, never an absent module; the stdlib entry is closed by the go language minimum or measured code evidence", subject)
+		}
+		return StatusUnverified, fmt.Sprintf("%s is a standard-library package named by the advisory's stdlib entry; stdlib version claims use subject %s", subject, stdlibPackage)
+	}
+	c.OwnerModule = subject
 	graph, err := LoadModuleGraph(env.Repo)
 	if err != nil {
 		return StatusUnverified, "module graph: " + err.Error()
@@ -1523,71 +2206,80 @@ func checkModuleVersion(env Env, c *Claim, subject string) (VerifyStatus, string
 }
 
 // checkStdlibModuleVersion verifies a module_version claim whose subject is
-// the standard library pseudo-module. The fact is the snapshot's measured
-// toolchain, never a selected module: a concrete pin is compared with the
-// entry's intervals; a language minimum can only prove not_affected when it is
-// at or above every fixed bound. An exact version want is accepted on a
-// measured pin; a classification want is accepted only when the measured fact
-// proves that classification.
+// the standard library pseudo-module. The only enforced fact is the go
+// directive's language minimum: a toolchain directive is a suggestion, not a
+// measurement of the toolchain that built the product. The claim verifies
+// not_affected only when the enforced minimum is at or above every fixed bound
+// of the scoped stdlib entry under Go's own version ordering. No exact
+// installed release or affected classification can be established here.
 func checkStdlibModuleVersion(env Env, c *Claim, want string) (VerifyStatus, string) {
-	entryIndex := advisoryStdlibEntry(env.Advisory)
-	if entryIndex < 0 {
+	owners := advisoryStdlibEntries(env.Advisory)
+	if len(owners) == 0 {
 		return StatusUnverified, "the advisory names no stdlib entry"
 	}
-	entry, _ := advisoryEntryAt(env.Advisory, entryIndex)
-	if !stampEntry(env, c, []int{entryIndex}) {
-		return StatusUnverified, entryVerificationReason(env)
+	c.OwnerModule = stdlibPackage
+	selected := owners
+	if env.entryScoped {
+		if !containsEntry(owners, env.entryTarget) {
+			return StatusUnverified, entryVerificationReason(env)
+		}
+		selected = []int{env.entryTarget}
+		c.Entry = env.entryTarget
+	} else if len(owners) == 1 {
+		c.Entry = owners[0]
+	} else {
+		// Several stdlib entries share the pseudo-module name: an unscoped
+		// claim owns no single entry.
+		c.Entry = noAdvisoryEntry
 	}
 	fact := measureToolchain(env.Repo)
 	if strings.EqualFold(want, "absent") {
 		return StatusRefuted, "stdlib is the standard library, never an absent module; use the toolchain version"
 	}
-	status := stdlibVersionStatus(entry, fact)
-	note := stdlibVersionNote(fact, status)
-	switch {
-	case fact.status == toolchainStatusUnknown:
-		return StatusUnverified, fmt.Sprintf("stdlib toolchain version is unknown; limitation %s", fact.limitation)
-	case isClassificationWant(want):
-		if fact.status == toolchainStatusMinimum {
-			// A language minimum is a lower bound: it can never prove the
-			// installed toolchain affected, and it proves not_affected only
-			// through the every-fix bound checked above. Every other outcome
-			// keeps the limitation rather than inventing a patch release.
-			if strings.EqualFold(want, string(VersionNotAffected)) && status == VersionNotAffected {
-				c.VersionStatus = status
-				return StatusVerified, fmt.Sprintf("stdlib: %s", note)
-			}
-			return StatusUnverified, fmt.Sprintf("stdlib: %s; limitation %s", note, fact.limitation)
+	first, _ := advisoryEntryAt(env.Advisory, selected[0])
+	note := stdlibVersionNote(fact, VersionUnknown)
+	if !strings.EqualFold(want, string(VersionNotAffected)) {
+		// Only want not_affected has a proof. An exact Go release or an
+		// affected classification would need the toolchain that built the
+		// product; the directive is not that measurement.
+		limitation := stdlibNotAffectedLimitation(first, fact)
+		if limitation == "" {
+			limitation = toolchainMinimumLimitation
 		}
-		if status == VersionUnknown {
-			return StatusUnverified, fmt.Sprintf("stdlib: %s; the measured toolchain cannot be classified against the entry", note)
+		return StatusUnverified, fmt.Sprintf("stdlib: %s; limitation %s", note, limitation)
+	}
+	agreed := true
+	for _, entryIndex := range selected {
+		entry, _ := advisoryEntryAt(env.Advisory, entryIndex)
+		if stdlibVersionStatus(entry, fact) != VersionNotAffected {
+			agreed = false
+			break
 		}
-		if strings.EqualFold(want, string(status)) {
-			c.VersionStatus = status
-			return StatusVerified, fmt.Sprintf("stdlib: %s", note)
+	}
+	if !agreed {
+		limitation := stdlibNotAffectedLimitation(first, fact)
+		if limitation == "" {
+			limitation = toolchainMinimumLimitation
 		}
-		return StatusRefuted, fmt.Sprintf("stdlib: %s; want %s; advisory: %s", note, want, status)
+		if len(selected) > 1 {
+			return StatusUnverified, fmt.Sprintf("stdlib: %s; the stdlib entries disagree; limitation %s", note, limitation)
+		}
+		return StatusUnverified, fmt.Sprintf("stdlib: %s; limitation %s", note, limitation)
 	}
-	if fact.status != toolchainStatusMeasured {
-		return StatusUnverified, fmt.Sprintf("stdlib: %s; limitation %s", note, fact.limitation)
-	}
-	measured := normalizeGoRelease(fact.directive)
-	wanted := normalizeGoRelease(want)
-	if measured == "" || wanted == "" {
-		return StatusUnverified, fmt.Sprintf("stdlib: %q is not a Go release", want)
-	}
-	if semver.Compare(measured, wanted) != 0 {
-		return StatusRefuted, fmt.Sprintf("stdlib: the measured toolchain is %s; want %s; advisory: %s", fact.directive, want, status)
-	}
-	c.VersionStatus = status
-	return StatusVerified, fmt.Sprintf("stdlib: the measured toolchain is %s; want %s; %s", fact.directive, want, note)
+	c.VersionStatus = VersionNotAffected
+	c.ReplacedBy = ""
+	c.entryOwners = append(c.entryOwners[:0], selected...)
+	return StatusVerified, fmt.Sprintf("stdlib: %s", stdlibVersionNote(fact, VersionNotAffected))
 }
 
-// isClassificationWant reports whether a stdlib want asks for the advisory's
-// classification rather than naming a concrete Go release.
-func isClassificationWant(want string) bool {
-	return strings.EqualFold(want, string(VersionAffected)) ||
-		strings.EqualFold(want, string(VersionNotAffected))
+// containsEntry reports whether entries contains one index.
+func containsEntry(entries []int, want int) bool {
+	for _, entry := range entries {
+		if entry == want {
+			return true
+		}
+	}
+	return false
 }
 
 // moduleVersionSuffix is the tail of every verified module_version reason: the

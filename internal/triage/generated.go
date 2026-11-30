@@ -624,6 +624,9 @@ func checkGeneratedCode(ctx context.Context, env Env, c *Claim, subject string) 
 		}
 		c.generatedModules = append([]string(nil), res.modules...)
 		c.generatedPackages = append([]string(nil), res.packages...)
+		if len(res.modules) == 1 {
+			c.OwnerModule = res.modules[0]
+		}
 	}
 	return StatusVerified, fmt.Sprintf(
 		"generated_code %s status=pre_fix: a checked-in artifact among %d carries the installed generator's emission (%d installed-only lines, %d fixed-only lines); %s; %s",

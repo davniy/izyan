@@ -2782,14 +2782,15 @@ func TestGovulncheckOutsideBuildGraph(t *testing.T) {
 		}
 	})
 
-	t.Run("one affected module loaded keeps the weaker reason", func(t *testing.T) {
+	t.Run("one loaded entry leaves the other entry covered", func(t *testing.T) {
 		multi := advisory(module)
 		multi.Affected = append(multi.Affected,
 			AffectedPackage{Ecosystem: "Go", Package: "example.com/also-absent"})
 		modules := map[string]string{"example.com/app": "", module: "v0.3.7"}
 		status, reason := check(multi, complete(modules), CheckGovulncheckUnreachable)
-		if status != StatusUnverified || reason != weaker {
-			t.Fatalf("unreachable = %s (%s), want the established reason", status, reason)
+		want := "govulncheck's build graph does not contain a module providing example.com/also-absent"
+		if status != StatusVerified || reason != want {
+			t.Fatalf("unreachable = %s (%s), want the absent sibling entry with %q", status, reason, want)
 		}
 	})
 
@@ -3131,8 +3132,10 @@ func TestDecideGovulncheckForms(t *testing.T) {
 		Ecosystem: "Go", Package: "example.com/dep",
 	}}}
 	importAbsent := Claim{ID: "c2", Role: RoleDecisive, Status: StatusVerified,
-		Check: CheckAbsence, Scope: ScopeFirstParty, Subject: "example.com/dep/api", Bound: true}
-	if got := decide(CategoryCodeNotReachable, []Claim{reachable, importAbsent}, packageLevel, nil); !got.Accepted {
+		Check: CheckAbsence, Scope: ScopeFirstParty, Subject: "example.com/dep", Bound: true}
+	symbolAbsent := Claim{ID: "c3", Role: RoleDecisive, Status: StatusVerified,
+		Check: CheckSymbolAbsent, Scope: ScopeFirstParty, Subject: "ServeAgent", Bound: true}
+	if got := decide(CategoryCodeNotReachable, []Claim{reachable, importAbsent, symbolAbsent}, packageLevel, nil); !got.Accepted {
 		t.Fatalf("package-level reachable trace vetoed a lexical negative: %+v", got)
 	}
 	if !hasReason(negativeContradicted.Reasons, "govulncheck finds a reachable vulnerable symbol (GO-2025-0001)") {
@@ -3200,12 +3203,13 @@ func TestPromptListsGovulncheckObservation(t *testing.T) {
 }
 
 // govulncheckLeanStream matches the advisory served by leanAdvisoryServer:
-// GO-2024-0001 is an alias of CVE-2024-0001 and reaches only package level, so
-// the call graph says the vulnerable symbol is not called.
+// the finding's own record is the primary CVE-2024-0001 record (GO-2024-0001
+// is recorded as an alias) and reaches only package level, so the call graph
+// says the vulnerable symbol is not called.
 const govulncheckLeanStream = `{"config":{"scanner_version":"v1.9.0","go_version":"go1.26.1","db":"https://vuln.go.dev","db_last_modified":"2026-11-24T15:56:00Z"}}
 {"SBOM":{"go_version":"go1.26.1","modules":[{"path":"example.com/vulnlib","version":"v1.0.0"}]}}
-{"osv":{"id":"GO-2024-0001","aliases":["CVE-2024-0001"]}}
-{"finding":{"osv":"GO-2024-0001","fixed_version":"v1.2.0","trace":[{"module":"example.com/vulnlib","package":"example.com/vulnlib"}]}}
+{"osv":{"id":"CVE-2024-0001","aliases":["GO-2024-0001"]}}
+{"finding":{"osv":"CVE-2024-0001","fixed_version":"v1.2.0","trace":[{"module":"example.com/vulnlib","package":"example.com/vulnlib"}]}}
 `
 
 func TestRunSynthesizesGovulncheckClaims(t *testing.T) {

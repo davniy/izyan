@@ -211,6 +211,7 @@ func clearDerivedClaimAnnotations(c *Claim) {
 	c.generatedModules = nil
 	c.generatedPackages = nil
 	c.Entry = noAdvisoryEntry
+	c.entryOwners = nil
 	c.boundEntry = noAdvisoryEntry
 	c.boundEntrySet = false
 	c.coverageModule = ""
@@ -279,11 +280,15 @@ func classifyGateQuote(ctx context.Context, env Env, c Claim, obs map[string]Obs
 
 // controlPathExtent is one declaration the reaching analysis proved on the
 // path: a reaching function (depth zero), a proven caller frame, or a
-// first-party function that builds one of a reaching call's arguments.
+// first-party function that builds one of a reaching call's arguments. start
+// and end are the physical byte offsets of the declaration when the analysis
+// measured them; a synthetic extent leaves them zero for the line fallback.
 type controlPathExtent struct {
 	path     string
 	declLine int
 	endLine  int
+	start    int
+	end      int
 }
 
 // controlPathExtents collects the on-path declaration extents from the
@@ -291,12 +296,12 @@ type controlPathExtent struct {
 func controlPathExtents(sites []reachingSite) []controlPathExtent {
 	var out []controlPathExtent
 	seen := map[controlPathExtent]bool{}
-	add := func(path string, declLine, endLine int) {
+	add := func(path string, declLine, endLine, start, end int) {
 		path = normalizeGatePath(path)
 		if path == "" || declLine < 1 || endLine < declLine {
 			return
 		}
-		extent := controlPathExtent{path: path, declLine: declLine, endLine: endLine}
+		extent := controlPathExtent{path: path, declLine: declLine, endLine: endLine, start: start, end: end}
 		if seen[extent] {
 			return
 		}
@@ -305,7 +310,7 @@ func controlPathExtents(sites []reachingSite) []controlPathExtent {
 	}
 	for _, site := range sites {
 		if site.depth == 0 || site.proven {
-			add(site.path, site.declLine, site.endLine)
+			add(site.path, site.declLine, site.endLine, site.srcStart, site.srcEnd)
 		}
 		if site.depth != 0 {
 			continue
@@ -314,7 +319,7 @@ func controlPathExtents(sites []reachingSite) []controlPathExtent {
 			if arg.builder == nil {
 				continue
 			}
-			add(arg.builder.path, arg.builder.declLine, arg.builder.endLine)
+			add(arg.builder.path, arg.builder.declLine, arg.builder.endLine, arg.builder.srcStart, arg.builder.srcEnd)
 		}
 	}
 	return out
@@ -360,11 +365,17 @@ func classifyControlQuote(ctx context.Context, env Env, c Claim, obs map[string]
 	index := &gateFileIndex{data: data, starts: gateLineStarts(data)}
 	extentSpans := make([]gateSpan, 0, len(fileExtents))
 	for _, extent := range fileExtents {
-		low, high, ok := index.readBounds(extent.declLine, extent.endLine)
-		if !ok {
-			continue
+		start, end := extent.start, extent.end
+		if start < 0 || end <= start || end > len(data) {
+			// A synthetic site carries no physical extent; its declaration
+			// lines are the best available bound.
+			low, high, ok := index.readBounds(extent.declLine, extent.endLine)
+			if !ok {
+				continue
+			}
+			start, end = low, high
 		}
-		extentSpans = append(extentSpans, gateSpan{start: low, end: high})
+		extentSpans = append(extentSpans, gateSpan{start: start, end: end})
 	}
 	if len(extentSpans) == 0 {
 		return false

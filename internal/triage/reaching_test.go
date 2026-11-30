@@ -176,6 +176,66 @@ func TestAdvisoryControlTokens(t *testing.T) {
 		t.Fatalf("capped control tokens = %v, want %v (order of appearance, deduplicated, six)", got, want)
 	}
 
+	// A package-qualified spelling of an advisory symbol is the symbol the
+	// seeds already measure only when the qualifier names an advisory package;
+	// a genuine `tls.Config` survives an unrelated `Config` symbol.
+	unrelated := &Advisory{
+		Summary: "The wrapper pkg.Run delegates to Run; tls.Config is the control.",
+		Affected: []AffectedPackage{{
+			Ecosystem: "Go",
+			Package:   "example.com/vulnlib",
+			Symbols:   []string{"Run"},
+		}},
+	}
+	if got, want := advisoryControlTokens(unrelated), []string{"pkg.Run", "tls.Config"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("unrelated-qualifier tokens = %v, want %v", got, want)
+	}
+	qualified := &Advisory{
+		Summary: "The wrapper pkg.Run delegates to Run; tls.Config is the control.",
+		Affected: []AffectedPackage{{
+			Ecosystem: "Go",
+			Package:   "example.com/pkg",
+			Symbols:   []string{"Run"},
+		}},
+	}
+	if got, want := advisoryControlTokens(qualified), []string{"tls.Config"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("qualified-symbol control tokens = %v, want %v", got, want)
+	}
+	configSymbol := &Advisory{
+		Summary: "tls.Config and Config are both mentioned.",
+		Affected: []AffectedPackage{{
+			Ecosystem: "Go",
+			Package:   "example.com/vulnlib",
+			Symbols:   []string{"Config"},
+		}},
+	}
+	if got, want := advisoryControlTokens(configSymbol), []string{"tls.Config"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("unrelated Config symbol tokens = %v, want %v", got, want)
+	}
+
+	// Qualifier and symbol must come from the same advisory entry.
+	crossEntry := &Advisory{
+		Summary: "tls.Config is the control.",
+		Affected: []AffectedPackage{
+			{Ecosystem: "Go", Package: "example.com/one", Symbols: []string{"Config"}},
+			{Ecosystem: "Go", Package: "crypto/tls"},
+		},
+	}
+	if got, want := advisoryControlTokens(crossEntry), []string{"tls.Config"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("cross-entry qualifier tokens = %v, want %v", got, want)
+	}
+	sameEntry := &Advisory{
+		Summary: "tls.Config is the control.",
+		Affected: []AffectedPackage{{
+			Ecosystem: "Go",
+			Package:   "crypto/tls",
+			Symbols:   []string{"Config"},
+		}},
+	}
+	if got := advisoryControlTokens(sameEntry); len(got) != 0 {
+		t.Fatalf("same-entry qualifier tokens = %v, want none", got)
+	}
+
 	if got := advisoryControlTokens(nil); got != nil {
 		t.Fatalf("nil advisory control tokens = %v, want nil", got)
 	}

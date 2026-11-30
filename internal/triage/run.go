@@ -769,21 +769,14 @@ func releaseKeyLabels(keys []releaseKey, requirements map[releaseKey][]Claim) []
 	return out
 }
 
-// releaseClosureSummary states what the runtime measured without claiming an
-// installed patch release when the proof rests on the language minimum.
+// releaseClosureSummary states what the runtime measured. A stdlib proof is
+// always the enforced go language minimum, never an installed patch release.
 func releaseClosureSummary(covered []releaseKey, requirements map[releaseKey][]Claim) string {
 	var modules, stdlib []string
 	seenModule := map[string]bool{}
-	minimumOnly := false
 	for _, key := range covered {
 		if key.module == stdlibPackage {
 			stdlib = append(stdlib, releaseKeyLabel(key, requirements))
-			for _, req := range requirements[key] {
-				if req.Check == CheckModuleVersion && normalizeSubject(req.Subject) == stdlibPackage &&
-					strings.EqualFold(strings.TrimSpace(req.Want), string(VersionNotAffected)) {
-					minimumOnly = true
-				}
-			}
 			continue
 		}
 		if !seenModule[key.module] {
@@ -798,11 +791,7 @@ func releaseClosureSummary(covered []releaseKey, requirements map[releaseKey][]C
 			strings.Join(modules, ", ")+") and the advisory code is absent from first-party code or, on a vendored snapshot, byte-identical to the published release")
 	}
 	if len(stdlib) > 0 {
-		if minimumOnly {
-			parts = append(parts, "the snapshot's go directive is at or above every fixed release of "+strings.Join(stdlib, ", ")+" and the listed standard-library code is absent from first-party code")
-		} else {
-			parts = append(parts, "the measured toolchain places "+strings.Join(stdlib, ", ")+" outside the advisory's affected ranges and the listed standard-library code is absent from first-party code")
-		}
+		parts = append(parts, "the snapshot's go directive is at or above every fixed release of "+strings.Join(stdlib, ", ")+" and the listed standard-library code is absent from first-party code")
 	}
 	return strings.Join(parts, "; ")
 }
@@ -957,10 +946,7 @@ func releaseRequirementStatement(c Claim) string {
 	switch c.Check {
 	case CheckModuleVersion:
 		if subject == stdlibPackage {
-			if strings.EqualFold(strings.TrimSpace(c.Want), string(VersionNotAffected)) {
-				return "the measured Go toolchain places the standard library outside the advisory's affected ranges"
-			}
-			return fmt.Sprintf("the measured Go toolchain is %s, outside the advisory's affected ranges", strings.TrimSpace(c.Want))
+			return "the snapshot's go directive is at or above every fixed release of the standard library, outside the advisory's affected ranges"
 		}
 		return fmt.Sprintf("%s is installed at %s, outside the advisory's affected ranges", subject, strings.TrimSpace(c.Want))
 	case CheckReleaseCodeMatches:

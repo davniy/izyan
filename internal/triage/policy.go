@@ -161,7 +161,11 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 				}
 			}
 		case CheckFixedCodePresent:
-			if !c.Bound && !moduleVersionBound(strings.TrimSpace(c.Subject), adv) {
+			bound := c.Bound || moduleVersionBound(strings.TrimSpace(c.Subject), adv)
+			if !bound && c.Entry >= 0 && moduleClaimForEntry(c, c.Entry, adv, graph) {
+				bound = true
+			}
+			if !bound {
 				unbound[i] = true
 				if isDecisive(c) {
 					res.Reasons = append(res.Reasons, fmt.Sprintf("%s: subject %s is not a module that provides an advisory package",
@@ -246,19 +250,19 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 	modulePresent := func(c Claim) bool {
 		return module(c) && !strings.EqualFold(strings.TrimSpace(c.Want), "absent")
 	}
-	moduleAbsent := func(c Claim) bool {
-		return module(c) && strings.EqualFold(strings.TrimSpace(c.Want), "absent")
-	}
 	// Only a module that provides an advisory Go package counts as a
-	// version measurement the policy can use.
+	// version measurement the policy can use. A claim stamped with an entry
+	// is bound by that entry's own package/import paths, including a nested
+	// module that provides an import path but is not the entry's Package.
+	moduleClaimBound := func(c Claim) bool { return boundModuleClaim(c, adv, graph) }
 	verifiedModule := func(pred func(Claim) bool) bool {
 		return verifiedBound(func(c Claim) bool {
-			return module(c) && (c.Bound || moduleVersionBound(c.Subject, adv)) && pred(c)
+			return module(c) && moduleClaimBound(c) && pred(c)
 		})
 	}
 	verifiedModuleDecisive := func(pred func(Claim) bool) bool {
 		return verifiedDecisiveBound(func(c Claim) bool {
-			return module(c) && (c.Bound || moduleVersionBound(c.Subject, adv)) && pred(c)
+			return module(c) && moduleClaimBound(c) && pred(c)
 		})
 	}
 	// transitiveForm is the measured third evidence form: a dependency whose
@@ -269,6 +273,25 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 	modulePresenceDecisive := !moduleVersionRequired || verifiedModuleDecisive(modulePresent)
 	quoteOK := func(c Claim) bool {
 		return c.Check == CheckQuote && quoteSubjectOK(c.Subject)
+	}
+	// A verified govulncheck trace is a measured call path to a vulnerable
+	// symbol. A control category may close it only with a decisive control
+	// quote measured on that same path; an off-path quote is a mitigating
+	// condition elsewhere, not a reason the reachable call is safe.
+	controlGapReason := ""
+	if gvReachableForm {
+		onPath := false
+		for _, c := range claims {
+			if isDecisive(c) && c.Status == StatusVerified && quoteOK(c) && c.ControlOnPath {
+				onPath = true
+				break
+			}
+		}
+		if !onPath {
+			controlGapReason = fmt.Sprintf(
+				"govulncheck finds a reachable vulnerable symbol (%s) and no quoted control is measured on that path; answer vulnerable and name the control as an open question",
+				strings.Join(sortedClaimSubjects(gvReachable), ", "))
+		}
 	}
 	packageScope := func(s Scope) bool {
 		return s == ScopeVendor || s == ScopeAllGo || s == ScopeRepo
@@ -287,7 +310,14 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 				continue
 			}
 			subject := strings.TrimSpace(c.Subject)
-			if subject == "" || !moduleVersionBound(subject, adv) {
+			if subject == "" {
+				continue
+			}
+			if c.Entry >= 0 {
+				if !moduleClaimForEntry(c, c.Entry, adv, graph) {
+					continue
+				}
+			} else if !moduleVersionBound(subject, adv) {
 				continue
 			}
 			for _, v := range claims {
@@ -369,13 +399,19 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 		// package. The module is not the advisory's own package in this case:
 		// the advisory path is non-importable, so the wrapper D and the
 		// matched generator module are the measured bridge.
+		generatedMissing := ""
 		generatedFormFor := func(pick func(Claim) bool) bool {
+			generatedMissing = ""
 			for _, generated := range claims {
 				if !pick(generated) || generated.Check != CheckGeneratedCode {
 					continue
 				}
 				dependency := strings.TrimSpace(generated.Subject)
-				if dependency == "" || len(generated.generatedModules) == 0 {
+				if dependency == "" {
+					continue
+				}
+				if len(generated.generatedModules) == 0 {
+					generatedMissing = "generated_code(" + dependency + ") measured no generator module"
 					continue
 				}
 				hasTransitive, hasUse := false, false
@@ -390,7 +426,12 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 						hasUse = true
 					}
 				}
-				if !hasTransitive || !hasUse {
+				if !hasTransitive {
+					generatedMissing = "no verified transitive_import of " + dependency
+					continue
+				}
+				if !hasUse {
+					generatedMissing = "no verified first-party occurrence of " + dependency
 					continue
 				}
 				for _, module := range generated.generatedModules {
@@ -401,15 +442,18 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 					for _, c := range claims {
 						if pick(c) && c.Check == CheckModuleVersion && modulePresent(c) &&
 							strings.TrimSpace(c.Subject) == module &&
-							c.VersionStatus == VersionAffected {
+							(c.VersionStatus == VersionAffected || c.VersionStatus == VersionUnknown) &&
+							(strings.TrimSpace(c.ReplacedBy) == "" || replacementKeepsModule(c)) {
 							return true
 						}
 					}
 				}
+				generatedMissing = "no affected module_version of the generator's module (" + strings.Join(generated.generatedModules, ", ") + ")"
 			}
 			return false
 		}
 		generatedForm := generatedFormFor(verifiedAll)
+		generatedMissingAll := generatedMissing
 		generatedFormDecisive := generatedFormFor(verifiedDecisiveOnly)
 		// govulncheck reachability is a call-path fact, not an exploitability
 		// fact: the bench's non-exploitable cases are reachable too (a fixed
@@ -422,8 +466,11 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 		}
 		if !evidenceOK {
 			if generatedOffered && !generatedForm {
-				res.Reasons = append(res.Reasons,
-					"vulnerable requires the generated_code form: a verified generated_code(D), transitive_import(D), a first-party occurrence(D), and an affected module_version of the module that owns the generator package")
+				detail := generatedMissingAll
+				if detail == "" {
+					detail = "a verified generated_code(D), transitive_import(D), a first-party occurrence(D), and an affected module_version of the module that owns the generator package"
+				}
+				res.Reasons = append(res.Reasons, "vulnerable requires the generated_code form: "+detail)
 			} else {
 				res.Reasons = append(res.Reasons,
 					"vulnerable needs an advisory symbol referenced in first_party, or symbol_live plus a first-party import, or a transitive_import dependency plus its first-party usage; a govulncheck_reachable finding corroborates but does not replace them")
@@ -514,73 +561,148 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 		// The version and every reachability claim offered as evidence must
 		// name one advisory entry. The check runs after the form predicates so
 		// a second, differently bound route cannot hide behind the first
-		// complete one.
+		// complete one. Every entry a reachability claim named is a required
+		// party to the positive: a route the verifier narrowed to several
+		// present entries (an ambiguous symbol or import path) needs an
+		// eligible version for each of them, not one arbitrary pick.
 		if entrySensitive && evidenceOK && moduleVersionRequired && verifiedModule(modulePresent) {
-			evidenceEntries := map[int]bool{}
-			unboundEvidence := false
+			routeEntries := map[int]bool{}
+			routeOwners := map[string]bool{}
+			routeClaims := 0
 			for _, c := range claims {
 				if !isReachabilityClaim(c) {
 					continue
 				}
-				if c.Entry < 0 {
-					unboundEvidence = true
+				routeClaims++
+				owners := claimEntryOwners(c)
+				if len(owners) == 0 {
+					// The reachability measurement names no entry. It cannot
+					// be paired on its own, but when every route is like this
+					// the single eligible present entry below is the answer.
+					routeEntries[noAdvisoryEntry] = true
 					continue
 				}
-				evidenceEntries[c.Entry] = true
+				for _, entry := range owners {
+					routeEntries[entry] = true
+				}
+				// An empty owner module means the route itself spans several
+				// entries; each entry's version then carries its own owner.
+				if owner := strings.TrimSpace(c.OwnerModule); owner != "" {
+					routeOwners[owner] = true
+				}
 			}
 			versionEntries := map[int]bool{}
+			eligibleOwners := map[int]map[string]bool{}
 			unboundVersion := false
 			for _, c := range claims {
 				if c.Status != StatusVerified || c.Check != CheckModuleVersion || !modulePresent(c) ||
-					!(c.Bound || moduleVersionBound(c.Subject, adv)) {
+					!moduleClaimBound(c) {
 					continue
 				}
-				if c.Entry < 0 {
+				owners := claimEntryOwners(c)
+				if len(owners) == 0 {
 					unboundVersion = true
 					continue
 				}
-				versionEntries[c.Entry] = true
-			}
-			consistent := len(evidenceEntries) == 1 && !unboundEvidence && !unboundVersion
-			if consistent {
-				for entry := range evidenceEntries {
-					if !versionEntries[entry] {
-						consistent = false
+				for _, entry := range owners {
+					versionEntries[entry] = true
+				}
+				// A not_affected release of the reaching entry cannot carry a
+				// positive by itself, an unrelated affected entry must not
+				// rescue it, and the version must be the same measured owner
+				// (module or stdlib) as the route. A replacement with another
+				// module means the selected version is not the installed code;
+				// a replace of the module with itself is a pin.
+				if (c.VersionStatus == VersionAffected || c.VersionStatus == VersionUnknown) &&
+					(strings.TrimSpace(c.ReplacedBy) == "" || replacementKeepsModule(c)) {
+					for _, entry := range owners {
+						if eligibleOwners[entry] == nil {
+							eligibleOwners[entry] = map[string]bool{}
+						}
+						eligibleOwners[entry][strings.TrimSpace(c.OwnerModule)] = true
 					}
 				}
 			}
-			if !consistent && (len(evidenceEntries) > 0 || unboundEvidence) {
+			consistent := len(routeEntries) > 0 && !routeEntries[noAdvisoryEntry] && len(routeOwners) <= 1
+			if consistent {
+				routeOwner := ""
+				for owner := range routeOwners {
+					routeOwner = owner
+				}
+				for entry := range routeEntries {
+					// With no measured route owner every route entry still
+					// needs a version of its own; with one, that exact owner
+					// must be the measured release.
+					if routeOwner == "" {
+						if len(eligibleOwners[entry]) == 0 {
+							consistent = false
+							break
+						}
+					} else if !eligibleOwners[entry][routeOwner] {
+						consistent = false
+						break
+					}
+				}
+			}
+			if !consistent && routeClaims > 0 && routeEntries[noAdvisoryEntry] {
+				// Some route names no entry. It pairs with the one present
+				// entry whose version is eligible when every route that does
+				// name an entry names that entry under an eligible owner; two
+				// eligible present entries stay ambiguous and keep the
+				// rejection.
+				eligiblePresent, single := 0, noAdvisoryEntry
+				for entry := range eligibleOwners {
+					if entryPresentInProduct(adv, graph, entry) {
+						eligiblePresent++
+						single = entry
+					}
+				}
+				if eligiblePresent == 1 && routesNameEntry(claims, single, eligibleOwners[single], isReachabilityClaim) {
+					consistent = true
+				}
+			}
+			if !consistent && (len(routeEntries) > 0 || len(versionEntries) > 0) {
 				mixed := map[int]bool{}
-				for entry := range evidenceEntries {
+				for entry := range routeEntries {
 					mixed[entry] = true
 				}
 				for entry := range versionEntries {
 					mixed[entry] = true
 				}
-				if unboundEvidence || unboundVersion {
+				if unboundVersion {
 					mixed[noAdvisoryEntry] = true
 				}
-				res.Reasons = append(res.Reasons, fmt.Sprintf(
-					"vulnerable needs the module version and the reachability from one advisory entry; mixed: %s",
-					joinEntryIndices(mixed)))
+				if len(routeOwners) > 1 {
+					owners := make([]string, 0, len(routeOwners))
+					for owner := range routeOwners {
+						owners = append(owners, owner)
+					}
+					sort.Strings(owners)
+					res.Reasons = append(res.Reasons, fmt.Sprintf(
+						"vulnerable needs the module version and the reachability from one advisory owner; mixed: %s",
+						strings.Join(owners, ", ")))
+				} else {
+					res.Reasons = append(res.Reasons, fmt.Sprintf(
+						"vulnerable needs the module version and the reachability from one advisory entry; mixed: %s (eligible %s; unbound version %v)",
+						joinEntryIndices(mixed), describeEligibleOwners(eligibleOwners), unboundVersion))
+				}
 			}
 		}
 
 	case CategoryCodeNotPresent:
+		if advisoryEntryCount(adv) == 0 {
+			res.Reasons = append(res.Reasons,
+				"code_not_present requires a Go advisory entry; a lexical absence proves nothing about a non-Go advisory")
+			break
+		}
 		absenceOK := verifiedBound(func(c Claim) bool {
 			return c.Check == CheckAbsence && packageScope(c.Scope) && pkgPaths[normalizeSubject(c.Subject)]
 		})
 		absenceOKDecisive := verifiedDecisiveBound(func(c Claim) bool {
 			return c.Check == CheckAbsence && packageScope(c.Scope) && pkgPaths[normalizeSubject(c.Subject)]
 		})
-		moduleGone := verifiedModule(moduleAbsent)
-		moduleGoneDecisive := verifiedModuleDecisive(moduleAbsent)
-		symbolGone := verifiedBound(func(c Claim) bool {
-			return c.Check == CheckSymbolAbsent && packageScope(c.Scope)
-		})
-		symbolGoneDecisive := verifiedDecisiveBound(func(c Claim) bool {
-			return c.Check == CheckSymbolAbsent && packageScope(c.Scope)
-		})
+		moduleGone, moduleGoneDecisive := wideModuleAbsent(claims, adv, graph, unbound)
+		symbolGone, symbolGoneDecisive := wideSymbolAbsent(claims, unbound)
 		releaseForm := releaseNotAffectedForm(claims, adv, graph)
 		releaseFormDecisive := releaseNotAffectedForm(verifiedClaimList(verifiedDecisiveOnly), adv, graph)
 		if !entrySensitive {
@@ -599,7 +721,7 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 			}
 		}
 		if entrySensitive {
-			closed, open, forms := codeNotPresentClosures(claims, adv, graph, releaseRequirements)
+			closed, open, forms := codeNotPresentClosures(claims, adv, graph, releaseRequirements, unbound)
 			res.Basis = nil
 			switch {
 			case len(closed) > 0 && len(open) == 0:
@@ -612,6 +734,11 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 		}
 
 	case CategoryCodeNotReachable:
+		if advisoryEntryCount(adv) == 0 && !gvUnreachableForm {
+			res.Reasons = append(res.Reasons,
+				"code_not_reachable requires a Go advisory entry; a lexical absence proves nothing about a non-Go advisory")
+			break
+		}
 		// Form (a) — an importable advisory import path absent over all_go —
 		// needs every advisory package and import path absent. A parent, a
 		// shorthand or the absence of a non-importable internal/plugin path
@@ -631,33 +758,8 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 		if checkoutOnly {
 			checkoutSuffix = "checkout only"
 		}
-		allGoAbsenceCoverage := func(pick func(Claim) bool) (bool, []string) {
-			if !formAAvailable || len(packagePaths) == 0 {
-				return false, nil
-			}
-			var missing []string
-			for _, path := range packagePaths {
-				covered := false
-				if importable(path) {
-					for i, c := range claims {
-						if !pick(c) || unbound[i] {
-							continue
-						}
-						if c.Check == CheckAbsence && c.Scope == ScopeAllGo &&
-							normalizeSubject(c.Subject) == path {
-							covered = true
-							break
-						}
-					}
-				}
-				if !covered {
-					missing = append(missing, path)
-				}
-			}
-			return len(missing) == 0, missing
-		}
-		allGoImportAbsent, allGoMissing := allGoAbsenceCoverage(verifiedAll)
-		allGoImportAbsentDecisive, _ := allGoAbsenceCoverage(verifiedDecisiveOnly)
+		allGoImportAbsent, allGoMissing := allGoAbsenceCoverage(claims, packagePaths, graph, unbound, verifiedAll)
+		allGoImportAbsentDecisive, _ := allGoAbsenceCoverage(claims, packagePaths, graph, unbound, verifiedDecisiveOnly)
 		// Form (a'): an import absence plus a symbol absence, both from
 		// first-party-relevant scopes.
 		importAbsent := verifiedBound(func(c Claim) bool {
@@ -717,7 +819,7 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 				notLiveDecisive && symbolAbsentDecisive)
 		}
 		if entrySensitive {
-			closed, open, forms := codeNotReachableClosures(claims, adv, graph)
+			closed, open, forms := codeNotReachableClosures(claims, adv, graph, unbound)
 			res.Basis = nil
 			switch {
 			case len(closed) > 0 && len(open) == 0:
@@ -744,6 +846,9 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 			res.Reasons = append(res.Reasons, fmt.Sprintf(
 				"%s requires a verified occurrence or symbol_present of the vulnerable code", category))
 		}
+		if controlGapReason != "" {
+			res.Reasons = append(res.Reasons, controlGapReason)
+		}
 		if quoteHere && (presenceOK || transitiveForm) {
 			addBasis("lexical:quote+presence", true,
 				quoteHereDecisive && (presenceDecisive || transitiveFormDecisive))
@@ -761,6 +866,9 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 		if !presenceOK && !transitiveForm {
 			res.Reasons = append(res.Reasons, fmt.Sprintf(
 				"%s requires a verified occurrence or symbol_present of the vulnerable code", category))
+		}
+		if controlGapReason != "" {
+			res.Reasons = append(res.Reasons, controlGapReason)
 		}
 		if quoteHere && (presenceOK || transitiveForm) {
 			addBasis("lexical:quote+presence", true,
@@ -812,6 +920,11 @@ func releaseProofRequirements(adv *Advisory, graph *ModuleGraph) map[releaseKey]
 		}
 	}
 	for entry, p := range advisoryEntries(adv) {
+		if !entryPresentInProduct(adv, graph, entry) {
+			// Nothing in the product carries this entry's code or module, so
+			// there is no release to prove and no obligation to leave open.
+			continue
+		}
 		if strings.TrimSpace(p.Package) == stdlibPackage {
 			releaseStdlibRequirements(entry, p, graph, requirements, uncovered)
 			continue
@@ -870,13 +983,12 @@ func releaseProofRequirements(adv *Advisory, graph *ModuleGraph) map[releaseKey]
 	return requirements
 }
 
-// releaseStdlibRequirements forms the stdlib entry's proof: the measured
-// toolchain must place every possible installed release outside the entry's
-// ranges (a concrete pin by interval comparison, a language minimum only when
-// it is at or above every fixed bound), and first-party code must lack every
-// symbol the entry lists — or every real import path when it lists none. The
-// pseudo-module name stdlib is never code evidence, and the standard library
-// is never in vendor/, so no release check is formed or waived.
+// releaseStdlibRequirements forms the stdlib entry's proof: the enforced go
+// language minimum must be at or above every fixed bound of the entry, and
+// first-party code must lack every symbol the entry lists — or every real
+// import path when it lists none. The pseudo-module name stdlib is never code
+// evidence, and the standard library is never in vendor/, so no release check
+// is formed or waived.
 func releaseStdlibRequirements(entry int, p AffectedPackage, graph *ModuleGraph, requirements map[releaseKey][]Claim, uncovered func(releaseKey)) {
 	key := releaseKey{entry: entry, module: stdlibPackage}
 	fact := toolchainFactFromGraph(graph)
@@ -884,17 +996,11 @@ func releaseStdlibRequirements(entry int, p AffectedPackage, graph *ModuleGraph,
 		uncovered(key)
 		return
 	}
-	want := string(VersionNotAffected)
-	if fact.status == toolchainStatusMeasured {
-		// A concrete pin names the measured release; a minimum-only proof has
-		// no installed patch release to name and keeps the classification want.
-		want = fact.directive
-	}
 	claims := []Claim{{
 		Role:    RoleDecisive,
 		Check:   CheckModuleVersion,
 		Subject: stdlibPackage,
-		Want:    want,
+		Want:    string(VersionNotAffected),
 		Entry:   entry,
 	}}
 	claims = append(claims, releaseCodeClaims(entry, p)...)
@@ -1285,6 +1391,19 @@ func moduleVersionBound(subject string, adv *Advisory) bool {
 	return false
 }
 
+// boundModuleClaim reports whether a module_version claim measures a module
+// that provides an advisory package: a measured binding, the claim's own
+// entry, or the advisory text all bind it.
+func boundModuleClaim(c Claim, adv *Advisory, graph *ModuleGraph) bool {
+	if c.Bound {
+		return true
+	}
+	if c.Entry >= 0 {
+		return moduleClaimForEntry(c, c.Entry, adv, graph)
+	}
+	return moduleVersionBound(c.Subject, adv)
+}
+
 // advisoryPackagePaths is the exact set of advisory package and import paths.
 func advisoryPackagePaths(adv *Advisory) map[string]bool {
 	paths := map[string]bool{}
@@ -1366,6 +1485,11 @@ func isSymbolSubject(c Claim, adv *Advisory) bool {
 	if c.Bound && !strings.Contains(normalizeSubject(c.Subject), "/") {
 		return true
 	}
+	if adv != nil && len(adv.GoPackages()) > 0 && len(advisorySymbols(adv)) == 0 {
+		// A Go advisory that lists no symbol has no lexical symbol obligation:
+		// an empty name set must not bind an arbitrary identifier.
+		return false
+	}
 	return boundToNames(c.Subject, advisorySymbols(adv))
 }
 
@@ -1390,7 +1514,9 @@ func isImportSubject(c Claim, adv *Advisory) bool {
 	}
 	paths := advisoryPackagePaths(adv)
 	if len(paths) == 0 {
-		return true
+		// A Go advisory with no named package or import path has no lexical
+		// import obligation; only no advisory at all keeps the generic pass.
+		return adv == nil || len(adv.GoPackages()) == 0
 	}
 	moduleLevel := moduleLevelAdvisoryPaths(adv)
 	exact := paths[subject]
@@ -1647,22 +1773,9 @@ func verifiedEntryPred(claims []Claim, entry int, adv *Advisory, graph *ModuleGr
 	return any, decisive
 }
 
-// entryVersionAbsent reports whether a verified module_version want=absent
-// claim covers the entry.
-func entryVersionAbsent(claims []Claim, entry int, adv *Advisory, graph *ModuleGraph) (any, decisive bool) {
-	return verifiedEntryPred(claims, entry, adv, graph, func(c Claim) bool {
-		return c.Check == CheckModuleVersion &&
-			strings.EqualFold(strings.TrimSpace(c.Want), "absent") &&
-			moduleClaimForEntry(c, entry, adv, graph)
-	})
-}
-
 // moduleClaimForEntry reports whether a module_version subject is an advisory
 // module and, when the graph is measured, a module that provides this entry.
 func moduleClaimForEntry(c Claim, entry int, adv *Advisory, graph *ModuleGraph) bool {
-	if !c.Bound && !moduleVersionBound(c.Subject, adv) {
-		return false
-	}
 	p, ok := advisoryEntryAt(adv, entry)
 	if !ok {
 		return false
@@ -1683,9 +1796,8 @@ func entryNamesSymbol(adv *Advisory, entry int, c Claim) bool {
 	if c.Bound && c.Entry == entry && !strings.Contains(subject, "/") {
 		return true
 	}
-	if len(p.Symbols) == 0 {
-		return true
-	}
+	// A package-wide entry names no symbol: only a declaration the binder
+	// measured inside that entry's own source may own an arbitrary symbol.
 	return affectedPackageNamesSymbol(p, subject, lastSegment(subject, "."))
 }
 
@@ -1715,37 +1827,173 @@ func entryDenotesPath(adv *Advisory, entry int, c Claim) bool {
 	return false
 }
 
-// fixedCodeFormForEntry is the fixed-code negative form for one entry: a
-// verified fixed_code_present whose module is an advisory module and a
-// verified module_version for that same module, both covering the entry.
-func fixedCodeFormForEntry(claims []Claim, entry int, adv *Advisory, graph *ModuleGraph) (any, decisive bool) {
+// entryClosurePaths is the path set a negative form must close: the entry's
+// listed import paths when it has any, else its package. The stdlib
+// pseudo-module name is never a path.
+func entryClosurePaths(adv *Advisory, entry int) []string {
+	p, ok := advisoryEntryAt(adv, entry)
+	if !ok {
+		return nil
+	}
+	var paths []string
+	for _, path := range entryCoveragePaths(p) {
+		if path = strings.TrimSpace(path); path != "" && path != stdlibPackage {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
+// entryOwnerModules lists the distinct selected module owners of an entry's
+// closure paths. An unresolved path contributes the empty owner.
+func entryOwnerModules(adv *Advisory, graph *ModuleGraph, entry int) map[string]bool {
+	owners := map[string]bool{}
+	for _, path := range entryClosurePaths(adv, entry) {
+		if mod, ok := advisoryModuleFor(graph, path); ok && strings.TrimSpace(mod.Path) != "" {
+			owners[strings.TrimSpace(mod.Path)] = true
+			continue
+		}
+		owners[""] = true
+	}
+	return owners
+}
+
+// entryPathAbsence reports whether a verified broad absence names exactly one
+// entry closure path. For the reachability form the same test uses the
+// first-party/all_go scopes.
+func entryPathAbsence(claims []Claim, entry int, adv *Advisory, graph *ModuleGraph, path string, scopeOK func(Scope) bool) (any, decisive bool) {
 	for _, c := range claims {
-		if c.Status != StatusVerified || c.Check != CheckFixedCodePresent || !claimCoversEntry(c, entry, adv, graph) {
+		if c.Status != StatusVerified || c.Check != CheckAbsence || !scopeOK(c.Scope) ||
+			!claimCoversEntry(c, entry, adv, graph) {
 			continue
 		}
-		subject := strings.TrimSpace(c.Subject)
-		if subject == "" || !moduleClaimForEntry(c, entry, adv, graph) {
+		if normalizeSubject(c.Subject) != path || !importable(path) {
 			continue
 		}
-		for _, v := range claims {
-			if v.Status != StatusVerified || v.Check != CheckModuleVersion ||
-				strings.TrimSpace(v.Subject) != subject || !claimCoversEntry(v, entry, adv, graph) {
+		any = true
+		if isDecisive(c) {
+			decisive = true
+		}
+	}
+	return any, decisive
+}
+
+// entryModuleAbsent reports whether a verified absent-module claim covers the
+// entry. It is only the lexical form's companion fact: an absent module never
+// substitutes for a measured absence of a path, because a module missing from
+// the build selection says nothing about whether product or dependency code
+// imports one of its packages. A stdlib entry is never an absent module.
+func entryModuleAbsent(claims []Claim, entry int, adv *Advisory, graph *ModuleGraph) (any, decisive bool) {
+	p, ok := advisoryEntryAt(adv, entry)
+	if !ok || strings.TrimSpace(p.Package) == stdlibPackage {
+		return false, false
+	}
+	for _, c := range claims {
+		if c.Status != StatusVerified || c.Check != CheckModuleVersion ||
+			!strings.EqualFold(strings.TrimSpace(c.Want), "absent") ||
+			!claimCoversEntry(c, entry, adv, graph) || !moduleClaimForEntry(c, entry, adv, graph) {
+			continue
+		}
+		any = true
+		if isDecisive(c) {
+			decisive = true
+		}
+	}
+	return any, decisive
+}
+
+// entryPathsAbsent reports whether every closure path has its own broad
+// absence claim.
+func entryPathsAbsent(claims []Claim, entry int, adv *Advisory, graph *ModuleGraph, scopeOK func(Scope) bool) (any, decisive bool) {
+	paths := entryClosurePaths(adv, entry)
+	if len(paths) == 0 {
+		return false, false
+	}
+	decisive = true
+	for _, path := range paths {
+		anyPath, dec := entryPathAbsence(claims, entry, adv, graph, path, scopeOK)
+		if !anyPath {
+			return false, false
+		}
+		any = true
+		decisive = decisive && dec
+	}
+	return any, decisive
+}
+
+// subjectOwnsEntryPath reports whether a module subject owns one entry path.
+func subjectOwnsEntryPath(subject, path string, graph *ModuleGraph) bool {
+	subject = normalizeSubject(subject)
+	path = normalizeSubject(path)
+	if subject == "" || path == "" {
+		return false
+	}
+	if mod, ok := advisoryModuleFor(graph, path); ok {
+		return strings.TrimSpace(mod.Path) == subject
+	}
+	return path == subject || strings.HasPrefix(path, subject+"/")
+}
+
+// fixedCodeFormForEntry is the fixed-code negative form for one entry: every
+// closure path must have a verified fixed_code_present and module_version for
+// a module that owns that path. One module's fixed code cannot carry another
+// owner's path.
+func fixedCodeFormForEntry(claims []Claim, entry int, adv *Advisory, graph *ModuleGraph) (any, decisive bool) {
+	paths := entryClosurePaths(adv, entry)
+	if len(paths) == 0 {
+		return false, false
+	}
+	decisive = true
+	for _, path := range paths {
+		found := false
+		pathDecisive := false
+		for _, c := range claims {
+			if c.Status != StatusVerified || c.Check != CheckFixedCodePresent ||
+				!claimCoversEntry(c, entry, adv, graph) {
 				continue
 			}
-			any = true
-			if isDecisive(c) && isDecisive(v) {
-				decisive = true
+			subject := strings.TrimSpace(c.Subject)
+			if subject == "" || !subjectOwnsEntryPath(subject, path, graph) {
+				continue
+			}
+			for _, v := range claims {
+				if v.Status != StatusVerified || v.Check != CheckModuleVersion ||
+					strings.TrimSpace(v.Subject) != subject || !claimCoversEntry(v, entry, adv, graph) {
+					continue
+				}
+				found = true
+				if isDecisive(c) && isDecisive(v) {
+					pathDecisive = true
+				}
 			}
 		}
+		if !found {
+			return false, false
+		}
+		any = true
+		decisive = decisive && pathDecisive
 	}
 	return any, decisive
 }
 
 // releaseFormForEntry reports whether the complete release proof closes this
 // one entry. Requirements are formed once per category evaluation.
-func releaseFormForEntry(requirements map[releaseKey][]Claim, entry int, claims []Claim, graph *ModuleGraph) bool {
+func releaseFormForEntry(requirements map[releaseKey][]Claim, entry int, claims []Claim, adv *Advisory, graph *ModuleGraph) bool {
 	if graph == nil {
 		return false
+	}
+	// A verified reachable trace is the graph's contradiction of the entry's
+	// release proof; it vetoes a model-authored and a synthesized form alike.
+	for _, c := range claims {
+		if c.Status != StatusVerified || c.Check != CheckGovulncheckReachable {
+			continue
+		}
+		if claimCoversEntry(c, entry, adv, graph) ||
+			(c.Entry < 0 && len(c.graphEntries) == 0) {
+			// An unattributed reachable trace may belong to this entry; it is
+			// not safe to clear it.
+			return false
+		}
 	}
 	keys := 0
 	for _, key := range sortedReleaseKeys(requirements) {
@@ -1771,16 +2019,13 @@ func releaseFormForEntry(requirements map[releaseKey][]Claim, entry int, claims 
 // close one entry, in the existing basis priority order.
 func codeNotPresentEntryForms(requirements map[releaseKey][]Claim, entry int, claims []Claim, adv *Advisory, graph *ModuleGraph) []entryForm {
 	var forms []entryForm
-	absenceAny, absenceDec := verifiedEntryPred(claims, entry, adv, graph, func(c Claim) bool {
-		return c.Check == CheckAbsence && broadClaimScope(c.Scope) &&
-			importable(normalizeSubject(c.Subject)) && entryDenotesPath(adv, entry, c)
-	})
-	moduleGoneAny, moduleGoneDec := entryVersionAbsent(claims, entry, adv, graph)
+	pathsAbsent, pathsAbsentDec := entryPathsAbsent(claims, entry, adv, graph, broadClaimScope)
+	moduleGone, moduleGoneDec := entryModuleAbsent(claims, entry, adv, graph)
 	symbolGoneAny, symbolGoneDec := verifiedEntryPred(claims, entry, adv, graph, func(c Claim) bool {
 		return c.Check == CheckSymbolAbsent && broadClaimScope(c.Scope) && entryNamesSymbol(adv, entry, c)
 	})
 	fixedAny, fixedDec := fixedCodeFormForEntry(claims, entry, adv, graph)
-	releaseAny := releaseFormForEntry(requirements, entry, claims, graph)
+	releaseAny := releaseFormForEntry(requirements, entry, claims, adv, graph)
 	releaseDec := false
 	if releaseAny {
 		releaseDec = entryReleaseFormDecisive(requirements, entry, claims, adv, graph)
@@ -1790,10 +2035,10 @@ func codeNotPresentEntryForms(requirements map[releaseKey][]Claim, entry int, cl
 		forms = append(forms, entryForm{name: "fixed_code_present", decisive: fixedDec})
 	case releaseAny:
 		forms = append(forms, entryForm{name: "module_version:not_affected", decisive: releaseDec})
-	case absenceAny && moduleGoneAny:
-		forms = append(forms, entryForm{name: "lexical:import_absence_all_go", decisive: absenceDec && moduleGoneDec})
-	case absenceAny && symbolGoneAny:
-		forms = append(forms, entryForm{name: "lexical:import_absence+symbol_absence", decisive: absenceDec && symbolGoneDec})
+	case pathsAbsent && moduleGone:
+		forms = append(forms, entryForm{name: "lexical:import_absence_all_go", decisive: pathsAbsentDec && moduleGoneDec})
+	case pathsAbsent && symbolGoneAny:
+		forms = append(forms, entryForm{name: "lexical:import_absence+symbol_absence", decisive: pathsAbsentDec && symbolGoneDec})
 	}
 	return forms
 }
@@ -1866,10 +2111,7 @@ func codeNotReachableEntryForms(entry int, claims []Claim, adv *Advisory, graph 
 			forms = append(forms, entryForm{name: "lexical:import_absence_all_go", decisive: decisive})
 		}
 	}
-	importAbsent, importAbsentDec := verifiedEntryPred(claims, entry, adv, graph, func(c Claim) bool {
-		return c.Check == CheckAbsence && reachableClaimScope(c.Scope) && isImportSubject(c, adv) &&
-			entryDenotesPath(adv, entry, c)
-	})
+	importAbsent, importAbsentDec := entryPathsAbsent(claims, entry, adv, graph, reachableClaimScope)
 	symbolAbsent, symbolAbsentDec := verifiedEntryPred(claims, entry, adv, graph, func(c Claim) bool {
 		return (c.Check == CheckAbsence || c.Check == CheckSymbolAbsent) &&
 			c.Scope == ScopeFirstParty && isSymbolSubject(c, adv) &&
@@ -1883,27 +2125,77 @@ func codeNotReachableEntryForms(entry int, claims []Claim, adv *Advisory, graph 
 		forms = append(forms, entryForm{name: "lexical:import_absence+symbol_absence", decisive: importAbsentDec && symbolAbsentDec})
 	}
 	if notLive && symbolAbsent {
-		forms = append(forms, entryForm{name: "lexical:symbol_not_live+symbol_absence", decisive: notLiveDec && symbolAbsentDec})
+		// A whole-closure symbol fact covers one owner's declaration. For an
+		// entry spanning several selected modules, every path must also be
+		// absent before it can clear the entry.
+		multiOwner := len(entryOwnerModules(adv, graph, entry)) > 1
+		pathsAbsent := true
+		if multiOwner {
+			pathsAbsent, _ = entryPathsAbsent(claims, entry, adv, graph, reachableClaimScope)
+		}
+		if pathsAbsent {
+			forms = append(forms, entryForm{name: "lexical:symbol_not_live+symbol_absence", decisive: notLiveDec && symbolAbsentDec})
+		}
 	}
 	return forms
 }
 
-// entryReachPaths is the path set form (a) must cover for one entry: every
-// package and import path the entry names, excluding the stdlib pseudo-module
-// (a search for "stdlib" is not code evidence).
+// entryReachPaths is the path set form (a) must cover for one entry: the
+// import paths it lists, or its package path when it lists none, excluding
+// the stdlib pseudo-module (a search for "stdlib" is not code evidence). An
+// entry that lists import paths places the vulnerable code in them; its
+// module path alone names no package to measure.
 func entryReachPaths(adv *Advisory, entry int) []string {
 	p, ok := advisoryEntryAt(adv, entry)
 	if !ok {
 		return nil
 	}
+	keys := p.ImportPaths
+	if len(keys) == 0 {
+		keys = entryKeys(p)
+	}
 	var paths []string
-	for _, key := range entryKeys(p) {
-		if key == stdlibPackage {
+	for _, key := range keys {
+		key = strings.TrimSpace(key)
+		if key == "" || key == stdlibPackage {
 			continue
 		}
 		paths = append(paths, key)
 	}
 	return paths
+}
+
+// presentEntryCount is how many advisory entries the product contains.
+func presentEntryCount(adv *Advisory, graph *ModuleGraph) int {
+	n := 0
+	for entry := range advisoryEntries(adv) {
+		if entryPresentInProduct(adv, graph, entry) {
+			n++
+		}
+	}
+	return n
+}
+
+// routesNameEntry reports whether every reachability claim that names an
+// entry names exactly that one, under an owner whose version is eligible when
+// the claim measured an owner.
+func routesNameEntry(claims []Claim, entry int, eligible map[string]bool, isRoute func(Claim) bool) bool {
+	for _, c := range claims {
+		if !isRoute(c) {
+			continue
+		}
+		owners := claimEntryOwners(c)
+		if len(owners) == 0 {
+			continue
+		}
+		if len(owners) != 1 || owners[0] != entry {
+			return false
+		}
+		if owner := strings.TrimSpace(c.OwnerModule); owner != "" && !eligible[owner] {
+			return false
+		}
+	}
+	return true
 }
 
 // isEntryImportablePath reports whether subject is one of the entry's
@@ -1921,34 +2213,199 @@ func isEntryImportablePath(subject string, adv *Advisory, entry int) bool {
 	return false
 }
 
+// allGoAbsenceCoverage reports whether every path in paths has its own
+// verified all_go absence claim of the exact subject. A non-importable path is
+// never covered: a product cannot import an internal or plugin path, so its
+// absence proves nothing. pick selects the claim role; an unbound claim never
+// counts.
+func allGoAbsenceCoverage(claims []Claim, paths []string, graph *ModuleGraph, unbound map[int]bool, pick func(Claim) bool) (bool, []string) {
+	if graph == nil || len(paths) == 0 {
+		return false, nil
+	}
+	var missing []string
+	for _, path := range paths {
+		covered := false
+		if importable(path) {
+			for i, c := range claims {
+				if !pick(c) || unbound[i] {
+					continue
+				}
+				if c.Check == CheckAbsence && c.Scope == ScopeAllGo &&
+					normalizeSubject(c.Subject) == path {
+					covered = true
+					break
+				}
+			}
+		}
+		if !covered {
+			missing = append(missing, path)
+		}
+	}
+	return len(missing) == 0, missing
+}
+
+// presentAdvisoryPaths is the exact path set the advisory-wide negative must
+// cover: every package and import path of every entry the product contains.
+func presentAdvisoryPaths(adv *Advisory, graph *ModuleGraph) []string {
+	seen := map[string]bool{}
+	for entry := range advisoryEntries(adv) {
+		if !entryPresentInProduct(adv, graph, entry) {
+			continue
+		}
+		p, ok := advisoryEntryAt(adv, entry)
+		if !ok {
+			continue
+		}
+		for _, path := range entryKeys(p) {
+			if path != "" {
+				seen[path] = true
+			}
+		}
+	}
+	paths := make([]string, 0, len(seen))
+	for path := range seen {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+// wideModuleAbsent reports a verified absent-module claim for an advisory
+// module, and whether a decisive claim supplied it.
+func wideModuleAbsent(claims []Claim, adv *Advisory, graph *ModuleGraph, unbound map[int]bool) (any, decisive bool) {
+	for i, c := range claims {
+		if unbound[i] || c.Status != StatusVerified || c.Check != CheckModuleVersion ||
+			!strings.EqualFold(strings.TrimSpace(c.Want), "absent") ||
+			!boundModuleClaim(c, adv, graph) {
+			continue
+		}
+		any = true
+		if isDecisive(c) {
+			decisive = true
+		}
+	}
+	return any, decisive
+}
+
+// wideSymbolAbsent reports a verified symbol absence over a package-level
+// scope, and whether a decisive claim supplied it.
+func wideSymbolAbsent(claims []Claim, unbound map[int]bool) (any, decisive bool) {
+	for i, c := range claims {
+		if unbound[i] || c.Status != StatusVerified || c.Check != CheckSymbolAbsent ||
+			!broadClaimScope(c.Scope) {
+			continue
+		}
+		any = true
+		if isDecisive(c) {
+			decisive = true
+		}
+	}
+	return any, decisive
+}
+
+// wideImportAbsenceForm is the advisory-wide code_not_reachable form: every
+// package and import path of every present entry measured absent over all_go.
+func wideImportAbsenceForm(claims []Claim, adv *Advisory, graph *ModuleGraph, unbound map[int]bool) (entryForm, bool) {
+	paths := presentAdvisoryPaths(adv, graph)
+	anyRole, _ := allGoAbsenceCoverage(claims, paths, graph, unbound, func(c Claim) bool {
+		return c.Status == StatusVerified
+	})
+	if !anyRole {
+		return entryForm{}, false
+	}
+	decisive, _ := allGoAbsenceCoverage(claims, paths, graph, unbound, func(c Claim) bool {
+		return c.Status == StatusVerified && isDecisive(c)
+	})
+	return entryForm{name: "lexical:import_absence_all_go", decisive: decisive}, true
+}
+
+// wideCodeNotPresentForm is the advisory-wide code_not_present form: the same
+// complete path absence plus an absent advisory module or a package-scope
+// symbol absence.
+func wideCodeNotPresentForm(claims []Claim, adv *Advisory, graph *ModuleGraph, unbound map[int]bool) (entryForm, bool) {
+	paths := presentAdvisoryPaths(adv, graph)
+	anyRole, _ := allGoAbsenceCoverage(claims, paths, graph, unbound, func(c Claim) bool {
+		return c.Status == StatusVerified
+	})
+	if !anyRole {
+		return entryForm{}, false
+	}
+	decisivePaths, _ := allGoAbsenceCoverage(claims, paths, graph, unbound, func(c Claim) bool {
+		return c.Status == StatusVerified && isDecisive(c)
+	})
+	if moduleGone, decisive := wideModuleAbsent(claims, adv, graph, unbound); moduleGone {
+		return entryForm{name: "lexical:import_absence_all_go", decisive: decisivePaths && decisive}, true
+	}
+	if symbolGone, decisive := wideSymbolAbsent(claims, unbound); symbolGone {
+		return entryForm{name: "lexical:import_absence+symbol_absence", decisive: decisivePaths && decisive}, true
+	}
+	return entryForm{}, false
+}
+
 // codeNotPresentClosures partitions the advisory entries into those closed by
 // a complete code_not_present form of their own claims and those still open.
-func codeNotPresentClosures(claims []Claim, adv *Advisory, graph *ModuleGraph, requirements map[releaseKey][]Claim) (closed, open []int, forms map[int]entryForm) {
+// A present entry the per-entry forms leave open closes through the
+// advisory-wide form when no present entry closed per entry; the per-entry
+// basis and the partial-entry reason stay first.
+func codeNotPresentClosures(claims []Claim, adv *Advisory, graph *ModuleGraph, requirements map[releaseKey][]Claim, unbound map[int]bool) (closed, open []int, forms map[int]entryForm) {
 	forms = map[int]entryForm{}
+	closedPresent := false
 	for entry := range advisoryEntries(adv) {
+		if !entryPresentInProduct(adv, graph, entry) {
+			closed = append(closed, entry)
+			forms[entry] = entryForm{name: "module_not_in_build", decisive: true}
+			continue
+		}
 		entryForms := codeNotPresentEntryForms(requirements, entry, claims, adv, graph)
 		if len(entryForms) == 0 {
 			open = append(open, entry)
 			continue
 		}
 		closed = append(closed, entry)
+		closedPresent = true
 		forms[entry] = entryForms[0]
+	}
+	if !closedPresent && len(open) > 0 {
+		if form, ok := wideCodeNotPresentForm(claims, adv, graph, unbound); ok {
+			for _, entry := range open {
+				closed = append(closed, entry)
+				forms[entry] = form
+			}
+			open = nil
+		}
 	}
 	return closed, open, forms
 }
 
 // codeNotReachableClosures partitions the advisory entries for
-// code_not_reachable.
-func codeNotReachableClosures(claims []Claim, adv *Advisory, graph *ModuleGraph) (closed, open []int, forms map[int]entryForm) {
+// code_not_reachable. The advisory-wide all-go absence is the fallback when
+// the per-entry forms close no present entry.
+func codeNotReachableClosures(claims []Claim, adv *Advisory, graph *ModuleGraph, unbound map[int]bool) (closed, open []int, forms map[int]entryForm) {
 	forms = map[int]entryForm{}
+	closedPresent := false
 	for entry := range advisoryEntries(adv) {
+		if !entryPresentInProduct(adv, graph, entry) {
+			closed = append(closed, entry)
+			forms[entry] = entryForm{name: "module_not_in_build", decisive: true}
+			continue
+		}
 		entryForms := codeNotReachableEntryForms(entry, claims, adv, graph)
 		if len(entryForms) == 0 {
 			open = append(open, entry)
 			continue
 		}
 		closed = append(closed, entry)
+		closedPresent = true
 		forms[entry] = entryForms[0]
+	}
+	if !closedPresent && len(open) > 0 {
+		if form, ok := wideImportAbsenceForm(claims, adv, graph, unbound); ok {
+			for _, entry := range open {
+				closed = append(closed, entry)
+				forms[entry] = form
+			}
+			open = nil
+		}
 	}
 	return closed, open, forms
 }
@@ -1993,6 +2450,41 @@ func joinEntryIndices(set map[int]bool) string {
 		parts[i] = fmt.Sprintf("%d", entry)
 	}
 	return strings.Join(parts, ", ")
+}
+
+// replacementKeepsModule reports whether a replace directive names the code's
+// own module path: replacing a module with itself is a version pin, not a
+// different source.
+func replacementKeepsModule(c Claim) bool {
+	fields := strings.Fields(strings.TrimSpace(c.ReplacedBy))
+	return len(fields) > 0 && fields[0] == strings.TrimSpace(c.Subject)
+}
+
+// describeEligibleOwners names, per entry, the owner modules of the eligible
+// version claims a rejected positive saw: the reason of a mixed-entry
+// rejection says which entry had a usable version and under which owner.
+func describeEligibleOwners(eligible map[int]map[string]bool) string {
+	entries := make([]int, 0, len(eligible))
+	for entry := range eligible {
+		entries = append(entries, entry)
+	}
+	sort.Ints(entries)
+	parts := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		owners := make([]string, 0, len(eligible[entry]))
+		for owner := range eligible[entry] {
+			if owner == "" {
+				owner = "(unmeasured)"
+			}
+			owners = append(owners, owner)
+		}
+		sort.Strings(owners)
+		parts = append(parts, fmt.Sprintf("%d: %s", entry, strings.Join(owners, ", ")))
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, "; ")
 }
 
 // codeNotPresentMissingReason is the established diagnostic when no entry

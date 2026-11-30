@@ -36,24 +36,47 @@ type reachingArg struct {
 }
 
 // reachingDeclRef identifies one first-party function declaration: the full
-// declaration extent (for the path annotation) and the display path.
+// declaration extent (for the path annotation) and the display path. srcStart
+// and srcEnd are the physical byte offsets of the declaration, so a quote can
+// be checked against the code rather than its lines.
 type reachingDeclRef struct {
 	path     string
 	name     string
 	declLine int
 	endLine  int
+	srcStart int
+	srcEnd   int
 }
 
 // argOrigin is the traced source of one expression inside a reaching function.
+// invalid marks a value whose earlier origin was overwritten, mutated, escaped
+// or made ambiguous: a selector on it is no longer a definite field source.
 type argOrigin struct {
 	kind        string
 	description string
 	config      bool
-	builder     *reachingDeclRef
+	invalid     bool
+	// parameter marks a bare parameter reference. A parameter keeps its
+	// configuration-field attribution until an assignment replaces the value;
+	// reassigned marks that replacement. anchored says the value is still
+	// rooted in an intact parameter, receiver or anchored field chain.
+	parameter  bool
+	reassigned bool
+	anchored   bool
+	builder    *reachingDeclRef
 }
 
 func unknownOrigin(description string) argOrigin {
 	return argOrigin{kind: reachingArgUnknown, description: description}
+}
+
+func parameterOrigin(name string) argOrigin {
+	return argOrigin{kind: reachingArgUnknown, description: "parameter " + name, parameter: true, anchored: true}
+}
+
+// invalidatedOrigin is an unknown value whose earlier source was destroyed.
+func invalidatedOrigin(description string) argOrigin {
+	return argOrigin{kind: reachingArgUnknown, description: description, invalid: true}
 }
 
 func literalOrigin(description string) argOrigin {
@@ -88,7 +111,7 @@ func (a *reachingAnalysis) attachReachingArgs(sites []reachingSite) {
 	parsed := map[int]*parsedRoot{}
 	for i := range sites {
 		site := &sites[i]
-		if site.depth != 0 || len(site.callPos) == 0 {
+		if len(site.callPos) == 0 {
 			continue
 		}
 		declIndex, ok := a.reachingDeclaration(site)
@@ -114,8 +137,35 @@ func (a *reachingAnalysis) attachReachingArgs(sites []reachingSite) {
 		if fd == nil {
 			continue
 		}
+		site.callStart, site.callEnd = reachingCallSpan(fd.Body, site.callPos[0])
+		if site.depth != 0 {
+			continue
+		}
 		site.args = reachingCallArgs(a, a.files[decl.file], fd, root.fset, site.callPos)
 	}
+}
+
+// reachingCallSpan is the half-open byte span of one call expression in the
+// reparsed file. The file starts at base 1, so Pos-1 is the byte offset.
+func reachingCallSpan(body *ast.BlockStmt, target token.Pos) (int, int) {
+	if body == nil || target == token.NoPos {
+		return 0, 0
+	}
+	found := false
+	var start, end int
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok || call.Pos() != target {
+			return true
+		}
+		start, end = int(call.Pos())-1, int(call.End())-1
+		found = true
+		return false
+	})
+	return start, end
 }
 
 // reachingDeclaration finds the one recorded declaration a site names.
@@ -189,6 +239,8 @@ func (a *reachingAnalysis) builderFor(call reachingCall, file reachingFile) (rea
 		name:     decl.name,
 		declLine: decl.declLine,
 		endLine:  decl.endLine,
+		srcStart: decl.srcStart,
+		srcEnd:   decl.srcEnd,
 	}, true
 }
 
@@ -207,6 +259,7 @@ func reachingCallArgs(a *reachingAnalysis, file reachingFile, fd *ast.FuncDecl, 
 	for _, pos := range positions {
 		tracer.rootCalls[pos] = true
 	}
+	tracer.unstable = reachingGoto(fd.Body)
 	tracer.walker = &reachingWalker{fset: fset, file: file}
 	tracer.walker.scopes.push()
 	tracer.declareParams(fd.Recv)
@@ -234,6 +287,13 @@ type reachingArgTracer struct {
 	params    map[string]bool
 	rootCalls map[token.Pos]bool
 	byCall    map[token.Pos][]reachingArg
+	// probeDepth marks a walk that measures a loop body's effect without
+	// recording arguments; touched collects every name it wrote.
+	probeDepth int
+	touched    map[string]bool
+	// unstable marks a function with goto: the textual order no longer
+	// establishes a single path, so no argument source is definite.
+	unstable bool
 }
 
 func (t *reachingArgTracer) declareParams(fields *ast.FieldList) {
@@ -275,9 +335,17 @@ func (t *reachingArgTracer) lookupOrigin(name string) (argOrigin, bool) {
 }
 
 // setOrigin records an origin on the innermost scope that declares the name.
+// During a loop probe it also records the write so an early exit path can be
+// treated conservatively.
 func (t *reachingArgTracer) setOrigin(name string, origin argOrigin) {
 	if name == "" || name == "_" {
 		return
+	}
+	if t.probeDepth > 0 {
+		if t.touched == nil {
+			t.touched = map[string]bool{}
+		}
+		t.touched[name] = true
 	}
 	for scope := t.walker.scopes.top; scope != nil; scope = scope.parent {
 		if _, ok := scope.names[name]; ok {
@@ -322,11 +390,11 @@ func mergeArgStates(a, b argState) argState {
 		for name, origin := range origins {
 			if other, ok := b[scope][name]; ok && sameArgOrigin(other, origin) {
 				merged[scope] = ensureArgOrigins(merged[scope])
-				merged[scope][name] = origin
+				merged[scope][name] = agreedOrigin(origin, other)
 				continue
 			}
 			merged[scope] = ensureArgOrigins(merged[scope])
-			merged[scope][name] = unknownOrigin("ambiguous branch write")
+			merged[scope][name] = invalidatedOrigin("ambiguous branch write")
 		}
 	}
 	for scope, origins := range b {
@@ -335,7 +403,7 @@ func mergeArgStates(a, b argState) argState {
 				continue
 			}
 			merged[scope] = ensureArgOrigins(merged[scope])
-			merged[scope][name] = unknownOrigin("ambiguous branch write")
+			merged[scope][name] = invalidatedOrigin("ambiguous branch write")
 		}
 	}
 	return merged
@@ -348,28 +416,11 @@ func ensureArgOrigins(origins map[string]argOrigin) map[string]argOrigin {
 	return origins
 }
 
-// loopArgState makes every value the loop body may have written unknown after
-// the loop: the body may run zero or several times.
-func loopArgState(before, after argState) argState {
-	merged := make(argState, len(before))
-	for scope, origins := range before {
-		for name, origin := range origins {
-			if other, ok := after[scope][name]; ok && sameArgOrigin(other, origin) {
-				merged[scope] = ensureArgOrigins(merged[scope])
-				merged[scope][name] = origin
-				continue
-			}
-			merged[scope] = ensureArgOrigins(merged[scope])
-			merged[scope][name] = unknownOrigin("value written in a loop")
-		}
-	}
-	return merged
-}
-
 // sameArgOrigin compares two origins by value: two evaluations of the same
 // builder declaration agree even when they allocated separate references.
 func sameArgOrigin(a, b argOrigin) bool {
-	if a.kind != b.kind || a.description != b.description || a.config != b.config {
+	if a.kind != b.kind || a.description != b.description || a.config != b.config ||
+		a.invalid != b.invalid || a.parameter != b.parameter || a.anchored != b.anchored {
 		return false
 	}
 	switch {
@@ -379,6 +430,121 @@ func sameArgOrigin(a, b argOrigin) bool {
 		return false
 	}
 	return *a.builder == *b.builder
+}
+
+// agreedOrigin keeps the value both paths agree on but carries the stronger
+// replacement marker: a wholesale reassignment on either path still denies a
+// configuration attribution.
+func agreedOrigin(a, b argOrigin) argOrigin {
+	if b.reassigned {
+		a.reassigned = true
+	}
+	return a
+}
+
+// probe walks a loop body once without recording arguments and returns the
+// state after one iteration plus every name whose origin it set.
+func (t *reachingArgTracer) probe(walk func()) (argState, map[string]bool) {
+	t.probeDepth++
+	if t.probeDepth == 1 {
+		t.touched = map[string]bool{}
+	}
+	walk()
+	after := t.snapshot()
+	touched := t.touched
+	t.probeDepth--
+	if t.probeDepth == 0 {
+		t.touched = nil
+	}
+	return after, touched
+}
+
+// loopIterationState is the state a loop body starts from after its first
+// iteration. A value the first entry and the previous iteration disagree on is
+// unknown for a call inside the body. An early break, continue, goto or return
+// can skip the body's textual end, so every name the loop touched is unknown
+// as well.
+func loopIterationState(start, after argState, touched map[string]bool, transfer bool) argState {
+	state := make(argState, len(start))
+	for scope, origins := range start {
+		copied := make(map[string]argOrigin, len(origins))
+		for name, origin := range origins {
+			other, ok := after[scope][name]
+			if !ok || !sameArgOrigin(origin, other) || (transfer && touched[name]) {
+				copied[name] = invalidatedOrigin("value changes between loop iterations")
+				continue
+			}
+			copied[name] = agreedOrigin(origin, other)
+		}
+		state[scope] = copied
+	}
+	return state
+}
+
+// loopExitState is the state after the loop: zero iterations keep the state
+// before it, one or more keep the state after the body. Values the two paths
+// disagree on are unknown, and an early exit invalidates every name the loop
+// touched.
+func loopExitState(before, after argState, touched map[string]bool, transfer bool) argState {
+	state := mergeArgStates(before, after)
+	if transfer {
+		for _, origins := range state {
+			for name := range origins {
+				if touched[name] {
+					origins[name] = invalidatedOrigin("value changes on an alternate loop path")
+				}
+			}
+		}
+	}
+	return state
+}
+
+// loopControlTransfer reports break, continue, goto, fallthrough or return in
+// a loop body. A nested function literal is a separate execution.
+func loopControlTransfer(nodes ...ast.Node) bool {
+	found := false
+	for _, node := range nodes {
+		if node == nil || found {
+			continue
+		}
+		ast.Inspect(node, func(n ast.Node) bool {
+			switch n.(type) {
+			case nil:
+				return false
+			case *ast.FuncLit:
+				return false
+			case *ast.BranchStmt, *ast.ReturnStmt:
+				found = true
+				return false
+			}
+			return true
+		})
+	}
+	return found
+}
+
+// reachingGoto reports a goto in one function body: a backward jump can
+// re-execute a statement with another state, so no argument source is definite.
+func reachingGoto(body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case nil:
+			return false
+		case *ast.FuncLit:
+			return false
+		case *ast.BranchStmt:
+			if x.Tok == token.GOTO {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
 
 func (t *reachingArgTracer) push() {
@@ -432,40 +598,64 @@ func (t *reachingArgTracer) walkStmt(stmt ast.Stmt) {
 	case *ast.ForStmt:
 		t.push()
 		t.walkStmt(s.Init)
-		t.walkExpr(s.Cond)
+		if t.probeDepth > 0 {
+			// Inside a probe one pass is enough: the outer loop merges the
+			// result conservatively, so a nested probe would only repeat work.
+			t.walkExpr(s.Cond)
+			before := t.snapshot()
+			t.walkBlock(s.Body)
+			t.walkStmt(s.Post)
+			after := t.snapshot()
+			t.restore(loopExitState(before, after, t.touched, loopControlTransfer(s.Body, s.Post)))
+			t.pop()
+			return
+		}
 		before := t.snapshot()
+		after, touched := t.probe(func() {
+			t.walkExpr(s.Cond)
+			t.walkBlock(s.Body)
+			t.walkStmt(s.Post)
+		})
+		transfer := loopControlTransfer(s.Body, s.Post)
+		// A call inside the body sees the first entry and the previous
+		// iteration; a value they disagree on is unknown. The condition is
+		// evaluated before each iteration, so it uses the same conservative
+		// state.
+		t.restore(loopIterationState(before, after, touched, transfer))
+		t.walkExpr(s.Cond)
 		t.walkBlock(s.Body)
 		t.walkStmt(s.Post)
-		after := t.snapshot()
-		t.restore(loopArgState(before, after))
+		exitAfter := t.snapshot()
+		t.restore(loopExitState(before, exitAfter, touched, transfer))
 		t.pop()
 	case *ast.RangeStmt:
 		t.push()
 		t.walkExpr(s.X)
 		element := t.rangeElementOrigin(s.X)
-		if s.Tok == token.DEFINE {
-			for _, expr := range []ast.Expr{s.Key, s.Value} {
-				ident, ok := expr.(*ast.Ident)
-				if !ok || ident.Name == "" || ident.Name == "_" {
-					continue
-				}
-				t.walker.scopes.declare(ident.Name, reachingBinding{})
-				if expr == s.Value {
-					t.setOrigin(ident.Name, element)
-				} else {
-					t.setOrigin(ident.Name, unknownOrigin("range key"))
-				}
-			}
-		} else {
-			t.walkExpr(s.Key)
-			t.walkExpr(s.Value)
-			t.markAssigned(s.Key, unknownOrigin("range key"))
-			t.markAssigned(s.Value, element)
+		if t.probeDepth > 0 {
+			// The targets are assigned on every iteration; a nested range
+			// must show that effect to the outer loop's probe.
+			before := t.snapshot()
+			t.assignRangeTargets(s, element)
+			t.walkBlock(s.Body)
+			after := t.snapshot()
+			t.restore(loopExitState(before, after, t.touched, loopControlTransfer(s.Body)))
+			t.pop()
+			return
 		}
+		// Zero iterations leave the range targets untouched; the state before
+		// the assignment is the no-iteration path.
 		before := t.snapshot()
+		t.assignRangeTargets(s, element)
+		start := t.snapshot()
+		after, touched := t.probe(func() {
+			t.walkBlock(s.Body)
+		})
+		transfer := loopControlTransfer(s.Body)
+		t.restore(loopIterationState(start, after, touched, transfer))
 		t.walkBlock(s.Body)
-		after := t.snapshot()
-		t.restore(loopArgState(before, after))
+		exitAfter := t.snapshot()
+		t.restore(loopExitState(before, exitAfter, touched, transfer))
 		t.pop()
 	case *ast.SwitchStmt:
 		t.push()
@@ -525,29 +715,227 @@ func (t *reachingArgTracer) walkStmt(stmt ast.Stmt) {
 	}
 }
 
-// mergeClauseStates walks every case clause from the same state and merges the
-// results: the switch executes exactly one clause, so any disagreement is
-// unknown.
+// assignRangeTargets records the key and value origins of a range statement.
+// A short declaration creates them in the range scope; an assignment replaces
+// the outer targets.
+func (t *reachingArgTracer) assignRangeTargets(s *ast.RangeStmt, element argOrigin) {
+	if s.Tok == token.DEFINE {
+		for _, expr := range []ast.Expr{s.Key, s.Value} {
+			ident, ok := expr.(*ast.Ident)
+			if !ok || ident.Name == "" || ident.Name == "_" {
+				continue
+			}
+			t.walker.scopes.declare(ident.Name, reachingBinding{})
+			if expr == s.Value {
+				t.setOrigin(ident.Name, element)
+			} else {
+				t.setOrigin(ident.Name, unknownOrigin("range key"))
+			}
+		}
+		return
+	}
+	t.walkExpr(s.Key)
+	t.walkExpr(s.Value)
+	keyOrigin := unknownOrigin("range key")
+	keyOrigin.reassigned = true
+	element.reassigned = true
+	t.markAssigned(s.Key, keyOrigin)
+	t.markAssigned(s.Value, element)
+}
+
+// mergeClauseStates walks the switch cases in source order. A clause can be
+// entered by its tag/no-match path or by a `fallthrough` from the previous
+// clause; when both paths are possible their states are merged, so an origin
+// they disagree on is unknown. A clause that ends in fallthrough does not
+// exit the switch: its state flows into the next clause and never counts as a
+// post-switch state. A switch without a default may execute no clause, so its
+// no-match state is part of the post-switch merge.
 func mergeClauseStates(t *reachingArgTracer, body *ast.BlockStmt, before argState) argState {
 	if body == nil {
 		return before
 	}
-	var states []argState
+	var exits []argState
+	var fallthroughState argState
+	hasDefault := false
+	clauses := 0
 	for _, raw := range body.List {
 		clause, ok := raw.(*ast.CaseClause)
 		if !ok {
 			continue
 		}
-		t.restore(before)
+		clauses++
+		if clause.List == nil {
+			hasDefault = true
+		}
+		entry := before
+		if fallthroughState != nil {
+			// The tag can always enter a listed case; a default is entered by
+			// no match, which `before` also represents.
+			entry = mergeArgStates(before, fallthroughState)
+		}
+		t.restore(entry)
 		t.push()
 		for _, expr := range clause.List {
 			t.walkExpr(expr)
 		}
 		t.walkStmts(clause.Body)
-		states = append(states, t.snapshot())
+		end := t.snapshot()
 		t.pop()
+		falls := clauseFallsThrough(clause)
+		if clauseHasBreak(clause) {
+			// A break exits the switch before the case's textual end. The
+			// writes after it are not on that path, so invalidate everything
+			// the case writes in the exit states it can reach.
+			written := clauseWrittenNames(clause)
+			if !falls {
+				invalidateState(end, written)
+			} else {
+				// The fallthrough path keeps the end state, but the break path
+				// still exits the switch with a state we cannot place.
+				early := copyArgState(entry)
+				invalidateState(early, written)
+				exits = append(exits, early)
+			}
+		}
+		if falls {
+			fallthroughState = end
+			continue
+		}
+		fallthroughState = nil
+		exits = append(exits, end)
 	}
-	return mergeStateList(before, states)
+	merged := mergeStateList(before, exits)
+	if fallthroughState != nil {
+		// A trailing fallthrough is invalid Go; keep its state rather than
+		// losing a possible path.
+		merged = mergeArgStates(merged, fallthroughState)
+	}
+	if !hasDefault && clauses > 0 {
+		merged = mergeArgStates(merged, before)
+	}
+	return merged
+}
+
+// clauseFallsThrough reports a `fallthrough` as the last effective statement
+// of a case body.
+func clauseFallsThrough(clause *ast.CaseClause) bool {
+	for i := len(clause.Body) - 1; i >= 0; i-- {
+		if _, ok := clause.Body[i].(*ast.EmptyStmt); ok {
+			continue
+		}
+		branch, ok := clause.Body[i].(*ast.BranchStmt)
+		return ok && branch.Tok == token.FALLTHROUGH
+	}
+	return false
+}
+
+// clauseHasBreak reports any break in a case body. A break in a nested loop or
+// switch belongs to that construct, but treating it as an early exit of this
+// switch is conservative: the case's writes become unknown.
+func clauseHasBreak(clause *ast.CaseClause) bool {
+	found := false
+	for _, stmt := range clause.Body {
+		if found {
+			break
+		}
+		ast.Inspect(stmt, func(n ast.Node) bool {
+			if found {
+				return false
+			}
+			switch x := n.(type) {
+			case *ast.FuncLit:
+				return false
+			case *ast.BranchStmt:
+				if x.Tok == token.BREAK {
+					found = true
+					return false
+				}
+			}
+			return true
+		})
+	}
+	return found
+}
+
+// clauseWrittenNames is the conservative set of names a case body can write:
+// assignment targets, incremented names, var declarations and range targets.
+// A selector or index target marks its root name.
+func clauseWrittenNames(clause *ast.CaseClause) map[string]bool {
+	names := map[string]bool{}
+	for _, stmt := range clause.Body {
+		ast.Inspect(stmt, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.FuncLit:
+				return false
+			case *ast.AssignStmt:
+				for _, lhs := range x.Lhs {
+					markWrittenName(lhs, names)
+				}
+			case *ast.IncDecStmt:
+				markWrittenName(x.X, names)
+			case *ast.ValueSpec:
+				for _, name := range x.Names {
+					if name.Name != "" && name.Name != "_" {
+						names[name.Name] = true
+					}
+				}
+			case *ast.RangeStmt:
+				for _, expr := range []ast.Expr{x.Key, x.Value} {
+					if ident, ok := expr.(*ast.Ident); ok && ident.Name != "" && ident.Name != "_" {
+						names[ident.Name] = true
+					}
+				}
+			}
+			return true
+		})
+	}
+	return names
+}
+
+func markWrittenName(expr ast.Expr, names map[string]bool) {
+	expr = reachingUnwrapParen(expr)
+	for {
+		switch e := expr.(type) {
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.SelectorExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.IndexListExpr:
+			expr = e.X
+		default:
+			if ident, ok := expr.(*ast.Ident); ok && ident.Name != "" && ident.Name != "_" {
+				names[ident.Name] = true
+			}
+			return
+		}
+	}
+}
+
+// copyArgState deep-copies one origin state so an exit path can be invalidated
+// without changing the state it started from.
+func copyArgState(state argState) argState {
+	copied := make(argState, len(state))
+	for scope, origins := range state {
+		copiedOrigins := make(map[string]argOrigin, len(origins))
+		for name, origin := range origins {
+			copiedOrigins[name] = origin
+		}
+		copied[scope] = copiedOrigins
+	}
+	return copied
+}
+
+// invalidateState makes every written name unknown on one exit path.
+func invalidateState(state argState, written map[string]bool) {
+	for _, origins := range state {
+		for name := range origins {
+			if written[name] {
+				origins[name] = invalidatedOrigin("value can be skipped by a break")
+			}
+		}
+	}
 }
 
 func mergeStateList(base argState, states []argState) argState {
@@ -571,7 +959,17 @@ func (t *reachingArgTracer) walkAssign(assign *ast.AssignStmt) {
 	}
 	t.walkExpr(assign.Rhs...)
 	t.walkExpr(assign.Lhs...)
+	newNames := map[string]bool{}
 	if assign.Tok == token.DEFINE {
+		for _, lhs := range assign.Lhs {
+			ident, ok := reachingUnwrapParen(lhs).(*ast.Ident)
+			if !ok || ident.Name == "" || ident.Name == "_" {
+				continue
+			}
+			if !t.walker.scopes.declaredHere(ident.Name) {
+				newNames[ident.Name] = true
+			}
+		}
 		t.walker.declareAssign(assign)
 	}
 	for i, lhs := range assign.Lhs {
@@ -581,9 +979,15 @@ func (t *reachingArgTracer) walkAssign(assign *ast.AssignStmt) {
 		}
 		switch assign.Tok {
 		case token.DEFINE, token.ASSIGN:
+			// A value assigned to an existing name is a replacement: a
+			// tagged field of it is no longer configuration-sourced.
+			if ident, ok := reachingUnwrapParen(lhs).(*ast.Ident); ok &&
+				ident.Name != "" && ident.Name != "_" && !newNames[ident.Name] {
+				origin.reassigned = true
+			}
 			t.assignTo(lhs, origin)
 		default:
-			origin = unknownOrigin("compound assignment")
+			origin = invalidatedOrigin("compound assignment")
 			t.assignTo(lhs, origin)
 			t.markMutated(lhs)
 		}
@@ -623,7 +1027,7 @@ func (t *reachingArgTracer) markMutated(expr ast.Expr) {
 			expr = e.X
 		default:
 			if ident, ok := expr.(*ast.Ident); ok {
-				t.setOrigin(ident.Name, unknownOrigin("mutated "+ident.Name))
+				t.setOrigin(ident.Name, invalidatedOrigin("mutated "+ident.Name))
 			}
 			return
 		}
@@ -698,7 +1102,7 @@ func (t *reachingArgTracer) walkExpr(exprs ...ast.Expr) {
 					break
 				}
 				if ident, ok := reachingUnwrapParen(n.X).(*ast.Ident); ok {
-					t.setOrigin(ident.Name, unknownOrigin("escaped "+ident.Name))
+					t.setOrigin(ident.Name, invalidatedOrigin("escaped "+ident.Name))
 				}
 			}
 			return true
@@ -707,6 +1111,9 @@ func (t *reachingArgTracer) walkExpr(exprs ...ast.Expr) {
 }
 
 func (t *reachingArgTracer) captureCall(call *ast.CallExpr) {
+	if t.probeDepth > 0 {
+		return
+	}
 	if _, seen := t.byCall[call.Pos()]; seen {
 		return
 	}
@@ -714,6 +1121,9 @@ func (t *reachingArgTracer) captureCall(call *ast.CallExpr) {
 	args := make([]reachingArg, 0, len(call.Args))
 	for i, expr := range call.Args {
 		origin := t.exprOrigin(expr)
+		if t.unstable {
+			origin = invalidatedOrigin("goto control flow")
+		}
 		args = append(args, reachingArg{
 			pos:         i + 1,
 			text:        reachingExprText(t.fset, expr),
@@ -739,7 +1149,7 @@ func (t *reachingArgTracer) exprOrigin(expr ast.Expr) argOrigin {
 			return origin
 		}
 		if t.params[e.Name] {
-			return unknownOrigin("parameter " + e.Name)
+			return parameterOrigin(e.Name)
 		}
 		return unknownOrigin("local " + e.Name)
 	case *ast.StarExpr:
@@ -795,15 +1205,48 @@ func (t *reachingArgTracer) selectorOrigin(expr *ast.SelectorExpr) argOrigin {
 		return unknownOrigin("package value " + reachingExprText(t.fset, expr))
 	}
 	text := reachingExprText(t.fset, expr)
-	config := false
-	if binding.typKnown {
-		config = t.fieldConfig(binding.typ, fields)
+	origin, hasOrigin := t.lookupOrigin(ident.Name)
+	// A field of a value the tracer invalidated is not a definite field
+	// source: the assignment may have replaced the tagged value. The tag is a
+	// field description, never a current value origin.
+	if hasOrigin && origin.invalid {
+		return unknownOrigin("field " + text + " of " + origin.description)
+	}
+	rootAnchored := configAttributionSupported(origin, hasOrigin)
+	tagged := binding.typKnown && t.fieldConfig(binding.typ, fields)
+	if tagged && !rootAnchored {
+		// The tag is still the field's description, but the current value does
+		// not come from an intact parameter, receiver or field chain.
+		if hasOrigin && origin.reassigned {
+			return unknownOrigin("field " + text + " of a reassigned value")
+		}
+		if hasOrigin {
+			return unknownOrigin("field " + text + " of " + origin.description)
+		}
+		return unknownOrigin("field " + text + " of an unestablished value")
 	}
 	description := "field " + text
-	if config {
+	if tagged {
 		description = "configuration field " + text
 	}
-	return argOrigin{kind: reachingArgField, description: description, config: config}
+	return argOrigin{kind: reachingArgField, description: description, config: tagged, anchored: rootAnchored}
+}
+
+// configAttributionSupported reports whether the current root value can carry
+// a configuration-field attribution: an intact parameter or receiver binding,
+// an alias initialized from a parameter, or an anchored field chain. A
+// literal, a call result or an unresolved local cannot.
+func configAttributionSupported(origin argOrigin, hasOrigin bool) bool {
+	if !hasOrigin {
+		return true
+	}
+	if origin.invalid || origin.reassigned {
+		return false
+	}
+	if origin.kind == reachingArgField {
+		return origin.anchored
+	}
+	return origin.kind == reachingArgUnknown && origin.parameter && origin.anchored
 }
 
 // fieldConfig walks a field selection path to the final field and reports
@@ -863,6 +1306,10 @@ func (t *reachingArgTracer) rangeElementOrigin(expr ast.Expr) argOrigin {
 		kind:        origin.kind,
 		description: "element of " + origin.description,
 		config:      origin.config,
+		invalid:     origin.invalid,
+		parameter:   origin.parameter,
+		reassigned:  origin.reassigned,
+		anchored:    origin.anchored,
 	}
 }
 

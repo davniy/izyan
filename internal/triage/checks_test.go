@@ -1686,3 +1686,785 @@ func TestCheckReleaseCodeMatches(t *testing.T) {
 		t.Fatal("release_code_matches is not a valid check")
 	}
 }
+
+// TestStdlibEntryIsNeverClearedAsAnAbsentModule pins review-4 blocker 1: the
+// standard library is not a selected module, so a stdlib package such as net
+// is never an absent module. An absent module_version must neither verify for
+// the stdlib entry's package nor substitute for a measured path absence.
+func TestStdlibEntryIsNeverClearedAsAnAbsentModule(t *testing.T) {
+	ctx := context.Background()
+	adv := &Advisory{ID: "CVE-2026-46600", Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     stdlibPackage,
+		Intervals:   []VersionInterval{{Introduced: "0", Fixed: "1.26.6"}},
+		ImportPaths: []string{"net"},
+		Symbols:     []string{"LookupCNAME"},
+	}}}
+	repo := toolchainRepo(t, "module example.com/product\n\ngo 1.25\n")
+	claim := Claim{
+		ID: "m0", Role: RoleSupporting, Check: CheckModuleVersion,
+		Subject: "net", Want: "absent",
+	}
+	status, reason := CheckClaim(ctx, Env{Repo: repo, Advisory: adv}, &claim)
+	if status == StatusVerified {
+		t.Fatalf("a stdlib package verified as an absent module: %q", reason)
+	}
+	if !strings.Contains(reason, "standard-library package") {
+		t.Fatalf("reason = %q, want the stdlib-package rejection", reason)
+	}
+	graph, err := LoadModuleGraph(repo)
+	if err != nil {
+		t.Fatalf("graph: %v", err)
+	}
+	// The measurement the old predicate produced, replayed through the
+	// policy: a module absence is never a measured path absence.
+	old := Claim{
+		ID: "m1", Role: RoleSupporting, Status: StatusVerified,
+		Check: CheckModuleVersion, Subject: "net", Want: "absent", Entry: 0,
+	}
+	if got := decide(CategoryCodeNotPresent, []Claim{old}, adv, graph); got.Accepted {
+		t.Fatalf("an absent-module claim closed a stdlib entry: %+v", got)
+	}
+}
+
+// TestStdlibGoMinimumStillCloses pins the honest stdlib shape: the enforced go
+// language minimum at the fix plus the required first-party absence closes the
+// entry, without any absent-module fact.
+func TestStdlibGoMinimumStillCloses(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", "module example.com/product\n\ngo 1.26.6\n")
+	writeLeanTriageFile(t, repo, "main.go", "package product\n\nfunc use() {}\n")
+	adv := &Advisory{ID: "CVE-2026-46600", Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     stdlibPackage,
+		Intervals:   []VersionInterval{{Introduced: "0", Fixed: "1.26.6"}},
+		ImportPaths: []string{"net"},
+	}}}
+	env := Env{Repo: repo, Advisory: adv}
+	version := Claim{
+		ID: "v", Role: RoleDecisive, Check: CheckModuleVersion,
+		Subject: stdlibPackage, Want: string(VersionNotAffected),
+	}
+	status, reason := CheckClaim(ctx, env, &version)
+	if status != StatusVerified || version.VersionStatus != VersionNotAffected || version.Entry != 0 {
+		t.Fatalf("stdlib go minimum = %s entry=%d status=%q (%q), want VERIFIED entry 0",
+			status, version.Entry, version.VersionStatus, reason)
+	}
+	version.Status = status
+	version.Reason = reason
+	absence := Claim{
+		ID: "a", Role: RoleDecisive, Check: CheckAbsence,
+		Subject: "net", Scope: ScopeFirstParty,
+	}
+	status, reason = CheckClaim(ctx, env, &absence)
+	if status != StatusVerified {
+		t.Fatalf("first-party absence of net = %s (%q), want VERIFIED", status, reason)
+	}
+	absence.Status = status
+	absence.Reason = reason
+	graph, err := LoadModuleGraph(repo)
+	if err != nil {
+		t.Fatalf("graph: %v", err)
+	}
+	if got := decide(CategoryCodeNotPresent, []Claim{version, absence}, adv, graph); !got.Accepted {
+		t.Fatalf("the honest stdlib proof was rejected: %+v", got)
+	}
+}
+
+// TestSymbolNotLiveClassifiesIndividualCalls pins review-4 blocker 2: a line
+// that calls the symbol on a different receiver does not erase a matching
+// call on the same line, and a receiver the syntax cannot resolve stays live.
+func TestSymbolNotLiveClassifiesIndividualCalls(t *testing.T) {
+	ctx := context.Background()
+	const firstParty = `package product
+
+func use() {}
+`
+	setup := func(t *testing.T, dep string) (Env, *Advisory, string) {
+		t.Helper()
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "go.mod", "module example.com/product\n\ngo 1.21\n")
+		writeLeanTriageFile(t, repo, "main.go", firstParty)
+		modDir := t.TempDir()
+		writeLeanTriageFile(t, modDir, "dep.go", dep)
+		adv := &Advisory{ID: "CVE-X", Affected: []AffectedPackage{{
+			Ecosystem: "Go", Package: "example.com/dep", Symbols: []string{"Server.Run"},
+		}}}
+		env := Env{Repo: repo, Advisory: adv, Sources: &ModuleSources{
+			Dirs:     map[string]string{"example.com/dep": modDir},
+			Versions: map[string]string{"example.com/dep": "v1.0.0"},
+		}}
+		return env, adv, modDir
+	}
+	check := func(t *testing.T, env Env, check CheckKind, scope Scope) Claim {
+		t.Helper()
+		claim := Claim{ID: "c", Role: RoleDecisive, Check: check, Subject: "Server.Run", Scope: scope}
+		status, reason := CheckClaim(ctx, env, &claim)
+		claim.Status = status
+		claim.Reason = reason
+		return claim
+	}
+	decideReach := func(t *testing.T, env Env, adv *Advisory, claims ...Claim) PolicyResult {
+		t.Helper()
+		graph, err := LoadModuleGraph(env.Repo)
+		if err != nil {
+			t.Fatalf("graph: %v", err)
+		}
+		return decide(CategoryCodeNotReachable, claims, adv, graph)
+	}
+
+	t.Run("a matching call survives another receiver on the line", func(t *testing.T) {
+		env, adv, _ := setup(t, `package dep
+
+type Server struct{}
+
+func (s Server) Run() {}
+
+type Other struct{}
+
+func (o Other) Run() {}
+
+func call(s Server, o Other) {
+	Server.Run(s); Other.Run(o)
+}
+`)
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status != StatusRefuted {
+			t.Fatalf("symbol_not_live with Server.Run present = %s (%q), want REFUTED", notLive.Status, notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if absent.Status != StatusVerified {
+			t.Fatalf("first-party symbol absence = %s (%q), want VERIFIED", absent.Status, absent.Reason)
+		}
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("the blocked answer was accepted as code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("an explicit different receiver alone is not live", func(t *testing.T) {
+		env, adv, _ := setup(t, `package dep
+
+type Server struct{}
+
+func (s Server) Run() {}
+
+type Other struct{}
+
+func (o Other) Run() {}
+
+func call(o Other) {
+	Other.Run(o)
+}
+`)
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status != StatusVerified {
+			t.Fatalf("symbol_not_live with only Other.Run = %s (%q), want VERIFIED", notLive.Status, notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); !got.Accepted {
+			t.Fatalf("an honest not-live negative was rejected: %+v", got)
+		}
+	})
+
+	t.Run("a receiver the syntax cannot resolve stays live", func(t *testing.T) {
+		env, adv, _ := setup(t, `package dep
+
+type Server struct{}
+
+func (s Server) Run() {}
+
+type Other struct{}
+
+func (o Other) Run() {}
+
+func call(x Other) {
+	x.Run()
+}
+`)
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("an unresolved receiver became absence: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("an unresolved receiver closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("a method value on the receiver type stays live", func(t *testing.T) {
+		env, adv, _ := setup(t, `package dep
+
+type Server struct{}
+
+func (s Server) Run() {}
+
+func call() {
+	f := Server.Run
+	_ = f
+}
+`)
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("a method value on Server became absence: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("a method value closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("an indexed receiver stays live", func(t *testing.T) {
+		env, adv, _ := setup(t, `package dep
+
+type Server struct{}
+
+func (s Server) Run() {}
+
+type Other struct{}
+
+func (o Other) Run() {}
+
+func Invoke(Other []Server) {
+	Other[0].Run()
+}
+`)
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("an indexed receiver became absence: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("an indexed receiver closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("a variable, an interface and an embedding struct are not another type", func(t *testing.T) {
+		env, adv, _ := setup(t, `package dep
+
+type Server struct{}
+
+func (s Server) Run() {}
+
+type Runner interface{ Run() }
+
+type Holder struct{ Server }
+
+func call(Thing Server, r Runner, h Holder) {
+	Thing.Run()
+	Runner.Run(r)
+	Holder.Run(h)
+}
+`)
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("an unresolved receiver became absence: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("an unresolved receiver closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("a type declared in another file of the package is not resolved", func(t *testing.T) {
+		env, adv, modDir := setup(t, `package dep
+
+type Server struct{}
+
+func (s Server) Run() {}
+
+func call(o Other) {
+	Other.Run(o)
+}
+`)
+		writeLeanTriageFile(t, modDir, "other.go", "package dep\n\ntype Other struct{}\n\nfunc (o Other) Run() {}\n")
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("a type the hit file does not declare became another type: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("an unresolved receiver closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("a selector on an import stays live: the import may re-export the method", func(t *testing.T) {
+		env, adv, modDir := setup(t, `package dep
+
+type Server struct{}
+
+func (s Server) Run() {}
+`)
+		writeLeanTriageFile(t, modDir, "bridge/bridge.go", "package bridge\n\nimport \"example.com/dep\"\n\nvar Run = dep.Server.Run\n")
+		writeLeanTriageFile(t, modDir, "consumer/consumer.go", "package consumer\n\nimport (\n\tb \"example.com/dep/bridge\"\n\n\t\"example.com/dep\"\n)\n\nfunc Invoke(s dep.Server) {\n\tb.Run(s)\n}\n")
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("a selector on an import became another symbol: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("a re-exported method closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("a local binding that shadows a type or an import stays live", func(t *testing.T) {
+		env, adv, _ := setup(t, `package dep
+
+import d "example.com/other"
+
+type Server struct{}
+
+func (s Server) Run() {}
+
+type other struct{}
+
+func (o other) Run() {}
+
+func Invoke(other Server, d Server) {
+	other.Run()
+	d.Run()
+}
+`)
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("a shadowing binding became another type: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("a shadowing binding closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("the advisory receiver may be an alias of the called struct", func(t *testing.T) {
+		env, adv, modDir := setup(t, `package dep
+
+type actual struct{}
+
+func Invoke() {
+	actual{}.Run()
+}
+`)
+		writeLeanTriageFile(t, modDir, "alias.go", "package dep\n\ntype Server = actual\n\nfunc (Server) Run() {}\n")
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("a struct the receiver is aliased to became another type: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("an aliased receiver closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("the advisory receiver may be an alias to a pointer to the called type", func(t *testing.T) {
+		env, adv, modDir := setup(t, `package dep
+
+type actual struct{}
+
+func Invoke(p *actual) {
+	(*actual).Run(p)
+}
+`)
+		writeLeanTriageFile(t, modDir, "alias.go", "package dep\n\ntype Server = *actual\n\nfunc (*actual) Run() {}\n")
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("a type the receiver is a pointer alias of became another type: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("a pointer-aliased receiver closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("a receiver aliased to another type leaves the called struct another type", func(t *testing.T) {
+		env, adv, modDir := setup(t, `package dep
+
+type Other struct{}
+
+func (o Other) Run() {}
+
+func Invoke() {
+	Other{}.Run()
+}
+`)
+		writeLeanTriageFile(t, modDir, "alias.go", "package dep\n\ntype real struct{}\n\nfunc (r real) Run() {}\n\ntype Server = real\n")
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status != StatusVerified {
+			t.Fatalf("symbol_not_live with only Other.Run = %s (%q), want VERIFIED", notLive.Status, notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); !got.Accepted {
+			t.Fatalf("an honest not-live negative was rejected: %+v", got)
+		}
+	})
+
+	t.Run("a receiver declared under build constraints in two ways stays unresolved", func(t *testing.T) {
+		env, adv, modDir := setup(t, `//go:build !windows
+
+package dep
+
+type actual struct{}
+
+type Server = actual
+
+func (Server) Run() {}
+
+func Invoke() {
+	actual{}.Run()
+}
+`)
+		writeLeanTriageFile(t, modDir, "z_windows.go", "package dep\n\ntype Server struct{}\n")
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("an inactive declaration of the receiver decided the identity: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("a conflicting receiver declaration closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("a receiver declared in another file of the package is still resolved", func(t *testing.T) {
+		env, adv, modDir := setup(t, `package dep
+
+type Other struct{}
+
+func (o Other) Run() {}
+
+func Invoke() {
+	Other{}.Run()
+}
+`)
+		writeLeanTriageFile(t, modDir, "server.go", "package dep\n\ntype Server struct{}\n\nfunc (s Server) Run() {}\n")
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status != StatusVerified {
+			t.Fatalf("symbol_not_live with only Other.Run = %s (%q), want VERIFIED", notLive.Status, notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); !got.Accepted {
+			t.Fatalf("an honest not-live negative was rejected: %+v", got)
+		}
+	})
+
+	t.Run("a receiver the hit package does not declare stays unresolved", func(t *testing.T) {
+		env, adv, modDir := setup(t, `package dep
+
+type Other struct{}
+
+func (o Other) Run() {}
+
+func Invoke() {
+	Other{}.Run()
+}
+`)
+		// Another package may expose the called type under the advisory's name.
+		writeLeanTriageFile(t, modDir, "api/api.go", "package api\n\nimport \"example.com/dep\"\n\ntype Server = dep.Other\n")
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("a receiver absent from the hit package became another type: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("an absent receiver closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("a same-named type in another package is not the advisory receiver", func(t *testing.T) {
+		env, adv, modDir := setup(t, `package dep
+
+type Actual struct{}
+
+type Server struct{}
+
+func (a Actual) Run() {}
+
+func Invoke() {
+	Actual{}.Run()
+}
+`)
+		writeLeanTriageFile(t, modDir, "api/api.go", "package api\n\nimport \"example.com/dep\"\n\ntype Server = dep.Actual\n")
+		// The advisory names api as the package that declares Server.Run.
+		adv.Affected[0].ImportPaths = []string{"example.com/dep/api"}
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("a same-named type in the hit package stood in for the advisory receiver: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("a same-named type in another package closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("the advisory receiver may promote the called struct's method", func(t *testing.T) {
+		env, adv, _ := setup(t, `package dep
+
+type Actual struct{}
+
+func (Actual) Run() {}
+
+type Server struct{ Actual }
+
+func Invoke() {
+	Actual{}.Run()
+}
+`)
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("a method promoted through the receiver became another type's: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("a promoted method closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("an interface receiver leaves the called struct's method live", func(t *testing.T) {
+		env, adv, _ := setup(t, `package dep
+
+type Other struct{}
+
+func (o Other) Run() {}
+
+type Server interface{ Run() }
+
+func Invoke() {
+	Other{}.Run()
+}
+`)
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("an interface receiver became another type's implementation: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("an interface receiver closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("a receiver that embeds but declares the method itself is another implementation", func(t *testing.T) {
+		env, adv, _ := setup(t, `package dep
+
+type Other struct{}
+
+func (o Other) Run() {}
+
+type Server struct{ Other }
+
+func (s Server) Run() {}
+
+func Invoke() {
+	Other{}.Run()
+}
+`)
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status != StatusVerified {
+			t.Fatalf("symbol_not_live with only Other.Run = %s (%q), want VERIFIED", notLive.Status, notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); !got.Accepted {
+			t.Fatalf("an honest not-live negative was rejected: %+v", got)
+		}
+	})
+
+	t.Run("a receiver defined over a struct that embeds may still promote the called struct's method", func(t *testing.T) {
+		env, adv, _ := setup(t, `package dep
+
+type Actual struct{}
+
+func (Actual) Run() {}
+
+type wrapper struct{ Actual }
+
+type Server wrapper
+
+func Invoke() {
+	Actual{}.Run()
+}
+`)
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("an embedded field under a defined type became another type's implementation: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("a method promoted through an underlying struct closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("a receiver defined over a plain struct and declaring the method itself is another implementation", func(t *testing.T) {
+		env, adv, _ := setup(t, `package dep
+
+type Other struct{}
+
+func (o Other) Run() {}
+
+type plain struct{}
+
+type Server plain
+
+func (s Server) Run() {}
+
+func Invoke() {
+	Other{}.Run()
+}
+`)
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status != StatusVerified {
+			t.Fatalf("symbol_not_live with only Other.Run = %s (%q), want VERIFIED", notLive.Status, notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); !got.Accepted {
+			t.Fatalf("an honest not-live negative was rejected: %+v", got)
+		}
+	})
+
+	t.Run("a receiver defined over a type of another package stays unresolved", func(t *testing.T) {
+		env, adv, _ := setup(t, `package dep
+
+import "example.com/other"
+
+type Actual struct{}
+
+func (Actual) Run() error { return nil }
+
+type Server other.Runner
+
+var _ Server = Actual{}
+
+func Invoke() {
+	_ = Actual{}.Run()
+}
+`)
+		// other.Runner is an interface with Run; the classifier does not read
+		// the other package, so the receiver's structure is unknown to it.
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("an interface of another package became another type's implementation: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("an interface of another package closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("a method declared only in a platform-specific file does not override the promoted one", func(t *testing.T) {
+		env, adv, modDir := setup(t, `package dep
+
+type Actual struct{}
+
+func (Actual) Run() {}
+
+type Server struct{ Actual }
+
+func Invoke() {
+	Actual{}.Run()
+}
+`)
+		writeLeanTriageFile(t, modDir, "override_windows.go", "package dep\n\nfunc (Server) Run() {}\n")
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("a method of a platform-specific file was taken for the build's override: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("a platform-specific override closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("a method declared only in a cgo file does not override the promoted one", func(t *testing.T) {
+		env, adv, modDir := setup(t, `package dep
+
+type Actual struct{}
+
+func (Actual) Run() {}
+
+type Server struct{ Actual }
+
+func Invoke() {
+	Actual{}.Run()
+}
+`)
+		writeLeanTriageFile(t, modDir, "override.go", "package dep\n\nimport `C`\n\nfunc (Server) Run() { _ = C.int(0) }\n")
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("a method of a cgo file was taken for the build's override: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("a cgo-only override closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("a method under a constraint the sampled platforms all satisfy does not override the promoted one", func(t *testing.T) {
+		env, adv, modDir := setup(t, `package dep
+
+type Actual struct{}
+
+func (Actual) Run() {}
+
+type Server struct{ Actual }
+
+func Invoke() {
+	Actual{}.Run()
+}
+`)
+		writeLeanTriageFile(t, modDir, "override.go", "//go:build !freebsd\n\npackage dep\n\nfunc (Server) Run() {}\n")
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("a method under a build constraint was taken for the build's override: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("a constrained override closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("a legacy build constraint with its optional whitespace is still a constraint", func(t *testing.T) {
+		env, adv, modDir := setup(t, `package dep
+
+type Actual struct{}
+
+func (Actual) Run() {}
+
+type Server struct{ Actual }
+
+func Invoke() {
+	Actual{}.Run()
+}
+`)
+		writeLeanTriageFile(t, modDir, "override.go", "//  +build !freebsd\n\npackage dep\n\nfunc (Server) Run() {}\n")
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("a method under a legacy build constraint was taken for the build's override: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("a legacy-constrained override closed code_not_reachable: %+v", got)
+		}
+	})
+
+	t.Run("a struct with a function field of the method's name may hold the method value", func(t *testing.T) {
+		env, adv, _ := setup(t, `package dep
+
+type Server struct{}
+
+func (Server) Run() {}
+
+type Holder struct {
+	Run func()
+}
+
+func Invoke() {
+	run := Server{}.Run
+	Holder{Run: run}.Run()
+}
+`)
+		notLive := check(t, env, CheckSymbolNotLive, ScopeAllGo)
+		if notLive.Status == StatusVerified {
+			t.Fatalf("a selector on a same-named function field became another type's method: %q", notLive.Reason)
+		}
+		absent := check(t, env, CheckSymbolAbsent, ScopeFirstParty)
+		if got := decideReach(t, env, adv, notLive, absent); got.Accepted {
+			t.Fatalf("a held method value closed code_not_reachable: %+v", got)
+		}
+	})
+}

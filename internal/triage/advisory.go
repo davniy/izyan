@@ -151,6 +151,10 @@ func loadAdvisoryID(ctx context.Context, hc *http.Client, id, cacheDir string) (
 			var adv Advisory
 			if json.Unmarshal(b, &adv) == nil {
 				normalizeAdvisoryID(&adv, id)
+				// A v3 cache written before same-package entries were folded
+				// still holds one entry per record; normalize it so every
+				// consumer reads the merged entry shape.
+				adv.Affected = mergeAffectedPackages(adv.Affected)
 				if adv.SchemaVersion == "" {
 					adv.SchemaVersion = AdvisorySchemaVersion
 				}
@@ -345,7 +349,6 @@ func mergeAdvisories(requested string, docs, related []advisoryDocument) *Adviso
 	adv := &Advisory{ID: requested}
 	aliasSeen := map[string]bool{}
 	refSeen := map[string]bool{}
-	affectedIndex := map[string]int{}
 	mergeAffected := func(d advisoryDocument) {
 		if d.doc == nil {
 			return
@@ -359,15 +362,7 @@ func mergeAdvisories(requested string, docs, related []advisoryDocument) *Adviso
 			if !ok {
 				continue
 			}
-			key := affectedKey(p)
-			if idx, dup := affectedIndex[key]; dup {
-				adv.Affected[idx].Versions = appendUniqueString(adv.Affected[idx].Versions, p.Versions...)
-				adv.Affected[idx].Symbols = appendUniqueString(adv.Affected[idx].Symbols, p.Symbols...)
-				adv.Affected[idx].ImportPaths = appendUniqueString(adv.Affected[idx].ImportPaths, p.ImportPaths...)
-				continue
-			}
 			p.Source = source
-			affectedIndex[key] = len(adv.Affected)
 			adv.Affected = append(adv.Affected, p)
 		}
 	}
@@ -413,6 +408,7 @@ func mergeAdvisories(requested string, docs, related []advisoryDocument) *Adviso
 			adv.Related = appendUniqueString(adv.Related, d.source)
 		}
 	}
+	adv.Affected = mergeAffectedPackages(adv.Affected)
 	if len(adv.Affected) > advisoryMaxAffected {
 		adv.Affected = adv.Affected[:advisoryMaxAffected]
 	}
@@ -502,14 +498,51 @@ func semverIntervals(events []osvEvent) []osvInterval {
 	return out
 }
 
-// affectedKey is the alias-dedupe identity of one affected entry. Two entries
-// merge only when the package, the exact interval list and the symbol/import
-// metadata all agree; the version list is unioned on merge.
-func affectedKey(p AffectedPackage) string {
-	intervals, _ := json.Marshal(p.Intervals)
-	symbols, _ := json.Marshal(p.Symbols)
-	imports, _ := json.Marshal(p.ImportPaths)
-	return p.Package + "\x00" + string(intervals) + "\x00" + string(symbols) + "\x00" + string(imports)
+// mergeAffectedPackages folds entries that name the same package path into one
+// entry: the merged entry takes the position of its first constituent and
+// unions the intervals, versions, symbols and import paths in record order.
+// The source survives only when every constituent shares it; a package-less
+// entry (import paths only) has no identity to merge on and stays separate.
+func mergeAffectedPackages(entries []AffectedPackage) []AffectedPackage {
+	index := map[string]int{}
+	merged := make([]AffectedPackage, 0, len(entries))
+	for _, p := range entries {
+		pkg := strings.TrimSpace(p.Package)
+		if pkg == "" {
+			merged = append(merged, p)
+			continue
+		}
+		idx, ok := index[pkg]
+		if !ok {
+			index[pkg] = len(merged)
+			merged = append(merged, p)
+			continue
+		}
+		dst := &merged[idx]
+		dst.Intervals = appendUniqueIntervals(dst.Intervals, p.Intervals...)
+		dst.Versions = appendUniqueString(dst.Versions, p.Versions...)
+		dst.Symbols = appendUniqueString(dst.Symbols, p.Symbols...)
+		dst.ImportPaths = appendUniqueString(dst.ImportPaths, p.ImportPaths...)
+		if dst.Source != p.Source {
+			dst.Source = ""
+		}
+	}
+	return merged
+}
+
+func appendUniqueIntervals(dst []VersionInterval, values ...VersionInterval) []VersionInterval {
+	seen := make(map[VersionInterval]bool, len(dst)+len(values))
+	for _, iv := range dst {
+		seen[iv] = true
+	}
+	for _, iv := range values {
+		if seen[iv] {
+			continue
+		}
+		seen[iv] = true
+		dst = append(dst, iv)
+	}
+	return dst
 }
 
 func isGoEcosystem(ecosystem string) bool {

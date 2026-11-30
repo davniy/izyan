@@ -55,12 +55,22 @@ type vendorImportEdge struct {
 // reaching function is proven; a name-only match leaves the whole frame as
 // context.
 type reachingSite struct {
-	path      string
-	pkg       string
-	name      string
-	receiver  string
-	declLine  int
-	endLine   int
+	path     string
+	pkg      string
+	name     string
+	receiver string
+	declLine int
+	endLine  int
+	// srcStart and srcEnd are the physical byte offsets of the declaration in
+	// its file: FuncDecl.Pos() through FuncDecl.End(), half-open. They let a
+	// quote check intersect the actual declaration rather than its lines; a
+	// synthetic site leaves them zero and falls back to the line extent.
+	srcStart int
+	srcEnd   int
+	// callStart and callEnd are the byte offsets of the first qualifying call
+	// in the file, used to keep a long call line focused in the read preview.
+	callStart int
+	callEnd   int
 	depth     int
 	callLines []int
 	// callPos holds the exact AST position of every qualifying call node, so
@@ -163,11 +173,12 @@ func advisoryControlTokens(adv *Advisory) []string {
 		return nil
 	}
 	excluded := advisoryControlExclusions(adv)
+	entries := advisoryControlEntries(adv)
 	out := make([]string, 0, preMeasureMaxControlTokens)
 	seen := map[string]bool{}
 	for _, text := range []string{adv.Summary, adv.Details} {
 		for _, token := range advisoryProseTokens(text) {
-			if seen[token] || excluded[token] || !controlToken(token) {
+			if seen[token] || excluded[token] || advisoryQualifiedSymbol(token, entries) || !controlToken(token) {
 				continue
 			}
 			seen[token] = true
@@ -178,6 +189,99 @@ func advisoryControlTokens(adv *Advisory) []string {
 		}
 	}
 	return out
+}
+
+// advisoryControlEntry is one advisory Go entry's symbol and package-name
+// spellings. A qualified symbol only belongs to an entry when both the symbol
+// and the qualifier were listed by that same entry.
+type advisoryControlEntry struct {
+	symbols    map[string]bool
+	qualifiers map[string]bool
+}
+
+// advisoryControlEntries pairs each entry's symbols with its plausible package
+// names: the basename of its package and import paths (or a bare package path
+// such as tls). A symbol in one entry and a path segment in another entry are
+// not evidence about each other.
+func advisoryControlEntries(adv *Advisory) []advisoryControlEntry {
+	var entries []advisoryControlEntry
+	for _, p := range adv.GoPackages() {
+		entry := advisoryControlEntry{
+			symbols:    map[string]bool{},
+			qualifiers: map[string]bool{},
+		}
+		for _, sym := range p.Symbols {
+			if sym = strings.TrimSpace(sym); sym != "" {
+				entry.symbols[sym] = true
+			}
+		}
+		add := func(path string) {
+			path = strings.TrimSpace(path)
+			if path == "" {
+				return
+			}
+			name := path
+			if strings.Contains(path, "/") {
+				name = lastSegment(path, "/")
+			}
+			if controlIdentifier(name) {
+				entry.qualifiers[name] = true
+			}
+		}
+		add(p.Package)
+		for _, importPath := range p.ImportPaths {
+			add(importPath)
+		}
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
+// advisoryQualifiedSymbol reports a package-qualified spelling of an advisory
+// symbol when the qualifier is a plausible package name of the same entry:
+// `pkg.Run` for that entry's `Run`. It matches the full symbol suffix, so a
+// listed `Config` in one entry cannot suppress `tls.Config` from another.
+func advisoryQualifiedSymbol(token string, entries []advisoryControlEntry) bool {
+	for _, entry := range entries {
+		for sym := range entry.symbols {
+			suffix := "." + sym
+			if !strings.HasSuffix(token, suffix) {
+				continue
+			}
+			qualifier := strings.TrimSuffix(token, suffix)
+			if qualifier == "" {
+				continue
+			}
+			if qdot := strings.LastIndexByte(qualifier, '.'); qdot >= 0 {
+				qualifier = qualifier[qdot+1:]
+			}
+			if entry.qualifiers[qualifier] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// controlIdentifier reports a Go identifier spelling, so a path domain such as
+// example.com is never a package qualifier.
+func controlIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if i == 0 {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_') {
+				return false
+			}
+			continue
+		}
+		if !isControlIdentChar(c) {
+			return false
+		}
+	}
+	return true
 }
 
 // advisoryControlExclusions is the set of advisory-owned spellings a prose
@@ -593,6 +697,8 @@ type reachingDecl struct {
 	receiver string
 	declLine int
 	endLine  int
+	srcStart int
+	srcEnd   int
 	calls    []reachingCall
 }
 
@@ -660,6 +766,8 @@ func reachingSites(ctx context.Context, env Env, adv *Advisory) ([]reachingSite,
 			receiver: decl.receiver,
 			declLine: decl.declLine,
 			endLine:  decl.endLine,
+			srcStart: decl.srcStart,
+			srcEnd:   decl.srcEnd,
 			depth:    0,
 			proven:   true,
 		}
@@ -708,6 +816,8 @@ func reachingSites(ctx context.Context, env Env, adv *Advisory) ([]reachingSite,
 				receiver: decl.receiver,
 				declLine: decl.declLine,
 				endLine:  decl.endLine,
+				srcStart: decl.srcStart,
+				srcEnd:   decl.srcEnd,
 				depth:    target.depth + 1,
 				roots:    reachingRootUnion(nil, rootKeys),
 			}
@@ -932,6 +1042,11 @@ func reachingFirstParty(ctx context.Context, env Env, adv *Advisory) (*reachingA
 				name:     fd.Name.Name,
 				declLine: fset.PositionFor(fd.Pos(), false).Line,
 				endLine:  fset.PositionFor(fd.End(), false).Line,
+				// Each file is parsed into its own FileSet whose first file
+				// starts at base 1, so the position minus one is the byte
+				// offset into the parsed file.
+				srcStart: int(fd.Pos()) - 1,
+				srcEnd:   int(fd.End()) - 1,
 			}
 			if fd.Recv != nil && len(fd.Recv.List) > 0 {
 				decl.receiver = receiverBase(fd.Recv.List[0].Type)
@@ -1979,9 +2094,11 @@ func reachingReadSpec(site reachingSite) (preMeasureSpec, bool) {
 		kind: KindRead,
 		args: map[string]any{"path": site.path, "start": start, "end": end},
 		readMeta: &reachingReadMeta{
-			callLine: reachingFirstCall(site),
-			context:  site.depth > 0 && !site.proven,
-			args:     site.args,
+			callLine:  reachingFirstCall(site),
+			context:   site.depth > 0 && !site.proven,
+			args:      site.args,
+			callStart: site.callStart,
+			callEnd:   site.callEnd,
 		},
 	}, true
 }

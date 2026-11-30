@@ -65,6 +65,7 @@ func TestPolicyTable(t *testing.T) {
 	gateQuote := quote
 	module := claimOn("c3", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
 	module.Want = "v1.0.0"
+	module.VersionStatus = VersionAffected
 	absentModule := module
 	absentModule.Want = "absent"
 	refuted := claimOn("bad", RoleDecisive, StatusRefuted, CheckOccurrence, ScopeFirstParty, "ServeAgent")
@@ -494,6 +495,7 @@ func TestDecideVulnerableRequiresFirstPartyScope(t *testing.T) {
 	adv := policyAdvisory()
 	module := claimOn("c3", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
 	module.Want = "v1.0.0"
+	module.VersionStatus = VersionAffected
 
 	allGo := claimOn("c1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeAllGo, "ServeAgent")
 	got := decide(CategoryVulnerable, []Claim{allGo, module}, adv, nil)
@@ -571,6 +573,7 @@ func TestDecideVulnerableSymbolLiveForm(t *testing.T) {
 	adv := importPathAdvisory()
 	module := claimOn("c1", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
 	module.Want = "v1.0.0"
+	module.VersionStatus = VersionAffected
 	live := claimOn("c2", RoleDecisive, StatusVerified, CheckSymbolLive, Scope(moduleScopePrefix+"example.com/vulnlib"), "ServeAgent")
 	imported := claimOn("c3", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "example.com/vulnlib/agent")
 
@@ -592,6 +595,7 @@ func TestDecideVulnerableImportPathAloneIsNotEnough(t *testing.T) {
 	adv := policyAdvisory()
 	module := claimOn("c1", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
 	module.Want = "v1.0.0"
+	module.VersionStatus = VersionAffected
 	imported := claimOn("c2", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "example.com/vulnlib/agent")
 
 	got := decide(CategoryVulnerable, []Claim{module, imported}, adv, nil)
@@ -630,8 +634,14 @@ func TestDecideCodeNotReachableInternalImportAbsenceRejected(t *testing.T) {
 		t.Fatalf("missing code_not_reachable reason: %v", got.Reasons)
 	}
 
+	onlyImportable := &Advisory{Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     "example.com/vulnlib",
+		Symbols:     []string{"ServeAgent"},
+		ImportPaths: []string{"example.com/vulnlib/agent"},
+	}}}
 	importableAbsence := claimOn("c3", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib/agent")
-	if got := decide(CategoryCodeNotReachable, []Claim{importableAbsence, symbolAbsence}, adv, nil); !got.Accepted {
+	if got := decide(CategoryCodeNotReachable, []Claim{importableAbsence, symbolAbsence}, onlyImportable, nil); !got.Accepted {
 		t.Fatalf("an importable advisory path absence should be accepted: %+v", got)
 	}
 }
@@ -659,6 +669,7 @@ func TestDecideVulnerableTransitiveForm(t *testing.T) {
 	adv := policyAdvisory()
 	module := claimOn("c1", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
 	module.Want = "v1.0.0"
+	module.VersionStatus = VersionAffected
 	dependency := "k8s.io/apimachinery/pkg/util/httpstream/spdy"
 	transitive := claimOn("c2", RoleDecisive, StatusVerified, CheckTransitiveImport, Scope(moduleScopePrefix+"k8s.io/apimachinery"), dependency)
 	used := claimOn("c3", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, dependency)
@@ -706,6 +717,28 @@ func TestDecideGeneratedCode(t *testing.T) {
 	basis := strings.Join(got.Basis, ",")
 	if !strings.Contains(basis, "generated_code") || strings.Contains(basis, "lexical:transitive_import") {
 		t.Fatalf("basis = %q, want generated_code without the transitive basis", basis)
+	}
+
+	// The installed generator's version may be unclassified (a pseudo-version
+	// or a range the advisory cannot order): the pre-fix emission is code
+	// evidence about that generator, so the form still holds.
+	unclassified := module
+	unclassified.VersionStatus = VersionUnknown
+	if got := decide(CategoryVulnerable, []Claim{unclassified, transitive, used, generated}, adv, nil); !got.Accepted {
+		t.Fatalf("generated form rejected an unclassified generator version: %+v", got)
+	}
+
+	// A replace of the module with itself is a version pin; another module's
+	// code under the same import path is not the measured release.
+	pinned := module
+	pinned.ReplacedBy = "example.com/vulnlib v1.0.0"
+	if got := decide(CategoryVulnerable, []Claim{pinned, transitive, used, generated}, adv, nil); !got.Accepted {
+		t.Fatalf("generated form rejected a self-replaced generator module: %+v", got)
+	}
+	forked := module
+	forked.ReplacedBy = "example.com/fork v1.0.0"
+	if got := decide(CategoryVulnerable, []Claim{forked, transitive, used, generated}, adv, nil); got.Accepted {
+		t.Fatalf("generated form accepted a foreign replacement: %+v", got)
 	}
 
 	// An affected module_version for a different advisory module must not
@@ -945,7 +978,7 @@ func TestDecideGateQuote(t *testing.T) {
 
 func TestDecideBoundFlagOverridesNames(t *testing.T) {
 	adv := policyAdvisory()
-	importAbsent := claimOn("c1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.org/lookalike/lib")
+	importAbsent := claimOn("c1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib")
 	importAbsent.Bound = true
 	symbolAbsent := claimOn("c2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "UnrelatedHandler")
 	symbolAbsent.Bound = true
@@ -1155,6 +1188,158 @@ func TestDecideCodeNotReachableAllGoImportAbsenceAlone(t *testing.T) {
 	}
 }
 
+// wideFallbackAdvisory is two present Go entries, each naming its selected
+// module path and one import path below it. On an unvendored checkout the
+// module's source is not in the scan, so every listed path can be measured
+// absent over all_go while the entry itself remains present.
+func wideFallbackAdvisory() *Advisory {
+	return &Advisory{Affected: []AffectedPackage{
+		{Ecosystem: "Go", Package: "example.com/vulnlib", ImportPaths: []string{"example.com/vulnlib/agent"}},
+		{Ecosystem: "Go", Package: "example.com/vulnlib/extra", ImportPaths: []string{"example.com/vulnlib/extra/client"}},
+	}}
+}
+
+// wideFallbackGraph selects both advisory modules in an unvendored checkout:
+// the entries are present, while their source stays outside the scan.
+func wideFallbackGraph() *ModuleGraph {
+	return &ModuleGraph{
+		MainPath: "example.com/product",
+		Source:   "gomod",
+		Modules: []Module{
+			{Path: "example.com/vulnlib"},
+			{Path: "example.com/vulnlib/extra"},
+		},
+	}
+}
+
+// wideAbsenceClaim is a measured all_go absence with no single entry owner:
+// the verifier measured the path but stamped no entry (or several), the state
+// the per-entry forms cannot use.
+func wideAbsenceClaim(id, subject string) Claim {
+	c := claimOn(id, RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, subject)
+	c.Entry = noAdvisoryEntry
+	return c
+}
+
+// wideFallbackAbsenceClaims covers every package and import path of the two
+// entries in wideFallbackAdvisory.
+func wideFallbackAbsenceClaims() []Claim {
+	return []Claim{
+		wideAbsenceClaim("a1", "example.com/vulnlib"),
+		wideAbsenceClaim("a2", "example.com/vulnlib/agent"),
+		wideAbsenceClaim("a3", "example.com/vulnlib/extra"),
+		wideAbsenceClaim("a4", "example.com/vulnlib/extra/client"),
+	}
+}
+
+func TestDecideWideNegativeFallback(t *testing.T) {
+	t.Run("code_not_reachable closes every present entry on the wide absence", func(t *testing.T) {
+		got := decide(CategoryCodeNotReachable, wideFallbackAbsenceClaims(), wideFallbackAdvisory(), wideFallbackGraph())
+		if !got.Accepted {
+			t.Fatalf("the advisory-wide all-go absence of every present entry was rejected: %+v", got)
+		}
+		if len(got.Basis) != 1 || got.Basis[0] != "lexical:import_absence_all_go (checkout only)" {
+			t.Fatalf("basis = %v, want the checkout-only advisory-wide form", got.Basis)
+		}
+	})
+
+	t.Run("code_not_present closes present entries beside an absent advisory module", func(t *testing.T) {
+		adv := wideFallbackAdvisory()
+		adv.Affected = append(adv.Affected, AffectedPackage{Ecosystem: "Go", Package: "example.com/absentlib"})
+		absent := claimOn("m1", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/absentlib")
+		absent.Want = "absent"
+		absent.Entry = noAdvisoryEntry
+		claims := append(wideFallbackAbsenceClaims(), absent)
+		got := decide(CategoryCodeNotPresent, claims, adv, wideFallbackGraph())
+		if !got.Accepted {
+			t.Fatalf("the advisory-wide absence plus an absent advisory module was rejected: %+v", got)
+		}
+		if !basisContains(got.Basis, "lexical:import_absence_all_go") {
+			t.Fatalf("basis = %v, want lexical:import_absence_all_go", got.Basis)
+		}
+		for _, b := range got.Basis {
+			if strings.Contains(b, "checkout only") {
+				t.Fatalf("code_not_present basis = %v, want no checkout suffix", got.Basis)
+			}
+		}
+		if !basisContains(got.Basis, "module_not_in_build") {
+			t.Fatalf("basis = %v, want the absent entry closed by module_not_in_build", got.Basis)
+		}
+	})
+
+	t.Run("code_not_present symbol companion names the import-plus-symbol basis", func(t *testing.T) {
+		adv := wideFallbackAdvisory()
+		for i := range adv.Affected {
+			adv.Affected[i].Symbols = []string{"Vuln"}
+		}
+		symbol := claimOn("s1", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeAllGo, "Vuln")
+		symbol.Entry = noAdvisoryEntry
+		claims := append(wideFallbackAbsenceClaims(), symbol)
+		got := decide(CategoryCodeNotPresent, claims, adv, wideFallbackGraph())
+		if !got.Accepted {
+			t.Fatalf("the advisory-wide absence plus a symbol absence was rejected: %+v", got)
+		}
+		if len(got.Basis) != 1 || got.Basis[0] != "lexical:import_absence+symbol_absence" {
+			t.Fatalf("basis = %v, want the import-plus-symbol form", got.Basis)
+		}
+	})
+
+	t.Run("a listed path that is present blocks the wide form", func(t *testing.T) {
+		// The whole entry's import path is present, so it has no verified
+		// absence: the advisory-wide path set is incomplete and the answer
+		// keeps the established missing-path rejection.
+		present := claimOn("p1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeAllGo, "example.com/vulnlib/extra/client")
+		present.Entry = 1
+		claims := []Claim{
+			wideAbsenceClaim("a1", "example.com/vulnlib"),
+			wideAbsenceClaim("a2", "example.com/vulnlib/agent"),
+			wideAbsenceClaim("a3", "example.com/vulnlib/extra"),
+			present,
+		}
+		got := decide(CategoryCodeNotReachable, claims, wideFallbackAdvisory(), wideFallbackGraph())
+		if got.Accepted {
+			t.Fatalf("a present listed path must not close the wide form: %+v", got)
+		}
+		reason := strings.Join(got.Reasons, " ")
+		if !strings.Contains(reason, "needs every advisory import path absent from all_go") ||
+			!strings.Contains(reason, "example.com/vulnlib/extra/client") {
+			t.Fatalf("reasons = %v, want the missing present path named", got.Reasons)
+		}
+	})
+
+	t.Run("a partial per-entry closure keeps its partial reason", func(t *testing.T) {
+		// Entry 0 closes through its own stamps; entry 1's complete path set
+		// is measured but not stamped. The per-entry form is first: its
+		// partial reason must not be replaced by the wide fallback.
+		claims := []Claim{
+			onEntry(wideAbsenceClaim("a1", "example.com/vulnlib"), 0),
+			onEntry(wideAbsenceClaim("a2", "example.com/vulnlib/agent"), 0),
+			wideAbsenceClaim("a3", "example.com/vulnlib/extra"),
+			wideAbsenceClaim("a4", "example.com/vulnlib/extra/client"),
+		}
+		got := decide(CategoryCodeNotReachable, claims, wideFallbackAdvisory(), wideFallbackGraph())
+		if got.Accepted {
+			t.Fatalf("a partially closed entry set must stay rejected: %+v", got)
+		}
+		reason := strings.Join(got.Reasons, " ")
+		if !strings.Contains(reason, "closes entry 0") || !strings.Contains(reason, "but not entry 1") {
+			t.Fatalf("reasons = %v, want the established partial-entry reason", got.Reasons)
+		}
+	})
+
+	t.Run("a refuted decisive claim still vetoes", func(t *testing.T) {
+		refuted := claimOn("bad", RoleDecisive, StatusRefuted, CheckAbsence, ScopeAllGo, "example.com/vulnlib/agent")
+		claims := append(wideFallbackAbsenceClaims(), refuted)
+		got := decide(CategoryCodeNotReachable, claims, wideFallbackAdvisory(), wideFallbackGraph())
+		if got.Accepted {
+			t.Fatalf("the wide fallback overrode a refuted decisive claim: %+v", got)
+		}
+		if !strings.Contains(strings.Join(got.Reasons, " "), "decisive claims refuted: bad") {
+			t.Fatalf("reasons = %v, want the global veto", got.Reasons)
+		}
+	})
+}
+
 func TestClosingPolicyEvidence(t *testing.T) {
 	adv := releaseNotAffectedAdvisory()
 	release := claimOn("r1", RoleDecisive, StatusVerified, CheckReleaseCodeMatches, "", "example.com/vulnlib")
@@ -1218,6 +1403,7 @@ func TestClosingPolicyEvidence(t *testing.T) {
 		dependency := "example.org/wrapper/spdy"
 		module := claimOn("m1", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
 		module.Want = "v1.0.0"
+		module.VersionStatus = VersionAffected
 		edge := claimOn("t1", RoleSupporting, StatusVerified, CheckTransitiveImport,
 			Scope(moduleScopePrefix+"example.org/wrapper"), dependency)
 		use := claimOn("u1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, dependency)
@@ -1231,6 +1417,7 @@ func TestClosingPolicyEvidence(t *testing.T) {
 
 		supportingModule := claimOn("m2", RoleSupporting, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
 		supportingModule.Want = "v1.0.0"
+		supportingModule.VersionStatus = VersionAffected
 		presence := claimOn("p1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "ServeAgent")
 		got = decide(CategoryVulnerable, []Claim{presence, supportingModule}, adv, nil)
 		if !got.Accepted {
@@ -1303,6 +1490,7 @@ func TestClosingPolicyEvidence(t *testing.T) {
 		got := decide(CategoryCodeNotReachable, []Claim{
 			claimOn("p1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib"),
 			claimOn("p2", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib/agent"),
+			claimOn("p3", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib/client"),
 			claimOn("s1", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, "ServeAgent"),
 		}, pathAdv, nil)
 		if !got.Accepted {
@@ -1957,14 +2145,17 @@ func TestDecideVulnerableOutsideRanges(t *testing.T) {
 		}
 	})
 
-	t.Run("an affected claim prevents the veto", func(t *testing.T) {
+	t.Run("an affected entry does not rescue a not_affected reaching entry", func(t *testing.T) {
 		got := decide(CategoryVulnerable, []Claim{
 			positive,
 			releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected),
 			releaseVersionClaimOn("m2", "example.com/otherlib", VersionAffected, 1),
 		}, adv, releaseNotAffectedGraph(false))
-		if !got.Accepted {
-			t.Fatalf("a mixed release set vetoed vulnerable: %+v", got)
+		if got.Accepted {
+			t.Fatalf("an unrelated affected entry rescued the positive: %+v", got)
+		}
+		if !strings.Contains(strings.Join(got.Reasons, " "), "mixed: 0, 1") {
+			t.Fatalf("reasons = %v, want the mixed-entry rejection", got.Reasons)
 		}
 		if strings.Contains(strings.Join(got.Reasons, " "), reason) {
 			t.Fatalf("outside-range reason fired on a mixed set: %v", got.Reasons)
@@ -1981,52 +2172,52 @@ func TestDecideVulnerableOutsideRanges(t *testing.T) {
 		}
 	})
 
-	t.Run("a replaced claim prevents the veto", func(t *testing.T) {
+	t.Run("a replaced version does not carry a positive", func(t *testing.T) {
 		replaced := releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected)
 		replaced.ReplacedBy = "./local/vulnlib"
 		got := decide(CategoryVulnerable, []Claim{positive, replaced}, adv, releaseNotAffectedGraph(false))
-		if !got.Accepted {
-			t.Fatalf("a replaced module vetoed vulnerable: %+v", got)
+		if got.Accepted {
+			t.Fatalf("a replaced version carried the positive: %+v", got)
 		}
 		if strings.Contains(strings.Join(got.Reasons, " "), reason) {
 			t.Fatalf("outside-range reason fired on a replaced module: %v", got.Reasons)
 		}
 	})
 
-	t.Run("a graph replacement prevents the veto despite a forged empty annotation", func(t *testing.T) {
+	t.Run("a graph replacement leaves the version ineligible", func(t *testing.T) {
 		version := releaseVersionClaim("m1", "  example.com/vulnlib  ", VersionNotAffected)
 		graph := releaseNotAffectedGraph(false)
 		graph.Replacements = map[string]string{"example.com/vulnlib": "../fork"}
 		got := decide(CategoryVulnerable, []Claim{positive, version}, adv, graph)
-		if !got.Accepted {
-			t.Fatalf("a graph replacement vetoed vulnerable: %+v", got)
+		if got.Accepted {
+			t.Fatalf("a replaced version carried the positive: %+v", got)
 		}
 		if strings.Contains(strings.Join(got.Reasons, " "), reason) {
 			t.Fatalf("outside-range reason fired on a graph replacement: %v", got.Reasons)
 		}
 	})
 
-	t.Run("a graph replacement blocks the veto for the whole set", func(t *testing.T) {
+	t.Run("a replaced entry plus an outside entry does not carry the positive", func(t *testing.T) {
 		replaced := releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected)
 		outside := releaseVersionClaimOn("m2", "example.com/otherlib", VersionNotAffected, 1)
 		graph := releaseNotAffectedGraph(false)
 		graph.Replacements = map[string]string{"example.com/vulnlib": "../fork"}
 		got := decide(CategoryVulnerable, []Claim{positive, replaced, outside}, adv, graph)
-		if !got.Accepted {
-			t.Fatalf("a replaced module plus an outside module vetoed vulnerable: %+v", got)
+		if got.Accepted {
+			t.Fatalf("a replaced/outside set carried the positive: %+v", got)
 		}
 		if strings.Contains(strings.Join(got.Reasons, " "), reason) {
 			t.Fatalf("outside-range reason fired with a replaced module in the set: %v", got.Reasons)
 		}
 	})
 
-	t.Run("nil graph never fires the veto", func(t *testing.T) {
+	t.Run("a nil graph does not make a not_affected version positive", func(t *testing.T) {
 		got := decide(CategoryVulnerable, []Claim{
 			positive,
 			releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected),
 		}, adv, nil)
-		if !got.Accepted {
-			t.Fatalf("a nil graph vetoed vulnerable: %+v", got)
+		if got.Accepted {
+			t.Fatalf("a known not_affected version carried the positive: %+v", got)
 		}
 		if strings.Contains(strings.Join(got.Reasons, " "), reason) {
 			t.Fatalf("outside-range reason fired without a graph: %v", got.Reasons)
@@ -2061,4 +2252,238 @@ func TestDecideVulnerableOutsideRanges(t *testing.T) {
 			t.Fatalf("reasons = %v, want the outside-range veto from the supporting claim", got.Reasons)
 		}
 	})
+}
+
+// A complete release proof never outranks a verified reachable trace: the
+// graph contradicts the entry's absence whether the proof was authored by the
+// model or synthesized by the runtime.
+func TestDecideReleaseFormRejectsReachableTrace(t *testing.T) {
+	adv := &Advisory{ID: "CVE-X", Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     "example.com/vulnlib",
+		Intervals:   []VersionInterval{{Introduced: "0", Fixed: "1.2.0"}},
+		ImportPaths: []string{"example.com/vulnlib/agent"},
+	}}}
+	graph := releaseNotAffectedGraph(false)
+	version := releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected)
+	absence := releaseAbsenceClaim("a1", "example.com/vulnlib/agent")
+	if got := decide(CategoryCodeNotPresent, []Claim{version, absence}, adv, graph); !got.Accepted {
+		t.Fatalf("the complete release proof alone was rejected: %+v", got)
+	}
+	reachable := Claim{
+		ID: "gv", Role: RoleDecisive, Status: StatusVerified,
+		Check: CheckGovulncheckReachable, Subject: "CVE-X", Entry: 0,
+	}
+	got := decide(CategoryCodeNotPresent, []Claim{version, absence, reachable}, adv, graph)
+	if got.Accepted {
+		t.Fatalf("a complete release proof survived a verified reachable trace: %+v", got)
+	}
+	if !strings.Contains(strings.Join(got.Reasons, " "), "code_not_present requires") {
+		t.Fatalf("reasons = %v, want the release-form rejection", got.Reasons)
+	}
+}
+
+// An entry can span a parent and a nested selected module. A version for one
+// owner must not carry a route measured through the other owner's release.
+func TestDecideVulnerableOwnerPairing(t *testing.T) {
+	adv := &Advisory{ID: "CVE-X", Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     "example.com/parent",
+		ImportPaths: []string{"example.com/nested/sub"},
+	}}}
+	graph := &ModuleGraph{
+		Source: "gomod",
+		Modules: []Module{
+			{Path: "example.com/parent", Version: "v2.0.0"},
+			{Path: "example.com/nested", Version: "v1.0.0"},
+		},
+	}
+	route := Claim{
+		ID: "t", Role: RoleDecisive, Status: StatusVerified, Check: CheckTransitiveImport,
+		Subject: "example.com/dep", Entry: 0, OwnerModule: "example.com/nested",
+	}
+	use := Claim{
+		ID: "u", Role: RoleDecisive, Status: StatusVerified, Check: CheckOccurrence,
+		Subject: "example.com/dep", Scope: ScopeFirstParty, Entry: 0, OwnerModule: "example.com/nested",
+	}
+	version := func(id, module string, status VersionStatus) Claim {
+		return Claim{
+			ID: id, Role: RoleDecisive, Status: StatusVerified, Check: CheckModuleVersion,
+			Subject: module, Want: "v1.0.0", VersionStatus: status, Entry: 0, OwnerModule: module,
+		}
+	}
+	// The route goes through the nested module; its release is not_affected.
+	// The parent's affected version is a different owner and must not rescue it.
+	got := decide(CategoryVulnerable, []Claim{
+		version("vn", "example.com/nested", VersionNotAffected),
+		version("vp", "example.com/parent", VersionAffected),
+		route, use,
+	}, adv, graph)
+	if got.Accepted {
+		t.Fatalf("parent affected version rescued the nested route: %+v", got)
+	}
+	// The nested owner's own affected version carries the route.
+	if got := decide(CategoryVulnerable, []Claim{
+		version("vn", "example.com/nested", VersionAffected),
+		route, use,
+	}, adv, graph); !got.Accepted {
+		t.Fatalf("nested affected version did not carry the nested route: %+v", got)
+	}
+}
+
+// TestAdvisoryEntryNegativeOwnerCoverage pins that one owner's absent module
+// and path never close another owner's path in a multi-owner entry.
+func TestAdvisoryEntryNegativeOwnerCoverage(t *testing.T) {
+	adv := &Advisory{ID: "CVE-X", Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     "example.com/p",
+		ImportPaths: []string{"example.com/p/a", "example.com/q/b"},
+		Symbols:     []string{"ServeAgent"},
+	}}}
+	graph := &ModuleGraph{Modules: []Module{
+		{Path: "example.com/p", Version: "v1.0.0"},
+		{Path: "example.com/q", Version: "v1.0.0"},
+	}}
+	claims := []Claim{
+		{ID: "qa", Role: RoleDecisive, Status: StatusVerified, Check: CheckAbsence,
+			Subject: "example.com/q/b", Scope: ScopeAllGo, Entry: 0},
+		{ID: "qm", Role: RoleDecisive, Status: StatusVerified, Check: CheckModuleVersion,
+			Subject: "example.com/q", Want: "absent", Entry: 0},
+	}
+	if got := decide(CategoryCodeNotPresent, claims, adv, graph); got.Accepted {
+		t.Fatalf("Q's absent module/path closed P/a: %+v", got)
+	}
+	// The same evidence plus P/a's own absence closes the entry.
+	complete := append([]Claim(nil), claims...)
+	complete = append(complete, Claim{ID: "pa", Role: RoleDecisive, Status: StatusVerified, Check: CheckAbsence,
+		Subject: "example.com/p/a", Scope: ScopeAllGo, Entry: 0})
+	if got := decide(CategoryCodeNotPresent, complete, adv, graph); !got.Accepted {
+		t.Fatalf("both owners closed but the entry was rejected: %+v", got)
+	}
+
+	// The fixed-code form also needs one fixed release per owner.
+	fixedP := Claim{ID: "fp", Role: RoleDecisive, Status: StatusVerified, Check: CheckFixedCodePresent,
+		Subject: "example.com/p", Entry: 0}
+	versionP := Claim{ID: "vp", Role: RoleDecisive, Status: StatusVerified, Check: CheckModuleVersion,
+		Subject: "example.com/p", Want: "v1.0.0", Entry: 0}
+	if got := decide(CategoryCodeNotPresent, []Claim{fixedP, versionP}, adv, graph); got.Accepted {
+		t.Fatalf("P's fixed code closed the Q path: %+v", got)
+	}
+	fixedQ := Claim{ID: "fq", Role: RoleDecisive, Status: StatusVerified, Check: CheckFixedCodePresent,
+		Subject: "example.com/q", Entry: 0}
+	versionQ := Claim{ID: "vq", Role: RoleDecisive, Status: StatusVerified, Check: CheckModuleVersion,
+		Subject: "example.com/q", Want: "v1.0.0", Entry: 0}
+	if got := decide(CategoryCodeNotPresent, []Claim{fixedP, versionP, fixedQ, versionQ}, adv, graph); !got.Accepted {
+		t.Fatalf("both owners' fixed code rejected: %+v", got)
+	}
+
+	// The not-live symbol form covers one owner's declaration; a multi-owner
+	// entry also needs every path absent.
+	notLive := []Claim{
+		{ID: "nl", Role: RoleDecisive, Status: StatusVerified, Check: CheckSymbolNotLive,
+			Subject: "ServeAgent", Scope: ScopeAllGo, Entry: 0},
+		{ID: "sym", Role: RoleDecisive, Status: StatusVerified, Check: CheckSymbolAbsent,
+			Subject: "ServeAgent", Scope: ScopeFirstParty, Entry: 0},
+	}
+	if got := decide(CategoryCodeNotReachable, notLive, adv, graph); got.Accepted {
+		t.Fatalf("one owner's not-live symbol closed the multi-owner entry: %+v", got)
+	}
+
+	// code_not_reachable's import+symbol form also needs every path absent.
+	reach := []Claim{
+		{ID: "qa", Role: RoleDecisive, Status: StatusVerified, Check: CheckAbsence,
+			Subject: "example.com/q/b", Scope: ScopeFirstParty, Entry: 0},
+		{ID: "sym", Role: RoleDecisive, Status: StatusVerified, Check: CheckSymbolAbsent,
+			Subject: "ServeAgent", Scope: ScopeFirstParty, Entry: 0},
+	}
+	if got := decide(CategoryCodeNotReachable, reach, adv, graph); got.Accepted {
+		t.Fatalf("one reachable path's absence closed the entry: %+v", got)
+	}
+	reach = append(reach, Claim{ID: "pa", Role: RoleDecisive, Status: StatusVerified, Check: CheckAbsence,
+		Subject: "example.com/p/a", Scope: ScopeFirstParty, Entry: 0})
+	if got := decide(CategoryCodeNotReachable, reach, adv, graph); !got.Accepted {
+		t.Fatalf("both paths absent but reachability rejected: %+v", got)
+	}
+	notLive = append(notLive, Claim{ID: "pa2", Role: RoleDecisive, Status: StatusVerified, Check: CheckAbsence,
+		Subject: "example.com/p/a", Scope: ScopeFirstParty, Entry: 0})
+	notLive = append(notLive, Claim{ID: "qb2", Role: RoleDecisive, Status: StatusVerified, Check: CheckAbsence,
+		Subject: "example.com/q/b", Scope: ScopeFirstParty, Entry: 0})
+	if got := decide(CategoryCodeNotReachable, notLive, adv, graph); !got.Accepted {
+		t.Fatalf("multi-owner not-live with both paths absent rejected: %+v", got)
+	}
+}
+
+// TestDecideAbsentEntryIsNotOpen pins that an advisory entry whose module the
+// product does not select cannot keep a negative open: a complete clearing of
+// the present entry decides, and the absent entry contributes its own
+// module_not_in_build basis.
+func TestDecideAbsentEntryIsNotOpen(t *testing.T) {
+	adv := &Advisory{ID: "CVE-X", Affected: []AffectedPackage{
+		{
+			Ecosystem: "Go",
+			Package:   "example.com/vulnlib",
+			Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.2.0"}},
+			Symbols:   []string{"ServeAgent"},
+		},
+		{
+			Ecosystem: "Go",
+			Package:   "example.com/missing",
+			Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.2.0"}},
+			Symbols:   []string{"Other"},
+		},
+	}}
+	graph := releaseNotAffectedGraph(false)
+	got := decide(CategoryCodeNotPresent, []Claim{
+		releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected),
+		releaseSymbolClaim("s1", "ServeAgent"),
+	}, adv, graph)
+	if !got.Accepted {
+		t.Fatalf("an entry outside the build kept the negative open: %+v", got)
+	}
+	if !basisContains(got.Basis, "module_not_in_build") {
+		t.Fatalf("basis = %v, want module_not_in_build for the absent entry", got.Basis)
+	}
+	if !basisContains(got.Basis, "module_version:not_affected") {
+		t.Fatalf("basis = %v, want the present entry's release form", got.Basis)
+	}
+}
+
+// TestDecideControlOnPathRequired pins the control-category rule: a verified
+// reachable trace is closed only by a decisive control quote measured on that
+// path. An off-path control leaves the reachable symbol open.
+func TestDecideControlOnPathRequired(t *testing.T) {
+	adv := policyAdvisory()
+	quote := claimOn("q1", RoleDecisive, StatusVerified, CheckQuote, "", "internal/server.go")
+	presence := claimOn("p1", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "ServeAgent")
+	reachable := Claim{ID: "gv1", Role: RoleDecisive, Status: StatusVerified,
+		Check: CheckGovulncheckReachable, Subject: "CVE-X"}
+	wantGap := "govulncheck finds a reachable vulnerable symbol (CVE-X) and no quoted control is measured on that path; answer vulnerable and name the control as an open question"
+	categories := []Category{
+		CategoryRequiresConfiguration, CategoryRequiresDependency, CategoryRequiresEnvironment,
+		CategoryCompilerProtected, CategoryRuntimeProtected, CategoryPerimeterProtected,
+		CategoryMitigatingControlProtected,
+	}
+	for _, category := range categories {
+		t.Run(string(category), func(t *testing.T) {
+			offPath := quote
+			offPath.ControlOnPath = false
+			got := decide(category, []Claim{offPath, presence, reachable}, adv, nil)
+			if got.Accepted {
+				t.Fatalf("an off-path control closed a reachable symbol: %+v", got)
+			}
+			if !strings.Contains(strings.Join(got.Reasons, " "), wantGap) {
+				t.Fatalf("reasons = %v, want the control_on_path open question", got.Reasons)
+			}
+			onPath := quote
+			onPath.ControlOnPath = true
+			if got := decide(category, []Claim{onPath, presence, reachable}, adv, nil); !got.Accepted {
+				t.Fatalf("a control measured on the reaching path was rejected: %+v", got)
+			}
+		})
+	}
+	// Without a verified reachable trace the categories keep their rule: the
+	// quote annotation does not change admission.
+	if got := decide(CategoryRequiresConfiguration, []Claim{quote, presence}, adv, nil); !got.Accepted {
+		t.Fatalf("an off-path annotate did change the unmeasured rule: %+v", got)
+	}
 }

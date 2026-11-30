@@ -14,6 +14,7 @@ package triage
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"time"
 )
@@ -164,6 +165,16 @@ func (s Scope) Valid() bool {
 	return false
 }
 
+// ObservationFocus is the recorded byte span of the reaching call a seeded
+// read centers on. It is part of the measurement, not display context: the
+// read's canonical text and hash depend on it, so it is serialized with the
+// observation and used by ReplayObservation.
+type ObservationFocus struct {
+	Line  int `json:"line"`
+	Start int `json:"start"`
+	End   int `json:"end"`
+}
+
 // Observation is one recorded tool call. The runtime fills Result and Hash
 // after executing it; the verifier recomputes Hash from the snapshot and
 // rejects a claim whose cited observation no longer replays.
@@ -174,6 +185,9 @@ type Observation struct {
 	Result string          `json:"result,omitempty"`
 	Hash   string          `json:"hash,omitempty"`
 	Error  string          `json:"error,omitempty"`
+	// Focus is the measured reaching-call span for a seeded read. It survives
+	// JSON so a round-tripped observation replays the same canonical bytes.
+	Focus *ObservationFocus `json:"focus,omitempty"`
 	// readMeta is presentation-only context carried from the seed plan: the
 	// reaching call line, a context-only frame label and the traced argument
 	// headers. It never enters the canonical read bytes, Args or Hash.
@@ -294,18 +308,22 @@ type Claim struct {
 	// package, import path or symbol the predicate matched at verification
 	// time; noAdvisoryEntry when none matched or the match was ambiguous. It
 	// is runtime-only: a model value is ignored and every verification clears
-	// it before measuring.
+	// it before measuring. The claim input type has no entry field, so a model
+	// value cannot even reach the decoder.
 	Entry int `json:"-"`
 	// GateVerified is the runtime's annotation that a requires_* quote matches
 	// the narrow literal-key opt-in gate rule. It is decision-neutral: the
-	// policy never reads it; the report shows it to the human. The verifier
-	// clears a decoded value before classification.
+	// policy never reads it; the report shows it to the human. Claim's decoder
+	// accepts only the model-facing input fields, so no supplied value can
+	// enter through JSON.
 	GateVerified bool `json:"gate_verified"`
 	// ControlOnPath is the runtime's annotation that a verified control quote
 	// lies inside a declaration on the measured reaching path: the reaching
 	// function, one of its proven caller frames, or a first-party function
-	// that builds one of its arguments. It is decision-neutral: the policy
-	// never reads it, and the verifier re-measures it on every replay. The
+	// that builds one of its arguments. The verifier re-measures it on every
+	// replay. A control category whose evidence includes a verified
+	// govulncheck_reachable claim needs a decisive quote measured on that
+	// path; without one, an off-path control does not close the finding. The
 	// false value is published so a reader can tell an off-path quote from a
 	// quote that was never classified.
 	ControlOnPath bool `json:"control_on_path"`
@@ -327,19 +345,109 @@ type Claim struct {
 	// measured; every advisory entry the module provides is covered by that
 	// comparison. Unexported and runtime-only.
 	coverageModule string
-	// graphAllEntries marks a govulncheck_unreachable claim whose complete
-	// scan proves every advisory entry outside the measured build graph.
+	// graphAllEntries is retained for the report-side annotation clear in
+	// gate.go; new graph coverage is recorded per entry in graphEntries.
 	// Unexported and runtime-only.
 	graphAllEntries bool
+	// graphEntries lists the advisory entries a govulncheck_unreachable claim
+	// actually established: the measured package's owners, the module's
+	// entries for the finding's own OSV record, or the non-stdlib entries whose
+	// every named package and import path the scan inventory lacks. Unexported
+	// and runtime-only.
+	graphEntries []int
+	// graphRecord, graphPackage and graphModule retain the finding identity
+	// the coverage came from. Unexported and runtime-only.
+	graphRecord  string
+	graphPackage string
+	graphModule  string
 	// boundEntry and boundEntrySet carry the declaration binder's measured
 	// owner into CheckClaim. The binder runs before the predicate; CheckClaim
 	// clears Entry for direct callers and only reuses an owner this replay
 	// actually measured. Unexported and runtime-only.
 	boundEntry    int
 	boundEntrySet bool
+	// boundPackage and boundDeclaration retain the located witness the
+	// declaration binder used: the hit's Go package path and file:line.
+	// Unexported and runtime-only.
+	boundPackage     string
+	boundDeclaration string
+	// OwnerModule is the module (or stdlib) that owns a reachability or
+	// version measurement. The positive policy pairs an eligible version with
+	// the route's owner as well as its advisory entry. Runtime-only.
+	OwnerModule string `json:"-"`
+	// entryOwners records every present advisory entry the measured predicate
+	// matched, even when the match is ambiguous and Entry stays -1. A claim an
+	// ambiguous subject narrowed to several entries is a fact about each of
+	// them. Unexported and runtime-only: the verifier derives it on every
+	// replay and the final answer's input type cannot carry it.
+	entryOwners []int
 }
 
-// Advisory is the normalized public vulnerability record. Only Go-ecosystem
+// claimInput is the model-facing wire shape of a final-answer claim. It has
+// no runtime status, annotation or ownership fields: a supplied
+// gate_verified, control_on_path, entry, bound or version_status can neither
+// decode nor cause a type error at the model boundary. Claim keeps the report
+// representation, and saved decisions decode their annotations normally.
+type claimInput struct {
+	ID           string    `json:"id"`
+	Statement    string    `json:"statement"`
+	Role         ClaimRole `json:"role"`
+	Check        CheckKind `json:"check"`
+	Subject      string    `json:"subject"`
+	Scope        Scope     `json:"scope,omitempty"`
+	Want         string    `json:"want,omitempty"`
+	Quote        string    `json:"quote,omitempty"`
+	Observations []string  `json:"observations,omitempty"`
+}
+
+// claimFromInput converts one model-facing claim to the working claim. Every
+// runtime field starts unset and is measured by verification.
+func claimFromInput(in claimInput) Claim {
+	return Claim{
+		ID:           in.ID,
+		Statement:    in.Statement,
+		Role:         in.Role,
+		Check:        in.Check,
+		Subject:      in.Subject,
+		Scope:        in.Scope,
+		Want:         in.Want,
+		Quote:        in.Quote,
+		Observations: in.Observations,
+		Entry:        noAdvisoryEntry,
+		boundEntry:   noAdvisoryEntry,
+	}
+}
+
+// UnmarshalJSON decodes the model-response envelope through claimInput, so
+// runtime annotations are impossible to inject at intake. A saved Decision
+// does not use this path: Claim's normal JSON tags preserve gate_verified and
+// control_on_path on report readback.
+func (f *finalAnswer) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Category      Category     `json:"category"`
+		Confidence    string       `json:"confidence"`
+		Summary       string       `json:"summary"`
+		Claims        []claimInput `json:"claims"`
+		OpenQuestions []string     `json:"open_questions"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	claims := make([]Claim, len(wire.Claims))
+	for i, in := range wire.Claims {
+		claims[i] = claimFromInput(in)
+	}
+	*f = finalAnswer{
+		Category:      wire.Category,
+		Confidence:    wire.Confidence,
+		Summary:       wire.Summary,
+		Claims:        claims,
+		OpenQuestions: wire.OpenQuestions,
+	}
+	return nil
+}
+
+// Advisory is the normalized public vulnerability record.// Advisory is the normalized public vulnerability record. Only Go-ecosystem
 // affected packages carry presence/version facts; the rest is context.
 type Advisory struct {
 	SchemaVersion string              `json:"schema_version"`

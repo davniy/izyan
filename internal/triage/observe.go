@@ -94,10 +94,19 @@ type Hit struct {
 // ExecuteObservation runs one bounded measurement over the snapshot and
 // returns its canonical result text and the SHA-256 of that text.
 func ExecuteObservation(ctx context.Context, env Env, kind ObservationKind, args map[string]any) (result, hash string, err error) {
+	return executeObservation(ctx, env, kind, args, nil)
+}
+
+// ObservationFocus is the optional byte span of the reaching call a seeded
+// read centers on. The executor clips a long line around the call instead of
+// from its start; path, start, end and the replay of those arguments are
+// unchanged. The span is serialized with the observation so a JSON round trip
+// replays the same canonical bytes.
+func executeObservation(ctx context.Context, env Env, kind ObservationKind, args map[string]any, focus *ObservationFocus) (result, hash string, err error) {
 	var text string
 	switch kind {
 	case KindRead:
-		text, err = executeRead(ctx, env, args)
+		text, err = executeRead(ctx, env, args, focus)
 	case KindSearch:
 		text, err = executeSearch(ctx, env, args)
 	case KindSymbols:
@@ -163,7 +172,13 @@ func executeGovulncheck(env Env) (string, error) {
 func ReplayObservation(ctx context.Context, env Env, o Observation) (string, error) {
 	switch o.Kind {
 	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindReleaseCheck, KindGenerated, KindToolchain, KindGovulncheck, KindFetch:
-		result, _, err := ExecuteObservation(ctx, env, o.Kind, o.Args)
+		focus := o.Focus
+		if focus == nil {
+			// In-memory seed observations from before the span was serialized
+			// still carry it in their presentation metadata.
+			focus = o.readMeta.readFocus()
+		}
+		result, _, err := executeObservation(ctx, env, o.Kind, o.Args, focus)
 		return result, err
 	default:
 		return "", fmt.Errorf("observation: unknown kind %q", o.Kind)
@@ -536,7 +551,7 @@ func declHit(fset *token.FileSet, lines []string, display string, pos token.Pos)
 	return Hit{Path: display, Line: line, Text: text}
 }
 
-func executeRead(ctx context.Context, env Env, args map[string]any) (string, error) {
+func executeRead(ctx context.Context, env Env, args map[string]any, focus *ObservationFocus) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -600,6 +615,7 @@ func executeRead(ctx context.Context, env Env, args map[string]any) (string, err
 	reader := bufio.NewReaderSize(f, 64*1024)
 	lineNo := 0
 	contentBytes := 0
+	offset := 0
 	for lineNo < end {
 		if lineNo%scanCtxCheckEvery == 0 {
 			if err := ctx.Err(); err != nil {
@@ -609,17 +625,29 @@ func executeRead(ctx context.Context, env Env, args map[string]any) (string, err
 		line, readErr := reader.ReadString('\n')
 		if len(line) > 0 {
 			lineNo++
+			lineStart := offset
+			offset += len(line)
 			line = strings.TrimSuffix(line, "\n")
 			line = strings.TrimSuffix(line, "\r")
 			if lineNo >= start {
-				contentBytes += len(line)
+				text := clipReadLine(line)
+				if focus != nil && focus.Line == lineNo {
+					text = clipReadLineAround(line, focus.Start-lineStart, focus.End-lineStart)
+				}
+				// A focused read measures the window it returns, so a long
+				// line cannot reject the whole seeded read before the call.
+				measured := len(line)
+				if focus != nil {
+					measured = len(text)
+				}
+				contentBytes += measured
 				if contentBytes > readMaxBytes {
 					return "", fmt.Errorf("read %s: selected lines exceed %d bytes", display, readMaxBytes)
 				}
 				b.WriteByte('\n')
 				b.WriteString(strconv.Itoa(lineNo))
 				b.WriteString(": ")
-				b.WriteString(clipReadLine(line))
+				b.WriteString(text)
 			}
 		}
 		if readErr != nil {
@@ -640,6 +668,73 @@ func clipReadLine(line string) string {
 		return line
 	}
 	return truncateUTF8(line, readMaxLineBytes) + "…"
+}
+
+// clipReadLineAround keeps a source window around a call's byte span in the
+// line, so the call is visible even when it starts after the ordinary clip.
+// It is used only by a seeded reaching read; the non-focused view keeps the
+// from-start clip. The call span is reserved first: leading context is added
+// only from the room the span leaves.
+func clipReadLineAround(line string, start, end int) string {
+	if len(line) <= readMaxLineBytes {
+		return line
+	}
+	if start < 0 {
+		start = 0
+	}
+	if end > len(line) {
+		end = len(line)
+	}
+	if start >= len(line) || end <= start {
+		return clipReadLine(line)
+	}
+	var low, high int
+	if end-start >= readMaxLineBytes {
+		// The call alone fills the window; show its start rather than losing
+		// it to the surrounding text.
+		low, high = start, start+readMaxLineBytes
+	} else {
+		const lead = 32
+		low = start - lead
+		if low < 0 {
+			low = 0
+		}
+		high = low + readMaxLineBytes
+		if high < end {
+			// The span needs more room than the lead leaves; give it the
+			// window and shift the start forward.
+			high = end
+			low = high - readMaxLineBytes
+		}
+		if high > len(line) {
+			high = len(line)
+			low = high - readMaxLineBytes
+		}
+		if low < 0 {
+			low = 0
+		}
+	}
+	if high > len(line) {
+		high = len(line)
+	}
+	for low > 0 && low < len(line) && !utf8.RuneStart(line[low]) {
+		low--
+	}
+	for high < len(line) && !utf8.RuneStart(line[high]) {
+		high--
+	}
+	if high <= low {
+		return clipReadLine(line)
+	}
+	var b strings.Builder
+	if low > 0 {
+		b.WriteString("…")
+	}
+	b.WriteString(line[low:high])
+	if high < len(line) {
+		b.WriteString("…")
+	}
+	return b.String()
 }
 
 func executeSearch(ctx context.Context, env Env, args map[string]any) (string, error) {

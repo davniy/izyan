@@ -227,8 +227,8 @@ func TestLoadAdvisoryAliasMerge(t *testing.T) {
 			t.Fatalf("non-Go affected entry survived: %+v", p)
 		}
 	}
-	if len(adv.Affected) != 5 {
-		t.Fatalf("affected = %d entries (%+v), want 5", len(adv.Affected), adv.Affected)
+	if len(adv.Affected) != 3 {
+		t.Fatalf("affected = %d entries (%+v), want 3 merged packages", len(adv.Affected), adv.Affected)
 	}
 	libEntries := 0
 	for _, p := range adv.Affected {
@@ -236,10 +236,20 @@ func TestLoadAdvisoryAliasMerge(t *testing.T) {
 			libEntries++
 		}
 	}
-	// The alias dedupe identity includes symbols and import paths, so the
-	// same range with different metadata stays a separate entry.
-	if libEntries != 3 {
-		t.Fatalf("example.com/lib entries = %d, want 3 (distinct metadata kept)", libEntries)
+	// The primary record and its alias name the same package: that is one
+	// entry whose ranges, versions and metadata are the union.
+	if libEntries != 1 {
+		t.Fatalf("example.com/lib entries = %d, want 1 (same package merged)", libEntries)
+	}
+	lib := coreFactsPackageByName(t, adv.Affected, "example.com/lib")
+	if len(lib.Intervals) != 2 {
+		t.Fatalf("example.com/lib intervals = %+v, want both records' ranges", lib.Intervals)
+	}
+	if !coreFactsContains(lib.Symbols, "Vulnerable") || !coreFactsContains(lib.ImportPaths, "example.com/lib") {
+		t.Fatalf("example.com/lib metadata = %+v, want the import facts", lib)
+	}
+	if lib.Source != "" {
+		t.Fatalf("example.com/lib source = %q, want empty across the primary and alias records", lib.Source)
 	}
 	if coreFactsPackageNamed(adv.Affected, "example.com/unfetched") {
 		t.Fatalf("third alias was fetched: %+v", adv.Affected)
@@ -284,6 +294,47 @@ func TestLoadAdvisoryCache(t *testing.T) {
 		}
 		if adv.Details != "cached details" || adv.ID != "GO-2020-0001" {
 			t.Fatalf("cached advisory = %+v", adv)
+		}
+	})
+
+	t.Run("legacy cache folds same-package entries", func(t *testing.T) {
+		dir := t.TempDir()
+		cachePath := filepath.Join(dir, "advisory", "GO-2020-0002.v3.json")
+		if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// A v3 cache written before assembly folded same-package entries.
+		body, err := json.Marshal(Advisory{
+			SchemaVersion: AdvisorySchemaVersion,
+			ID:            "GO-2020-0002",
+			Affected: []AffectedPackage{
+				{Ecosystem: "Go", Package: "example.com/lib", Source: "GO-2020-0002",
+					Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.2.0"}},
+					Symbols:   []string{"Alpha"}},
+				{Ecosystem: "Go", Package: "example.com/lib", Source: "GO-2020-0002",
+					Intervals: []VersionInterval{{Introduced: "2.0.0", Fixed: "2.1.0"}},
+					Symbols:   []string{"Beta"}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cachePath, body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		client := &http.Client{Transport: coreFactsRoundTripper(func(*http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("network disabled")
+		})}
+		adv, err := LoadAdvisory(context.Background(), client, "GO-2020-0002", dir)
+		if err != nil {
+			t.Fatalf("LoadAdvisory: %v", err)
+		}
+		if got := advisoryEntryCount(adv); got != 1 {
+			t.Fatalf("cached entries = %d (%+v), want one merged package", got, adv.Affected)
+		}
+		p := adv.GoPackages()[0]
+		if len(p.Intervals) != 2 || strings.Join(p.Symbols, ",") != "Alpha,Beta" || p.Source != "GO-2020-0002" {
+			t.Fatalf("merged cached entry = %+v, want both ranges and symbols with the shared source", p)
 		}
 	})
 
@@ -568,6 +619,85 @@ func TestAdvisoryAliasDedupeKeepsLastAffected(t *testing.T) {
 	}
 }
 
+func TestAdvisorySamePackageEntriesMerge(t *testing.T) {
+	record := func(id string, entries ...osvAffected) advisoryDocument {
+		return advisoryDocument{source: id, doc: &osvDocument{ID: id, Affected: entries}}
+	}
+	vulnlib := func(introduced, fixed, path string, symbols ...string) osvAffected {
+		return osvAffected{
+			Package: osvPackage{Ecosystem: "Go", Name: "example.com/vulnlib"},
+			Ranges:  []osvRange{{Type: "SEMVER", Events: []osvEvent{{Introduced: introduced}, {Fixed: fixed}}}},
+			EcosystemSpecific: osvEcosystemSpecific{Imports: []osvImport{{
+				Path: path, Symbols: symbols,
+			}}},
+		}
+	}
+
+	// Two records list the same package with disjoint ranges and different
+	// symbols. The advisory must carry one entry at the first record's
+	// position whose intervals, symbols and import paths are the unions.
+	adv := mergeAdvisories("CVE-2024-7001",
+		[]advisoryDocument{record("CVE-2024-7001",
+			vulnlib("0", "1.2.0", "example.com/vulnlib/alpha", "Alpha"))},
+		[]advisoryDocument{record("GO-2024-7001",
+			vulnlib("2.0.0", "2.1.0", "example.com/vulnlib/beta", "Beta"))},
+	)
+	pkgs := adv.GoPackages()
+	if len(pkgs) != 1 {
+		t.Fatalf("entries = %+v, want one merged entry", pkgs)
+	}
+	p := pkgs[0]
+	wantIntervals := []VersionInterval{
+		{Introduced: "0", Fixed: "1.2.0"},
+		{Introduced: "2.0.0", Fixed: "2.1.0"},
+	}
+	if len(p.Intervals) != len(wantIntervals) || p.Intervals[0] != wantIntervals[0] || p.Intervals[1] != wantIntervals[1] {
+		t.Fatalf("intervals = %+v, want %+v in record order", p.Intervals, wantIntervals)
+	}
+	if got := strings.Join(p.Symbols, ","); got != "Alpha,Beta" {
+		t.Fatalf("symbols = %v, want Alpha,Beta", p.Symbols)
+	}
+	if got := strings.Join(p.ImportPaths, ","); got != "example.com/vulnlib/alpha,example.com/vulnlib/beta" {
+		t.Fatalf("import paths = %v, want both record paths", p.ImportPaths)
+	}
+	if p.Source != "" {
+		t.Fatalf("source = %q, want empty when the records differ", p.Source)
+	}
+	for version, want := range map[string]VersionStatus{
+		"v1.0.0": VersionAffected,
+		"v1.5.0": VersionNotAffected,
+		"v2.0.5": VersionAffected,
+	} {
+		if got := classifyPackageVersion(p, version); got != want {
+			t.Errorf("classifyPackageVersion(%s) = %s, want %s", version, got, want)
+		}
+	}
+	if got := ClassifyVersion(adv, "example.com/vulnlib", "v2.0.5"); got != VersionAffected {
+		t.Errorf("ClassifyVersion(v2.0.5) = %s, want affected", got)
+	}
+
+	t.Run("one record keeps its source", func(t *testing.T) {
+		adv := mergeAdvisories("CVE-2024-7002", []advisoryDocument{record("CVE-2024-7002",
+			vulnlib("0", "1.2.0", "example.com/vulnlib", "Alpha"),
+			vulnlib("2.0.0", "2.1.0", "example.com/vulnlib", "Beta"),
+		)}, nil)
+		pkgs := adv.GoPackages()
+		if len(pkgs) != 1 || pkgs[0].Source != "CVE-2024-7002" {
+			t.Fatalf("entries = %+v, want one entry with its source", pkgs)
+		}
+	})
+
+	t.Run("package-less entries stay separate", func(t *testing.T) {
+		merged := mergeAffectedPackages([]AffectedPackage{
+			{Ecosystem: "Go", ImportPaths: []string{"example.com/a"}, Symbols: []string{"Alpha"}},
+			{Ecosystem: "Go", ImportPaths: []string{"example.com/b"}, Symbols: []string{"Beta"}},
+		})
+		if len(merged) != 2 {
+			t.Fatalf("package-less entries merged: %+v", merged)
+		}
+	})
+}
+
 func TestLoadAdvisoryGITRangesUnknown(t *testing.T) {
 	client := &http.Client{Transport: coreFactsRoundTripper(func(*http.Request) (*http.Response, error) {
 		return coreFactsJSONResponse(http.StatusOK, `{
@@ -801,21 +931,19 @@ func TestAdvisorySourceFields(t *testing.T) {
 		t.Fatalf("LoadAdvisory: %v", err)
 	}
 	if len(adv.Affected) != 3 {
-		t.Fatalf("affected = %+v, want three deduplicated entries", adv.Affected)
+		t.Fatalf("affected = %+v, want three packages", adv.Affected)
 	}
+	// A package named by several records is not one record's fact: its source
+	// is empty. Only a package with a single contributing record keeps the
+	// source id.
 	wantSources := map[string]string{
-		"example.com/primary": "CVE-2024-1000",
-		"example.com/alias":   "GO-2024-2000",
+		"example.com/primary": "",
+		"example.com/alias":   "",
 		"example.com/related": "GO-2024-3000",
 	}
 	for pkg, want := range wantSources {
 		if got := coreFactsPackageByName(t, adv.Affected, pkg).Source; got != want {
 			t.Errorf("%s source = %q, want %q", pkg, got, want)
-		}
-	}
-	for _, p := range adv.Affected {
-		if p.Source == "" {
-			t.Errorf("entry %q has no source", p.Package)
 		}
 	}
 }

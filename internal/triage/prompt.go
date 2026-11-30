@@ -657,6 +657,21 @@ type reachingReadMeta struct {
 	context  bool
 	args     []reachingArg
 	built    bool
+	// callStart and callEnd are the file byte offsets of the first reaching
+	// call. The read executor clips a long call line around this span so the
+	// call is visible; path/start/end and the observation's replay are
+	// unchanged.
+	callStart int
+	callEnd   int
+}
+
+// readFocus is the executor's focused clip for this read. A nil or empty span
+// keeps the ordinary from-start line clip.
+func (m *reachingReadMeta) readFocus() *ObservationFocus {
+	if m == nil || m.callLine < 1 || m.callEnd <= m.callStart {
+		return nil
+	}
+	return &ObservationFocus{Line: m.callLine, Start: m.callStart, End: m.callEnd}
 }
 
 // controlHit is one measured control candidate: the first sorted first-party
@@ -881,15 +896,18 @@ func writePreMeasuredObservations(b *strings.Builder, seed []Observation, hits [
 }
 
 // writeObservationGroup renders one group of seeded observations under its own
-// byte cap. The heading, the introduction, the omission notice and the footer
-// are inside the cap, and truncation is presentation-only: the canonical
-// observation text is never bounded here. A truncated group names every
-// omitted observation by id, kind and arguments so the model can re-run it.
-// The footer is reserved before the read windows are allocated and stays last.
+// byte cap. The heading, the introduction, the omission notice, the footer and
+// the trailing separator are inside the cap, and truncation is
+// presentation-only: the canonical observation text is never bounded here. A
+// truncated group names every omitted observation by id, kind and arguments so
+// the model can re-run it. The footer is bounded first, then reserved before
+// the read windows are allocated, and stays last.
 func writeObservationGroup(b *strings.Builder, heading, intro string, cap int, noun string, obs []Observation, footer string) {
 	if len(obs) == 0 && footer == "" {
 		return
 	}
+	footer = boundGroupFooter(footer, cap-len(heading)-len(intro)-1)
+	reserve := len(footer) + 1
 	var section strings.Builder
 	section.WriteString(heading)
 	section.WriteString(intro)
@@ -897,7 +915,7 @@ func writeObservationGroup(b *strings.Builder, heading, intro string, cap int, n
 	for i, o := range obs {
 		block := preMeasurePromptBlock(o)
 		notice := gateOmissionNotice(obs[i+1:], noun)
-		if section.Len()+len(block)+len(notice)+len(footer) > cap {
+		if section.Len()+len(block)+len(notice)+reserve > cap {
 			break
 		}
 		section.WriteString(block)
@@ -905,10 +923,9 @@ func writeObservationGroup(b *strings.Builder, heading, intro string, cap int, n
 	}
 	if written < len(obs) {
 		notice := gateOmissionNotice(obs[written:], noun)
-		// Keep one byte for the newline that separates a truncated notice from
-		// the footer.
-		if available := cap - section.Len() - len(footer) - 1; available > 0 {
-			notice = truncateForPrompt(notice, available)
+		// Leave room for the notice's own newline and the final separator.
+		if available := cap - section.Len() - reserve; available > 1 {
+			notice = truncateForPrompt(notice, available-1)
 			section.WriteString(notice)
 			if !strings.HasSuffix(notice, "\n") {
 				section.WriteString("\n")
@@ -918,6 +935,35 @@ func writeObservationGroup(b *strings.Builder, heading, intro string, cap int, n
 	section.WriteString(footer)
 	section.WriteString("\n")
 	b.WriteString(section.String())
+}
+
+// boundGroupFooter keeps whole footer lines within limit bytes and says when
+// it dropped some. A footer that cannot fit even with its notice is dropped:
+// the group cap wins over the display context.
+func boundGroupFooter(footer string, limit int) string {
+	if footer == "" || limit <= 0 {
+		return ""
+	}
+	if len(footer) <= limit {
+		return footer
+	}
+	const notice = "... footer truncated (section cap)\n"
+	if limit <= len(notice) {
+		return ""
+	}
+	budget := limit - len(notice)
+	var b strings.Builder
+	for _, line := range strings.SplitAfter(footer, "\n") {
+		if line == "" {
+			continue
+		}
+		if b.Len()+len(line) > budget {
+			break
+		}
+		b.WriteString(line)
+	}
+	b.WriteString(notice)
+	return b.String()
 }
 
 // gateOmissionNotice names omitted observations by id, kind and arguments
@@ -967,8 +1013,21 @@ func preMeasurePromptBlock(o Observation, optional ...reachingReadMeta) string {
 	if o.Kind == KindRead && o.Error == "" {
 		header = reachingArgHeader(meta)
 	}
-	if half := limit / 2; half > 0 && len(header) > half {
-		header = truncateForPrompt(header, half)
+	maxHeader := limit / 2
+	if o.Kind == KindRead && o.Error == "" && meta.callLine > 0 {
+		// The call must survive the presentation cut: reserve its line and the
+		// read header before the argument headers take any room.
+		if reserve := reachingCallReserve(o.Result, meta.callLine); reserve > 0 && limit-reserve < maxHeader {
+			maxHeader = limit - reserve
+		}
+	}
+	if maxHeader < 0 {
+		maxHeader = 0
+	}
+	if maxHeader == 0 {
+		header = ""
+	} else if len(header) > maxHeader {
+		header = truncateForPrompt(header, maxHeader)
 	}
 	bodyLimit := limit - len(header)
 	if bodyLimit < 1 {
@@ -990,6 +1049,30 @@ func preMeasurePromptBlock(o Observation, optional ...reachingReadMeta) string {
 	}
 	b.WriteString("\n\n")
 	return b.String()
+}
+
+// reachingCallReserve is the byte budget the read header and the call line
+// need. A result whose call line is not found reserves nothing: the ordinary
+// presentation cut applies.
+func reachingCallReserve(result string, callLine int) int {
+	if callLine < 1 {
+		return 0
+	}
+	lines := strings.Split(result, "\n")
+	if len(lines) < 2 {
+		return 0
+	}
+	prefix := strconv.Itoa(callLine) + ": "
+	for _, line := range lines[1:] {
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		// The read header plus its newline, and the call line plus its
+		// newline. The leading-omitted marker is optional and is dropped
+		// before this span is cut.
+		return len(lines[0]) + 1 + len(line) + 1
+	}
+	return 0
 }
 
 // reachingArgHeader renders the display-only lines that precede one reaching
@@ -1053,11 +1136,12 @@ func reachingPromptResult(result string, callLine, limit int) string {
 	if end > len(content) {
 		end = len(content)
 	}
+	showMarker := start > 0
 	for {
 		var b strings.Builder
 		b.WriteString(header)
 		b.WriteByte('\n')
-		if start > 0 {
+		if showMarker {
 			fmt.Fprintf(&b, "... %d leading lines omitted before this window\n", start)
 		}
 		for i := start; i < end; i++ {
@@ -1069,6 +1153,12 @@ func reachingPromptResult(result string, callLine, limit int) string {
 		}
 		if start < callIndex {
 			start++
+			continue
+		}
+		if showMarker {
+			// The explanation costs bytes the call itself needs; the call is
+			// the reason this block exists, so drop the marker first.
+			showMarker = false
 			continue
 		}
 		if end > callIndex+1 {

@@ -27,13 +27,24 @@ func stdlibVersionAdvisory() *Advisory {
 	}}}
 }
 
+// singleFixStdlibAdvisory is one stdlib interval with one fixed release.
+func singleFixStdlibAdvisory(fixed string) *Advisory {
+	return &Advisory{ID: "CVE-2026-46600", Affected: []AffectedPackage{{
+		Ecosystem:   "Go",
+		Package:     stdlibPackage,
+		Intervals:   []VersionInterval{{Introduced: "0", Fixed: fixed}},
+		ImportPaths: []string{"net"},
+		Symbols:     []string{"LookupCNAME"},
+	}}}
+}
+
 func TestToolchainObservation(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("pin exact canonical bytes and hash", func(t *testing.T) {
-		repo := toolchainRepo(t, "module example.com/product\n\ngo 1.25\n\ntoolchain go1.26.6\n")
+	t.Run("enforced minimum exact canonical bytes and hash", func(t *testing.T) {
+		repo := toolchainRepo(t, "module example.com/product\n\ngo 1.26.6\n")
 		obs := entryObservation(t, ctx, Env{Repo: repo}, "pre-1", KindToolchain, map[string]any{})
-		want := "toolchain minimum=1.25 toolchain=go1.26.6 status=measured"
+		want := "toolchain minimum=1.26.6 toolchain=none status=minimum toolchain_status=enforced\nlimitation " + toolchainMinimumLimitation
 		if obs.Result != want {
 			t.Fatalf("result = %q, want %q", obs.Result, want)
 		}
@@ -42,22 +53,19 @@ func TestToolchainObservation(t *testing.T) {
 		}
 	})
 
-	t.Run("minimum exact canonical bytes and limitation", func(t *testing.T) {
-		repo := toolchainRepo(t, "module example.com/product\n\ngo 1.25\n")
+	t.Run("toolchain directive is recorded as a suggestion", func(t *testing.T) {
+		repo := toolchainRepo(t, "module example.com/product\n\ngo 1.25\n\ntoolchain go1.26.6\n")
 		obs := entryObservation(t, ctx, Env{Repo: repo}, "pre-1", KindToolchain, map[string]any{})
-		want := "toolchain minimum=1.25 toolchain=none status=minimum\nlimitation " + toolchainMinimumLimitation
+		want := "toolchain minimum=1.25 toolchain=go1.26.6 status=minimum toolchain_status=suggested\nlimitation " + toolchainSuggestionLimitation
 		if obs.Result != want {
 			t.Fatalf("result = %q, want %q", obs.Result, want)
-		}
-		if obs.Hash != obsHashText(want) {
-			t.Fatalf("hash = %q, want SHA-256 of the canonical text", obs.Hash)
 		}
 	})
 
 	t.Run("missing go.mod is unknown", func(t *testing.T) {
 		repo := t.TempDir()
 		obs := entryObservation(t, ctx, Env{Repo: repo}, "pre-1", KindToolchain, map[string]any{})
-		want := "toolchain minimum=none toolchain=none status=unknown\nlimitation " + toolchainUnknownLimitation
+		want := "toolchain minimum=none toolchain=none status=unknown toolchain_status=none\nlimitation " + toolchainUnknownLimitation
 		if obs.Result != want {
 			t.Fatalf("result = %q, want %q", obs.Result, want)
 		}
@@ -67,9 +75,15 @@ func TestToolchainObservation(t *testing.T) {
 		for _, directive := range []string{"latest", "default", "go-bad"} {
 			repo := toolchainRepo(t, "module example.com/product\n\ngo 1.25\n\ntoolchain "+directive+"\n")
 			fact := measureToolchain(repo)
-			if fact.status != toolchainStatusMinimum || fact.directive != directive {
-				t.Fatalf("directive %q = %+v, want minimum with the spelling preserved", directive, fact)
+			if fact.status != toolchainStatusMinimum || fact.directive != directive ||
+				fact.toolchainStatus != toolchainStatusEnforced {
+				t.Fatalf("directive %q = %+v, want enforced minimum with the spelling preserved", directive, fact)
 			}
+		}
+		// go1.26 is a language spelling, not a suggested release.
+		fact := measureToolchain(toolchainRepo(t, "module example.com/product\n\ngo 1.25\n\ntoolchain go1.26\n"))
+		if fact.toolchainStatus != toolchainStatusEnforced {
+			t.Fatalf("toolchain go1.26 = %+v, want enforced minimum", fact)
 		}
 	})
 
@@ -81,8 +95,8 @@ func TestToolchainObservation(t *testing.T) {
 	})
 
 	t.Run("mutation of go.mod breaks replay", func(t *testing.T) {
-		repo := toolchainRepo(t, "module example.com/product\n\ngo 1.25\n\ntoolchain go1.26.6\n")
-		env := Env{Repo: repo, Advisory: stdlibVersionAdvisory()}
+		repo := toolchainRepo(t, "module example.com/product\n\ngo 1.26.6\n")
+		env := Env{Repo: repo, Advisory: singleFixStdlibAdvisory("1.26.6")}
 		o := entryObservation(t, ctx, env, "pre-1", KindToolchain, map[string]any{})
 		obs := map[string]Observation{"pre-1": o}
 		claim := Claim{
@@ -104,8 +118,8 @@ func TestToolchainObservation(t *testing.T) {
 	})
 
 	t.Run("modules stdlib is not toolchain support", func(t *testing.T) {
-		repo := toolchainRepo(t, "module example.com/product\n\ngo 1.25\n\nrequire example.com/dep v1.0.0\n")
-		env := Env{Repo: repo, Advisory: stdlibVersionAdvisory()}
+		repo := toolchainRepo(t, "module example.com/product\n\ngo 1.26.6\n\nrequire example.com/dep v1.0.0\n")
+		env := Env{Repo: repo, Advisory: singleFixStdlibAdvisory("1.26.6")}
 		modules := entryObservation(t, ctx, env, "pre-1", KindModules, map[string]any{"path": stdlibPackage})
 		if strings.Contains(modules.Result, "absent") {
 			t.Fatalf("modules stdlib described the standard library as absent: %q", modules.Result)
@@ -154,29 +168,33 @@ func TestStdlibModuleVersion(t *testing.T) {
 		return claim
 	}
 
-	t.Run("pinned releases compare with the intervals", func(t *testing.T) {
+	t.Run("only the enforced language minimum proves not_affected", func(t *testing.T) {
 		cases := []struct {
 			name          string
 			goMod         string
 			want          string
 			status        VerifyStatus
+			limitation    string
 			versionStatus VersionStatus
 			entry         int
 		}{
-			{"pin at the fixed release is not affected", "module x\n\ngo 1.25\n\ntoolchain go1.26.6\n", "not_affected", StatusVerified, VersionNotAffected, 0},
-			{"pin below the fix is affected", "module x\n\ngo 1.25\n\ntoolchain go1.26.5\n", "not_affected", StatusRefuted, "", 0},
-			{"exact pin is a version fact", "module x\n\ngo 1.25\n\ntoolchain go1.26.5\n", "go1.26.5", StatusVerified, VersionAffected, 0},
-			{"release candidate inside the range", "module x\n\ngo 1.25\n\ntoolchain go1.27rc2\n", "affected", StatusVerified, VersionAffected, 0},
-			{"release candidate at the fixed bound", "module x\n\ngo 1.25\n\ntoolchain go1.27rc3\n", "not_affected", StatusVerified, VersionNotAffected, 0},
-			{"a malformed want is not a release", "module x\n\ngo 1.25\n\ntoolchain go1.26.6\n", "latest", StatusUnverified, "", 0},
-			{"absent stdlib is never verified", "module x\n\ngo 1.25\n\ntoolchain go1.26.6\n", "absent", StatusRefuted, "", 0},
+			{"go at the fix", "module x\n\ngo 1.26.6\n", "not_affected", StatusVerified, "", VersionNotAffected, 0},
+			{"go above the fix", "module x\n\ngo 1.27\n", "not_affected", StatusVerified, "", VersionNotAffected, 0},
+			{"toolchain suggestion is not a measurement", "module x\n\ngo 1.25\n\ntoolchain go1.26.6\n", "not_affected", StatusUnverified, toolchainSuggestionLimitation, "", 0},
+			{"language version 1.26 is below release 1.26.0", "module x\n\ngo 1.26\n", "not_affected", StatusUnverified, toolchainMinimumLimitation, "", 0},
+			{"go below the fix", "module x\n\ngo 1.26.5\n", "not_affected", StatusUnverified, toolchainMinimumLimitation, "", 0},
+			{"affected is not measured", "module x\n\ngo 1.26.5\n", "affected", StatusUnverified, toolchainMinimumLimitation, "", 0},
+			{"an exact release is not measured", "module x\n\ngo 1.26.5\n", "go1.26.5", StatusUnverified, toolchainMinimumLimitation, "", 0},
+			{"absent stdlib is never verified", "module x\n\ngo 1.26.6\n", "absent", StatusRefuted, "", "", 0},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				adv := stdlibVersionAdvisory()
-				got := check(t, toolchainRepo(t, tc.goMod), adv, tc.want)
+				got := check(t, toolchainRepo(t, tc.goMod), singleFixStdlibAdvisory("1.26.6"), tc.want)
 				if got.Status != tc.status {
 					t.Fatalf("status = %s (%q), want %s", got.Status, got.Reason, tc.status)
+				}
+				if tc.limitation != "" && !strings.Contains(got.Reason, tc.limitation) {
+					t.Fatalf("reason = %q, want limitation %q", got.Reason, tc.limitation)
 				}
 				if tc.status == StatusVerified {
 					if got.VersionStatus != tc.versionStatus {
@@ -190,29 +208,29 @@ func TestStdlibModuleVersion(t *testing.T) {
 		}
 	})
 
-	t.Run("a language minimum only proves not_affected when it clears every fix", func(t *testing.T) {
-		adv := stdlibVersionAdvisory()
-		below := check(t, toolchainRepo(t, "module x\n\ngo 1.25\n"), adv, "not_affected")
-		if below.Status != StatusUnverified || !strings.Contains(below.Reason, toolchainMinimumLimitation) {
-			t.Fatalf("minimum below fixes = %s (%q), want UNVERIFIED with the limitation", below.Status, below.Reason)
-		}
-		at := check(t, toolchainRepo(t, "module x\n\ngo 1.27\n"), adv, "not_affected")
-		if at.Status != StatusVerified || at.VersionStatus != VersionNotAffected || !strings.Contains(at.Reason, "minimum=1.27") {
-			t.Fatalf("minimum at fixes = %s status=%q (%q), want VERIFIED not_affected", at.Status, at.VersionStatus, at.Reason)
-		}
-		affected := check(t, toolchainRepo(t, "module x\n\ngo 1.27\n"), adv, "affected")
-		if affected.Status != StatusUnverified || !strings.Contains(affected.Reason, toolchainMinimumLimitation) {
-			t.Fatalf("minimum as affected = %s (%q), want UNVERIFIED", affected.Status, affected.Reason)
-		}
-		// An open interval keeps the proof open.
-		open := &Advisory{Affected: []AffectedPackage{{
+	t.Run("language versions sort below their release", func(t *testing.T) {
+		oneFix := &Advisory{Affected: []AffectedPackage{{
 			Ecosystem: "Go", Package: stdlibPackage,
-			Intervals: []VersionInterval{{Introduced: "1.27.0"}},
+			Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.26.0"}},
 		}}}
-		if got := check(t, toolchainRepo(t, "module x\n\ngo 1.30\n"), open, "not_affected"); got.Status != StatusUnverified {
-			t.Fatalf("open interval minimum = %s (%q), want UNVERIFIED", got.Status, got.Reason)
+		if got := check(t, toolchainRepo(t, "module x\n\ngo 1.26\n"), oneFix, "not_affected"); got.Status != StatusUnverified || !strings.Contains(got.Reason, toolchainMinimumLimitation) {
+			t.Fatalf("language 1.26 against fixed 1.26.0 = %s (%q), want UNVERIFIED", got.Status, got.Reason)
 		}
-		// A closed last_affected interval is a usable inclusive upper bound.
+		if got := check(t, toolchainRepo(t, "module x\n\ngo 1.26.0\n"), oneFix, "not_affected"); got.Status != StatusVerified {
+			t.Fatalf("release 1.26.0 against fixed 1.26.0 = %s (%q), want VERIFIED", got.Status, got.Reason)
+		}
+	})
+
+	t.Run("release candidates and inclusive bounds use Go ordering", func(t *testing.T) {
+		adv := stdlibVersionAdvisory()
+		// go 1.27 (language) sorts below go1.27rc3, so the entry stays open.
+		if got := check(t, toolchainRepo(t, "module x\n\ngo 1.27\n"), adv, "not_affected"); got.Status != StatusUnverified {
+			t.Fatalf("language 1.27 against rc3 = %s (%q), want UNVERIFIED", got.Status, got.Reason)
+		}
+		// go 1.27.0 is a release above rc3 and clears both fixes.
+		if got := check(t, toolchainRepo(t, "module x\n\ngo 1.27.0\n"), adv, "not_affected"); got.Status != StatusVerified || got.VersionStatus != VersionNotAffected {
+			t.Fatalf("release 1.27.0 against rc3 = %s status=%q (%q), want VERIFIED", got.Status, got.VersionStatus, got.Reason)
+		}
 		lastAffected := &Advisory{Affected: []AffectedPackage{{
 			Ecosystem: "Go", Package: stdlibPackage,
 			Intervals: []VersionInterval{{Introduced: "0", LastAffected: "1.26.5"}},
@@ -220,7 +238,16 @@ func TestStdlibModuleVersion(t *testing.T) {
 		if got := check(t, toolchainRepo(t, "module x\n\ngo 1.26.6\n"), lastAffected, "not_affected"); got.Status != StatusVerified || got.VersionStatus != VersionNotAffected {
 			t.Fatalf("last_affected minimum = %s status=%q (%q), want VERIFIED not_affected", got.Status, got.VersionStatus, got.Reason)
 		}
-		// A listed affected version at or above the minimum defeats it too.
+	})
+
+	t.Run("open intervals and listed versions keep the proof open", func(t *testing.T) {
+		open := &Advisory{Affected: []AffectedPackage{{
+			Ecosystem: "Go", Package: stdlibPackage,
+			Intervals: []VersionInterval{{Introduced: "1.27.0"}},
+		}}}
+		if got := check(t, toolchainRepo(t, "module x\n\ngo 1.30\n"), open, "not_affected"); got.Status != StatusUnverified {
+			t.Fatalf("open interval minimum = %s (%q), want UNVERIFIED", got.Status, got.Reason)
+		}
 		listed := &Advisory{Affected: []AffectedPackage{{
 			Ecosystem: "Go", Package: stdlibPackage,
 			Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.26.6"}},
@@ -232,8 +259,7 @@ func TestStdlibModuleVersion(t *testing.T) {
 	})
 
 	t.Run("unknown toolchain and no stdlib entry are unverified", func(t *testing.T) {
-		adv := stdlibVersionAdvisory()
-		missing := check(t, t.TempDir(), adv, "not_affected")
+		missing := check(t, t.TempDir(), stdlibVersionAdvisory(), "not_affected")
 		if missing.Status != StatusUnverified || !strings.Contains(missing.Reason, toolchainUnknownLimitation) {
 			t.Fatalf("missing go.mod = %s (%q), want UNVERIFIED unknown limitation", missing.Status, missing.Reason)
 		}
@@ -244,8 +270,56 @@ func TestStdlibModuleVersion(t *testing.T) {
 		}
 	})
 
+	t.Run("two stdlib entries use their own intervals", func(t *testing.T) {
+		adv := singleFixStdlibAdvisory("1.26.6")
+		adv.Affected = append(adv.Affected,
+			AffectedPackage{Ecosystem: "Go", Package: stdlibPackage, Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.27.2"}}})
+		base := adv.Affected[0]
+		adv.Affected = []AffectedPackage{base, adv.Affected[1]}
+		ctx := context.Background()
+		env := Env{Repo: toolchainRepo(t, "module x\n\ngo 1.26.6\n"), Advisory: adv}
+		obs := map[string]Observation{}
+		result, hash, err := ExecuteObservation(ctx, env, KindToolchain, map[string]any{})
+		if err != nil {
+			t.Fatalf("toolchain: %v", err)
+		}
+		obs["pre-1"] = Observation{ID: "pre-1", Kind: KindToolchain, Args: map[string]any{}, Result: result, Hash: hash}
+		claim := Claim{
+			ID: "c1", Role: RoleDecisive, Check: CheckModuleVersion, Subject: stdlibPackage,
+			Want: "not_affected", Observations: []string{"pre-1"},
+		}
+		// The fact clears entry 0 but not entry 1; an unscoped claim owns no
+		// single entry and is ambiguous.
+		if got := VerifyClaims(ctx, env, []Claim{claim}, obs); got[0].Status != StatusUnverified {
+			t.Fatalf("unscoped two-entry stdlib fact = %+v, want UNVERIFIED", got[0])
+		}
+		for entry, want := range map[int]VerifyStatus{0: StatusVerified, 1: StatusUnverified} {
+			scoped := claim
+			scoped.ID = "c-entry-" + itoa(entry)
+			got := verifyClaimsAtEntry(ctx, env, []Claim{scoped}, obs, entry)
+			if len(got) != 1 || got[0].Status != want {
+				t.Fatalf("entry %d stdlib claim = %+v, want %s", entry, got, want)
+			}
+			if want == StatusVerified && got[0].Entry != entry {
+				t.Fatalf("entry %d claim stamped %d", entry, got[0].Entry)
+			}
+		}
+		// When the minimum clears both entries they agree; the unscoped fact
+		// is verified but owns no single index.
+		env = Env{Repo: toolchainRepo(t, "module x\n\ngo 1.27.2\n"), Advisory: adv}
+		result, hash, err = ExecuteObservation(ctx, env, KindToolchain, map[string]any{})
+		if err != nil {
+			t.Fatalf("toolchain: %v", err)
+		}
+		obs["pre-1"] = Observation{ID: "pre-1", Kind: KindToolchain, Args: map[string]any{}, Result: result, Hash: hash}
+		got := VerifyClaims(ctx, env, []Claim{claim}, obs)
+		if got[0].Status != StatusVerified || got[0].Entry != noAdvisoryEntry {
+			t.Fatalf("agreed two-entry stdlib fact = %+v, want VERIFIED entry -1", got[0])
+		}
+	})
+
 	t.Run("stdlib beyond the first four entries keeps its own index", func(t *testing.T) {
-		adv := stdlibVersionAdvisory()
+		adv := singleFixStdlibAdvisory("1.26.6")
 		base := adv.Affected[0]
 		adv.Affected = []AffectedPackage{
 			{Ecosystem: "Go", Package: "example.com/a"},
@@ -254,21 +328,9 @@ func TestStdlibModuleVersion(t *testing.T) {
 			{Ecosystem: "Go", Package: "example.com/d"},
 			base,
 		}
-		got := check(t, toolchainRepo(t, "module x\n\ngo 1.25\n\ntoolchain go1.26.6\n"), adv, "not_affected")
+		got := check(t, toolchainRepo(t, "module x\n\ngo 1.26.6\n"), adv, "not_affected")
 		if got.Status != StatusVerified || got.Entry != 4 {
 			t.Fatalf("stdlib beyond four entries = %s entry=%d (%q), want VERIFIED entry 4", got.Status, got.Entry, got.Reason)
-		}
-	})
-
-	t.Run("a measured pin with indeterminate advisory facts stays unknown", func(t *testing.T) {
-		adv := &Advisory{Affected: []AffectedPackage{{Ecosystem: "Go", Package: stdlibPackage}}}
-		exact := check(t, toolchainRepo(t, "module x\n\ngo 1.25\n\ntoolchain go1.26.6\n"), adv, "go1.26.6")
-		if exact.Status != StatusVerified || exact.VersionStatus != VersionUnknown {
-			t.Fatalf("exact pin with no ranges = %s status=%q (%q), want VERIFIED unknown", exact.Status, exact.VersionStatus, exact.Reason)
-		}
-		classification := check(t, toolchainRepo(t, "module x\n\ngo 1.25\n\ntoolchain go1.26.6\n"), adv, "affected")
-		if classification.Status != StatusUnverified {
-			t.Fatalf("affected want with no ranges = %s (%q), want UNVERIFIED", classification.Status, classification.Reason)
 		}
 	})
 }
@@ -302,7 +364,7 @@ func Serve() {}
 		return repo
 	}
 
-	t.Run("minimum at the fix closes in a non-vendored layout", func(t *testing.T) {
+	t.Run("enforced minimum at the fix closes in a non-vendored layout", func(t *testing.T) {
 		adv := closureAdv()
 		repo := stdlibRepo(t, "module example.com/product\n\ngo 1.26.6\n", false)
 		replies := []Reply{{Content: fallbackUncertainFinal}, {Content: fallbackUncertainFinal}}
@@ -326,16 +388,13 @@ func Serve() {}
 		}
 	})
 
-	t.Run("pinned toolchain closes and names the measurement", func(t *testing.T) {
+	t.Run("a toolchain suggestion does not close", func(t *testing.T) {
 		adv := closureAdv()
 		repo := stdlibRepo(t, "module example.com/product\n\ngo 1.25\n\ntoolchain go1.26.6\n", false)
 		replies := []Reply{{Content: fallbackUncertainFinal}, {Content: fallbackUncertainFinal}}
 		d := runReleaseClosure(t, repo, t.TempDir(), adv, replies, Config{})
-		if d.Category != CategoryCodeNotPresent || !d.Policy.Accepted {
-			t.Fatalf("pinned stdlib closure = %s accepted=%t %v", d.Category, d.Policy.Accepted, d.Policy.Reasons)
-		}
-		if !strings.Contains(d.Summary, "measured toolchain") {
-			t.Fatalf("summary = %q, want the measured-toolchain wording", d.Summary)
+		if d.Category == CategoryCodeNotPresent && d.Policy.Accepted {
+			t.Fatalf("a toolchain suggestion closed the case: %+v", d.Policy)
 		}
 	})
 
@@ -360,7 +419,7 @@ func Serve() {}
 		if d.Category != CategoryCodeNotPresent || !d.Policy.Accepted {
 			t.Fatalf("vendored stdlib closure = %s accepted=%t %v", d.Category, d.Policy.Accepted, d.Policy.Reasons)
 		}
-		if len(stub.calls) == 0 || !strings.Contains(stub.calls[0].Messages[0].Content, "toolchain minimum=1.26.6") {
+		if len(stub.calls) == 0 || !strings.Contains(stub.calls[0].Messages[0].Content, "toolchain minimum=1.26.6 toolchain=none status=minimum toolchain_status=enforced") {
 			t.Fatalf("toolchain observation was not pre-measured into the prompt: %+v", stub.calls)
 		}
 	})
@@ -372,6 +431,35 @@ func Serve() {}
 		d := runReleaseClosure(t, repo, t.TempDir(), adv, replies, Config{})
 		if d.Category == CategoryCodeNotPresent && d.Policy.Accepted {
 			t.Fatalf("minimum below the fix closed the case: %+v", d.Policy)
+		}
+	})
+
+	t.Run("version claim alone is rejected before the closure measures the code half", func(t *testing.T) {
+		adv := closureAdv()
+		repo := stdlibRepo(t, "module example.com/product\n\ngo 1.26.6\n", false)
+		final := `{"final":{"category":"code_not_present","confidence":"medium",` +
+			`"summary":"The go directive is at the fixed release.",` +
+			`"claims":[{"id":"c1","statement":"stdlib is outside the affected range",` +
+			`"role":"decisive","check":"module_version","subject":"stdlib","want":"not_affected",` +
+			`"observations":["pre-1"]}],"open_questions":[]}}`
+		replies := []Reply{{Content: final}, {Content: final}}
+		d := runReleaseClosure(t, repo, t.TempDir(), adv, replies, Config{})
+		version := claimForSubject(d, CheckModuleVersion, stdlibPackage)
+		if version == nil || version.Status != StatusVerified {
+			t.Fatalf("model stdlib version claim = %+v, want verified", version)
+		}
+		graph, err := LoadModuleGraph(repo)
+		if err != nil {
+			t.Fatalf("graph: %v", err)
+		}
+		if got := decide(CategoryCodeNotPresent, []Claim{*version}, adv, graph); got.Accepted {
+			t.Fatalf("a stdlib version fact alone closed the policy: %+v", got)
+		}
+		if claimForSubject(d, CheckSymbolAbsent, "LookupCNAME") == nil {
+			t.Fatalf("runtime closure did not measure the stdlib code evidence: %+v", d.Claims)
+		}
+		if !strings.HasPrefix(d.Summary, "[runtime] ") || !d.Policy.Accepted {
+			t.Fatalf("closure did not publish after measuring the code half: %+v %q", d.Policy, d.Summary)
 		}
 	})
 
@@ -390,37 +478,6 @@ func Serve() {}
 		}
 		if !openQuestionNames(d.OpenQuestions, "example.com/vulnlib") {
 			t.Fatalf("open questions = %v, want the open second entry named", d.OpenQuestions)
-		}
-	})
-
-	t.Run("version claim alone is rejected before the closure measures the code half", func(t *testing.T) {
-		adv := closureAdv()
-		repo := stdlibRepo(t, "module example.com/product\n\ngo 1.26.6\n", false)
-		final := `{"final":{"category":"code_not_present","confidence":"medium",` +
-			`"summary":"The toolchain is at the fixed release.",` +
-			`"claims":[{"id":"c1","statement":"stdlib is outside the affected range",` +
-			`"role":"decisive","check":"module_version","subject":"stdlib","want":"not_affected",` +
-			`"observations":["pre-1"]}],"open_questions":[]}}`
-		replies := []Reply{{Content: final}, {Content: final}}
-		d := runReleaseClosure(t, repo, t.TempDir(), adv, replies, Config{})
-		version := claimForSubject(d, CheckModuleVersion, stdlibPackage)
-		if version == nil || version.Status != StatusVerified {
-			t.Fatalf("model stdlib version claim = %+v, want verified", version)
-		}
-		graph, err := LoadModuleGraph(repo)
-		if err != nil {
-			t.Fatalf("graph: %v", err)
-		}
-		if got := decide(CategoryCodeNotPresent, []Claim{*version}, adv, graph); got.Accepted {
-			t.Fatalf("a stdlib version fact alone closed the policy: %+v", got)
-		}
-		// The runtime closure may publish only by measuring and verifying the
-		// missing code half itself.
-		if claimForSubject(d, CheckSymbolAbsent, "LookupCNAME") == nil {
-			t.Fatalf("runtime closure did not measure the stdlib code evidence: %+v", d.Claims)
-		}
-		if !strings.HasPrefix(d.Summary, "[runtime] ") || !d.Policy.Accepted {
-			t.Fatalf("closure did not publish after measuring the code half: %+v %q", d.Policy, d.Summary)
 		}
 	})
 }

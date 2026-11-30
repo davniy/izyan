@@ -137,33 +137,66 @@ func verifyClaimsForCategory(ctx context.Context, env Env, category Category, cl
 			c.generatedModules = nil
 		}
 	}
-	if !requiresGate(category) {
+	gateQuotes := requiresGate(category)
+	controlQuotes := annotatesControlQuote(category)
+	if !gateQuotes && !controlQuotes {
 		return verified
 	}
 	var sites []reachingSite
 	sitesLoaded := false
 	var sitesErr error
+	loadSites := func() {
+		if sitesLoaded {
+			return
+		}
+		sites, sitesErr = reachingSites(ctx, env, env.Advisory)
+		sitesLoaded = true
+	}
 	for i := range verified {
 		c := &verified[i]
 		if c.Status != StatusVerified || c.Check != CheckQuote {
 			continue
 		}
-		if !sitesLoaded {
-			sites, sitesErr = reachingSites(ctx, env, env.Advisory)
-			sitesLoaded = true
+		// The reaching analysis is built once per verification, independently
+		// of prompt truncation; both annotations reuse it.
+		loadSites()
+		if gateQuotes {
+			if sitesErr == nil {
+				c.GateVerified = classifyGateQuote(ctx, env, *c, obs, sites)
+			} else {
+				c.GateVerified = false
+			}
+			if c.GateVerified {
+				c.Reason += "; runtime: opt-in flag gate verified"
+			} else {
+				c.Reason += "; runtime: quote verified; the gate is not machine-verified"
+			}
 		}
-		if sitesErr == nil {
-			c.GateVerified = classifyGateQuote(ctx, env, *c, obs, sites)
-		} else {
-			c.GateVerified = false
-		}
-		if c.GateVerified {
-			c.Reason += "; runtime: opt-in flag gate verified"
-		} else {
-			c.Reason += "; runtime: quote verified; the gate is not machine-verified"
+		if controlQuotes {
+			if sitesErr == nil {
+				c.ControlOnPath = classifyControlQuote(ctx, env, *c, obs, sites)
+			} else {
+				c.ControlOnPath = false
+			}
 		}
 	}
 	return verified
+}
+
+// annotatesControlQuote reports whether a category's answer rests on a control
+// quote the runtime should locate on the measured reaching path. The annotation
+// covers the protected categories and all requires_* answers; it never changes
+// admission and the policy never reads it.
+func annotatesControlQuote(category Category) bool {
+	if requiresGate(category) {
+		return true
+	}
+	switch category {
+	case CategoryCompilerProtected, CategoryRuntimeProtected,
+		CategoryPerimeterProtected, CategoryMitigatingControlProtected:
+		return true
+	}
+	return false
 }
 
 // clearDerivedClaimAnnotations drops every runtime-derived classification. The
@@ -174,7 +207,14 @@ func clearDerivedClaimAnnotations(c *Claim) {
 		return
 	}
 	c.GateVerified = false
+	c.ControlOnPath = false
 	c.generatedModules = nil
+	c.generatedPackages = nil
+	c.Entry = noAdvisoryEntry
+	c.boundEntry = noAdvisoryEntry
+	c.boundEntrySet = false
+	c.coverageModule = ""
+	c.graphAllEntries = false
 }
 
 // classifyGateQuote decides whether a verified quote is one of the narrow
@@ -231,6 +271,133 @@ func classifyGateQuote(ctx context.Context, env Env, c Claim, obs map[string]Obs
 			}
 			if tree.gateAtSpan(file, span, sites) {
 				return true
+			}
+		}
+	}
+	return false
+}
+
+// controlPathExtent is one declaration the reaching analysis proved on the
+// path: a reaching function (depth zero), a proven caller frame, or a
+// first-party function that builds one of a reaching call's arguments.
+type controlPathExtent struct {
+	path     string
+	declLine int
+	endLine  int
+}
+
+// controlPathExtents collects the on-path declaration extents from the
+// reaching sites. A name-only caller frame is context, never an extent.
+func controlPathExtents(sites []reachingSite) []controlPathExtent {
+	var out []controlPathExtent
+	seen := map[controlPathExtent]bool{}
+	add := func(path string, declLine, endLine int) {
+		path = normalizeGatePath(path)
+		if path == "" || declLine < 1 || endLine < declLine {
+			return
+		}
+		extent := controlPathExtent{path: path, declLine: declLine, endLine: endLine}
+		if seen[extent] {
+			return
+		}
+		seen[extent] = true
+		out = append(out, extent)
+	}
+	for _, site := range sites {
+		if site.depth == 0 || site.proven {
+			add(site.path, site.declLine, site.endLine)
+		}
+		if site.depth != 0 {
+			continue
+		}
+		for _, arg := range site.args {
+			if arg.builder == nil {
+				continue
+			}
+			add(arg.builder.path, arg.builder.declLine, arg.builder.endLine)
+		}
+	}
+	return out
+}
+
+// classifyControlQuote decides whether a verified control quote lies on the
+// measured reaching path: inside the declaration of a reaching function, a
+// proven caller frame, or a first-party function that builds one of the
+// reaching call's arguments. The quote must occur inside the cited first-party
+// read, and the matched span — not the first occurrence in the file — must lie
+// in the declaration extent. A non-Go subject, an off-path file, a context-only
+// frame or a missing source is false.
+func classifyControlQuote(ctx context.Context, env Env, c Claim, obs map[string]Observation, sites []reachingSite) bool {
+	if ctx.Err() != nil || c.Quote == "" || !quoteSubjectOK(c.Subject) {
+		return false
+	}
+	clean, full, err := snapshotPath(env.Repo, c.Subject)
+	if err != nil {
+		return false
+	}
+	subject := normalizeGatePath(filepath.ToSlash(clean))
+	if !strings.HasSuffix(subject, ".go") {
+		return false
+	}
+	info, err := os.Stat(full)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > scanMaxFileBytes {
+		return false
+	}
+	extents := controlPathExtents(sites)
+	fileExtents := make([]controlPathExtent, 0, len(extents))
+	for _, extent := range extents {
+		if extent.path == subject {
+			fileExtents = append(fileExtents, extent)
+		}
+	}
+	if len(fileExtents) == 0 {
+		return false
+	}
+	data, err := os.ReadFile(full)
+	if err != nil {
+		return false
+	}
+	index := &gateFileIndex{data: data, starts: gateLineStarts(data)}
+	extentSpans := make([]gateSpan, 0, len(fileExtents))
+	for _, extent := range fileExtents {
+		low, high, ok := index.readBounds(extent.declLine, extent.endLine)
+		if !ok {
+			continue
+		}
+		extentSpans = append(extentSpans, gateSpan{start: low, end: high})
+	}
+	if len(extentSpans) == 0 {
+		return false
+	}
+	for _, id := range c.Observations {
+		if ctx.Err() != nil {
+			return false
+		}
+		o, ok := obs[id]
+		if !ok || o.Kind != KindRead || o.Error != "" {
+			continue
+		}
+		if module, _ := obsArgString(o.Args, "module"); strings.TrimSpace(module) != "" {
+			continue
+		}
+		path, _ := obsArgString(o.Args, "path")
+		if normalizeGatePath(path) != subject {
+			continue
+		}
+		start, startOK := obsArgInt(o.Args, "start")
+		end, endOK := obsArgInt(o.Args, "end")
+		if !startOK || !endOK || start < 1 || end < start {
+			continue
+		}
+		low, high, ok := index.readBounds(start, end)
+		if !ok {
+			continue
+		}
+		for _, span := range gateQuoteSpans(data, c.Quote, low, high) {
+			for _, extent := range extentSpans {
+				if span.start >= extent.start && span.end <= extent.end {
+					return true
+				}
 			}
 		}
 	}

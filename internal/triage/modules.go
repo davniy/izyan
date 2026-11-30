@@ -25,7 +25,19 @@ func LoadModuleGraph(repo string) (*ModuleGraph, error) {
 		}
 		mods, replacements := parseVendorModulesFile(b)
 		sort.Slice(mods, func(i, j int) bool { return mods[i].Path < mods[j].Path })
-		return &ModuleGraph{Modules: mods, Replacements: replacements, Source: "vendor", Vendored: true}, nil
+		// The vendor file selects the modules; the root go.mod still carries
+		// the language minimum and the toolchain pin. An unreadable or
+		// unusable go.mod leaves them unknown but never invalidates the
+		// vendor graph.
+		goVersion, toolchain := readGoModToolchain(repo)
+		return &ModuleGraph{
+			GoVersion:    goVersion,
+			Toolchain:    toolchain,
+			Modules:      mods,
+			Replacements: replacements,
+			Source:       "vendor",
+			Vendored:     true,
+		}, nil
 	}
 
 	goModPath := filepath.Join(repo, "go.mod")
@@ -43,6 +55,22 @@ func LoadModuleGraph(repo string) (*ModuleGraph, error) {
 	graph.Source = "gomod"
 	sort.Slice(graph.Modules, func(i, j int) bool { return graph.Modules[i].Path < graph.Modules[j].Path })
 	return graph, nil
+}
+
+// readGoModToolchain reads only the two version directives from the root
+// go.mod. It is used on the vendor fast path, where the module selection comes
+// from vendor/modules.txt and a missing or unusable go.mod must not fail the
+// graph.
+func readGoModToolchain(repo string) (goVersion, toolchain string) {
+	b, err := os.ReadFile(filepath.Join(repo, "go.mod"))
+	if err != nil {
+		return "", ""
+	}
+	graph, err := parseGoModFile(b)
+	if err != nil || graph == nil {
+		return "", ""
+	}
+	return strings.TrimSpace(graph.GoVersion), strings.TrimSpace(graph.Toolchain)
 }
 
 // parseVendorModulesFile reads the "# <path> <version> [=> <replacement>]"
@@ -134,6 +162,10 @@ func parseGoModFile(b []byte) (*ModuleGraph, error) {
 		case "go":
 			if len(fields) >= 2 {
 				graph.GoVersion = unquoteGoModToken(fields[1])
+			}
+		case "toolchain":
+			if len(fields) >= 2 {
+				graph.Toolchain = unquoteGoModToken(fields[1])
 			}
 		case "require":
 			if len(fields) >= 2 && fields[1] == "(" {

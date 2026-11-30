@@ -20,7 +20,10 @@ import (
 // Advisory and ModuleSources values are read-only. Callers must not mutate the
 // observations map while a verification reads it.
 func VerifyClaims(ctx context.Context, env Env, claims []Claim, obs map[string]Observation) []Claim {
-	binder := &declarationBinder{env: env, memo: map[string]bool{}, pkgMemo: map[string]bool{}}
+	// The binder runs in this replay; the claims it stamps may trust that
+	// measurement. A direct CheckClaim caller leaves the flag false.
+	env.binderTrusted = true
+	binder := &declarationBinder{env: env, memo: map[string]binderBinding{}, pkgMemo: map[string]binderBinding{}}
 	out := make([]Claim, 0, len(claims))
 	for _, claim := range claims {
 		c := claim
@@ -91,6 +94,79 @@ func VerifyClaims(ctx context.Context, env Env, claims []Claim, obs map[string]O
 		out = append(out, c)
 	}
 	return out
+}
+
+// verifyClaimsAtEntry re-verifies claims against one concrete advisory entry.
+// The target restricts eligible witnesses; a predicate that measures another
+// entry never inherits the target index. It is used for runtime-synthesized
+// release obligations, where one shared observation may support several
+// entry-local claims that each need their own obligation and claim id.
+func verifyClaimsAtEntry(ctx context.Context, env Env, claims []Claim, obs map[string]Observation, entry int) []Claim {
+	scoped := env
+	scoped.entryScoped = true
+	scoped.entryTarget = entry
+	verified := VerifyClaims(ctx, scoped, claims, obs)
+	for i := range verified {
+		c := &verified[i]
+		if c.Status != StatusVerified || !entryBoundCheck(c.Check) {
+			continue
+		}
+		if c.Entry != entry {
+			c.Status = StatusUnverified
+			c.Reason = entryVerificationReason(scoped)
+			c.Entry = noAdvisoryEntry
+		}
+	}
+	return verified
+}
+
+// entryBoundCheck reports whether a check's predicate is a fact about one
+// advisory entry and therefore needs an entry stamp to carry a form.
+func entryBoundCheck(check CheckKind) bool {
+	switch check {
+	case CheckAbsence, CheckSymbolAbsent, CheckOccurrence, CheckSymbolPresent,
+		CheckSymbolLive, CheckSymbolNotLive, CheckModuleVersion, CheckTransitiveImport,
+		CheckFixedCodePresent, CheckReleaseCodeMatches, CheckGeneratedCode,
+		CheckGovulncheckReachable, CheckGovulncheckUnreachable:
+		return true
+	}
+	return false
+}
+
+// bindTransitiveUseEntries resolves the wrapper-use half of the transitive
+// form after every explicit and synthesized transitive edge is available: a
+// first-party occurrence of dependency D inherits the entry of a verified
+// transitive_import of that exact D. Conflicting edges leave the occurrence
+// unbound rather than choosing one.
+func bindTransitiveUseEntries(claims []Claim) {
+	edges := map[string]int{}
+	conflict := map[string]bool{}
+	for _, c := range claims {
+		if c.Status != StatusVerified || c.Check != CheckTransitiveImport {
+			continue
+		}
+		subject := strings.TrimSpace(c.Subject)
+		if subject == "" {
+			continue
+		}
+		if existing, ok := edges[subject]; ok && existing != c.Entry {
+			conflict[subject] = true
+			continue
+		}
+		edges[subject] = c.Entry
+	}
+	for i := range claims {
+		c := &claims[i]
+		if c.Status != StatusVerified || c.Check != CheckOccurrence || c.Scope != ScopeFirstParty {
+			continue
+		}
+		subject := strings.TrimSpace(c.Subject)
+		entry, ok := edges[subject]
+		if !ok || conflict[subject] || entry < 0 {
+			continue
+		}
+		c.Entry = entry
+	}
 }
 
 func citedObservationsReplay(ctx context.Context, env Env, ids []string, obs map[string]Observation) bool {
@@ -191,6 +267,12 @@ func observationSupportsAdvisory(env Env, c Claim, o Observation) bool {
 		return o.Kind == KindGovulncheck &&
 			govulncheckResultHasLevel(o.Result, strings.TrimSpace(c.Subject))
 	case CheckModuleVersion:
+		if strings.TrimSpace(c.Subject) == stdlibPackage {
+			// The standard library has no selected module: only the measured
+			// toolchain observation supports its version fact, and it takes
+			// no arguments.
+			return o.Kind == KindToolchain && len(o.Args) == 0
+		}
 		return o.Kind == KindModules && obsStringArg(o.Args, "path") == c.Subject
 	case CheckQuote:
 		if o.Kind != KindRead {
@@ -224,14 +306,36 @@ func observationSubjectMatches(o Observation, subject string) bool {
 // results are cached, so several claims about one symbol measure once.
 type declarationBinder struct {
 	env    Env
-	scopes []Scope
+	scopes []declarationScope
 	loaded bool
-	memo   map[string]bool
+	memo   map[string]binderBinding
 	// pkgMemo caches the source-layout binding of relative sub-package
 	// names per scope; moduleDirs holds the readable source roots it measures.
-	pkgMemo    map[string]bool
-	moduleDirs []string
+	pkgMemo    map[string]binderBinding
+	moduleDirs []moduleSourceRoot
 	dirsLoaded bool
+}
+
+// binderBinding is one measured binding: whether the subject was found in
+// affected source and which advisory entry owns the declaration or root.
+type binderBinding struct {
+	bound bool
+	entry int
+}
+
+// declarationScope is one dependency source scope and the advisory entries
+// whose source it anchors. The vendor tree can anchor several entries; a
+// declaration found there is narrowed by the measured hit path.
+type declarationScope struct {
+	scope   Scope
+	entries []int
+}
+
+// moduleSourceRoot is a readable module source root and the module-level
+// advisory entries it belongs to.
+type moduleSourceRoot struct {
+	dir     string
+	entries []int
 }
 
 func (b *declarationBinder) bind(ctx context.Context, c *Claim) {
@@ -255,15 +359,19 @@ func (b *declarationBinder) bind(ctx context.Context, c *Claim) {
 	if subject == "" {
 		return
 	}
-	if bound, ok := b.memo[subject]; ok {
-		c.Bound = bound
+	if binding, ok := b.memo[subject]; ok {
+		c.Bound = binding.bound
+		if binding.bound {
+			c.boundEntry = binding.entry
+			c.boundEntrySet = true
+		}
 		return
 	}
 	if !b.loaded {
 		b.scopes = advisoryDeclarationScopes(b.env, adv)
 		b.loaded = true
 	}
-	bound := false
+	binding := binderBinding{entry: noAdvisoryEntry}
 	// A declaration lookup binds a symbol, never a path. A slash-containing
 	// subject is an import/path candidate; it binds only through its exact
 	// advisory spelling or the module-level source-layout check below.
@@ -273,23 +381,76 @@ func (b *declarationBinder) bind(ctx context.Context, c *Claim) {
 			forms = append(forms, last)
 		}
 		for _, scope := range b.scopes {
+			entry, eligible := b.scopeOwner(scope, subject)
+			if !eligible {
+				continue
+			}
+			found := false
 			for _, form := range forms {
-				hits, _, err := DeclarationHits(ctx, b.env, scope, form)
+				hits, _, err := DeclarationHits(ctx, b.env, scope.scope, form)
 				if err == nil && len(hits) > 0 {
-					bound = true
+					found = true
 					break
 				}
 			}
-			if bound {
+			if found {
+				binding = binderBinding{bound: true, entry: entry}
 				break
 			}
 		}
 	}
-	if !bound && c.Check == CheckAbsence {
-		bound = b.bindPackageSource(ctx, c, subject)
+	if !binding.bound && c.Check == CheckAbsence {
+		binding = b.bindPackageSource(ctx, c, subject)
 	}
-	b.memo[subject] = bound
-	c.Bound = bound
+	b.memo[subject] = binding
+	c.Bound = binding.bound
+	if binding.bound {
+		c.boundEntry = binding.entry
+		c.boundEntrySet = true
+	}
+}
+
+// scopeOwner picks the entry a declaration in scope can bind. A scoped
+// verification accepts only its target; otherwise the entry's name list
+// narrows a vendor scope that serves several entries. A scope anchored to
+// exactly one entry owns an unnamed symbol declared in its source.
+func (b *declarationBinder) scopeOwner(scope declarationScope, subject string) (int, bool) {
+	if b.env.entryScoped {
+		for _, entry := range scope.entries {
+			if entry == b.env.entryTarget {
+				return entry, true
+			}
+		}
+		return noAdvisoryEntry, false
+	}
+	candidates := advisoryEntriesForSymbol(b.env.Advisory, subject)
+	if len(scope.entries) == 1 {
+		if len(candidates) == 0 {
+			return scope.entries[0], true
+		}
+		for _, candidate := range candidates {
+			if candidate == scope.entries[0] {
+				return candidate, true
+			}
+		}
+		return noAdvisoryEntry, true
+	}
+	matched := -1
+	for _, entry := range scope.entries {
+		for _, candidate := range candidates {
+			if candidate != entry {
+				continue
+			}
+			if matched >= 0 && matched != entry {
+				return noAdvisoryEntry, true
+			}
+			matched = entry
+		}
+	}
+	if matched >= 0 {
+		return matched, true
+	}
+	return noAdvisoryEntry, true
 }
 
 // bindPackageSource ties a relative sub-package subject to the advisory by
@@ -298,39 +459,51 @@ func (b *declarationBinder) bind(ctx context.Context, c *Claim) {
 // text stops at the module root. Absence claims only, and only for path-like
 // subjects: the shorter string must not occur at all, because only then does
 // its absence imply the full path's absence.
-func (b *declarationBinder) bindPackageSource(ctx context.Context, c *Claim, subject string) bool {
+func (b *declarationBinder) bindPackageSource(ctx context.Context, c *Claim, subject string) binderBinding {
 	if !strings.Contains(subject, "/") || !importable(subject) || !validModulePath(subject) ||
 		slashDottedSubject(subject) {
-		return false
+		return binderBinding{entry: noAdvisoryEntry}
 	}
 	memoKey := string(c.Scope) + "\x00" + subject
-	if bound, ok := b.pkgMemo[memoKey]; ok {
-		return bound
+	if binding, ok := b.pkgMemo[memoKey]; ok {
+		return binding
 	}
 	// The quoted predicate only proves the complete literal absent: a longer
 	// import such as example.org/m/pkg/verification still contains
 	// pkg/verification. Using the relative name as evidence of the package's
 	// absence is sound only when the raw string never occurs in this scope.
 	if !rawAbsentInScope(ctx, b.env, c.Scope, subject) {
-		b.pkgMemo[memoKey] = false
-		return false
+		binding := binderBinding{entry: noAdvisoryEntry}
+		b.pkgMemo[memoKey] = binding
+		return binding
 	}
 	if !b.dirsLoaded {
 		b.moduleDirs = moduleLevelAdvisorySourceDirs(b.env)
 		b.dirsLoaded = true
 	}
-	bound := false
-	for _, dir := range b.moduleDirs {
+	binding := binderBinding{entry: noAdvisoryEntry}
+	for _, root := range b.moduleDirs {
 		if ctx.Err() != nil {
 			break
 		}
-		if sourceBindsRelativePackage(ctx, dir, subject) {
-			bound = true
-			break
+		if !sourceBindsRelativePackage(ctx, root.dir, subject) {
+			continue
+		}
+		for _, entry := range root.entries {
+			if b.env.entryScoped && entry != b.env.entryTarget {
+				continue
+			}
+			if binding.bound && binding.entry != entry {
+				binding.entry = noAdvisoryEntry
+				binding.bound = true
+				b.pkgMemo[memoKey] = binding
+				return binding
+			}
+			binding = binderBinding{bound: true, entry: entry}
 		}
 	}
-	b.pkgMemo[memoKey] = bound
-	return bound
+	b.pkgMemo[memoKey] = binding
+	return binding
 }
 
 // rawAbsentInScope reports whether the complete literal subject occurs
@@ -380,28 +553,38 @@ func advisoryModuleDir(env Env, graph *ModuleGraph, key string) string {
 }
 
 // moduleLevelAdvisorySourceDirs lists the readable source roots of the
-// advisory entries that name neither symbols nor import paths. Only those
-// entries admit a relative child path as an absence subject.
-func moduleLevelAdvisorySourceDirs(env Env) []string {
+// advisory entries that name neither symbols nor import paths, with the entry
+// each root belongs to. Only those entries admit a relative child path as an
+// absence subject.
+func moduleLevelAdvisorySourceDirs(env Env) []moduleSourceRoot {
 	adv := env.Advisory
 	if adv == nil || env.Sources == nil {
 		return nil
 	}
 	graph, _ := LoadModuleGraph(env.Repo)
-	seen := map[string]bool{}
-	var dirs []string
-	for _, p := range adv.GoPackages() {
+	roots := map[string]*moduleSourceRoot{}
+	var order []string
+	for i, p := range advisoryEntries(adv) {
 		if len(p.Symbols) > 0 || len(p.ImportPaths) > 0 {
 			continue
 		}
 		dir := advisoryModuleDir(env, graph, strings.TrimSpace(p.Package))
-		if dir == "" || seen[dir] {
+		if dir == "" {
 			continue
 		}
-		seen[dir] = true
-		dirs = append(dirs, dir)
+		root, ok := roots[dir]
+		if !ok {
+			root = &moduleSourceRoot{dir: dir}
+			roots[dir] = root
+			order = append(order, dir)
+		}
+		root.entries = append(root.entries, i)
 	}
-	return dirs
+	out := make([]moduleSourceRoot, 0, len(order))
+	for _, dir := range order {
+		out = append(out, *roots[dir])
+	}
+	return out
 }
 
 // advisorySourceDirs lists the readable source roots of the modules the
@@ -474,19 +657,26 @@ func dirHasSuffixPath(ctx context.Context, root, subject string) bool {
 
 // advisoryDeclarationScopes lists the dependency source scopes binding may
 // measure: one module scope per affected module whose source is readable, and
-// the vendor tree when it is not.
-func advisoryDeclarationScopes(env Env, adv *Advisory) []Scope {
+// the vendor tree when it is not. Each scope records the entries it anchors so
+// a found declaration can stamp its owner instead of only a boolean.
+func advisoryDeclarationScopes(env Env, adv *Advisory) []declarationScope {
 	graph, _ := LoadModuleGraph(env.Repo)
-	seen := map[string]bool{}
-	var scopes []Scope
-	add := func(scope Scope) {
-		if seen[string(scope)] {
+	index := map[Scope]int{}
+	var scopes []declarationScope
+	add := func(scope Scope, entry int) {
+		if i, ok := index[scope]; ok {
+			for _, existing := range scopes[i].entries {
+				if existing == entry {
+					return
+				}
+			}
+			scopes[i].entries = append(scopes[i].entries, entry)
 			return
 		}
-		seen[string(scope)] = true
-		scopes = append(scopes, scope)
+		index[scope] = len(scopes)
+		scopes = append(scopes, declarationScope{scope: scope, entries: []int{entry}})
 	}
-	for _, p := range adv.GoPackages() {
+	for i, p := range advisoryEntries(adv) {
 		keys := []string{strings.TrimSpace(p.Package)}
 		if keys[0] == "" {
 			for _, ip := range p.ImportPaths {
@@ -509,13 +699,13 @@ func advisoryDeclarationScopes(env Env, adv *Advisory) []Scope {
 				continue
 			}
 			if _, _, found := env.Sources.Resolve(modPath); found {
-				add(Scope(moduleScopePrefix + modPath))
+				add(Scope(moduleScopePrefix+modPath), i)
 				anchored = true
 				break
 			}
 		}
 		if !anchored {
-			add(ScopeVendor)
+			add(ScopeVendor, i)
 		}
 	}
 	return scopes

@@ -12,7 +12,16 @@ func policyClaim(id string, role ClaimRole, status VerifyStatus, check CheckKind
 		Status: status,
 		Check:  check,
 		Scope:  scope,
+		// A policy test authors verified evidence; entry 0 is a real measured
+		// entry. Tests that mean a second entry or no owner set it explicitly.
+		Entry: 0,
 	}
+}
+
+// onEntry re-stamps one authored-as-verified claim with a measured entry.
+func onEntry(c Claim, entry int) Claim {
+	c.Entry = entry
+	return c
 }
 
 func claimOn(id string, role ClaimRole, status VerifyStatus, check CheckKind, scope Scope, subject string) Claim {
@@ -733,12 +742,16 @@ func TestDecideGeneratedCode(t *testing.T) {
 	}
 
 	// A complete negative form must reject a decisive generated_code rather
-	// than absorb it as supporting evidence.
-	fixed := claimOn("f1", RoleDecisive, StatusVerified, CheckFixedCodePresent, Scope(moduleScopePrefix+"example.com/vulnlib"), "example.com/vulnlib")
-	if got := decide(CategoryCodeNotPresent, []Claim{fixed, module}, adv, nil); !got.Accepted {
+	// than absorb it as supporting evidence. The advisory has two entries, so
+	// the negative needs a fixed-code proof for each of them.
+	fixed := onEntry(claimOn("f1", RoleDecisive, StatusVerified, CheckFixedCodePresent, Scope(moduleScopePrefix+"example.com/vulnlib"), "example.com/vulnlib"), 0)
+	fixedOther := onEntry(claimOn("f2", RoleDecisive, StatusVerified, CheckFixedCodePresent, Scope(moduleScopePrefix+"example.com/otherlib"), "example.com/otherlib"), 1)
+	otherVersion := onEntry(claimOn("m3", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/otherlib"), 1)
+	otherVersion.Want = "v1.0.0"
+	if got := decide(CategoryCodeNotPresent, []Claim{fixed, module, fixedOther, otherVersion}, adv, nil); !got.Accepted {
 		t.Fatalf("fixed-code negative rejected without generated: %+v", got)
 	}
-	got = decide(CategoryCodeNotPresent, []Claim{fixed, module, generated}, adv, nil)
+	got = decide(CategoryCodeNotPresent, []Claim{fixed, module, fixedOther, otherVersion, generated}, adv, nil)
 	if got.Accepted {
 		t.Fatalf("negative accepted with a decisive generated_code: %+v", got)
 	}
@@ -1410,6 +1423,9 @@ func TestDecideBoundDoesNotBypassImportability(t *testing.T) {
 	if res := decide(CategoryCodeNotReachable, claims, adv, nil); res.Accepted {
 		t.Fatalf("non-importable path closed the case: %+v", res)
 	}
+	if res := decide(CategoryCodeNotPresent, claims, adv, nil); res.Accepted {
+		t.Fatalf("non-importable path closed code_not_present: %+v", res)
+	}
 	// The same shape with an importable path stays decidable.
 	claims[0].Subject = "github.com/x/y/api"
 	claims[0].Bound = false
@@ -1507,14 +1523,27 @@ func releaseNotAffectedGraph(vendored bool) *ModuleGraph {
 }
 
 func releaseVersionClaim(id, module string, status VersionStatus) Claim {
+	return releaseVersionClaimOn(id, module, status, 0)
+}
+
+// releaseVersionClaimOn is the same fact stamped for a named entry.
+func releaseVersionClaimOn(id, module string, status VersionStatus, entry int) Claim {
 	c := claimOn(id, RoleDecisive, StatusVerified, CheckModuleVersion, "", module)
 	c.Want = "v1.3.0"
 	c.VersionStatus = status
+	c.Entry = entry
 	return c
 }
 
 func releaseSymbolClaim(id, subject string) Claim {
 	return claimOn(id, RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, subject)
+}
+
+// releaseSymbolClaimOn is the same fact for a named advisory entry.
+func releaseSymbolClaimOn(id, subject string, entry int) Claim {
+	c := releaseSymbolClaim(id, subject)
+	c.Entry = entry
+	return c
 }
 
 func releaseAbsenceClaim(id, subject string) Claim {
@@ -1916,7 +1945,7 @@ func TestDecideVulnerableOutsideRanges(t *testing.T) {
 		got := decide(CategoryVulnerable, []Claim{
 			positive,
 			releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected),
-			releaseVersionClaim("m2", "example.com/otherlib", VersionNotAffected),
+			releaseVersionClaimOn("m2", "example.com/otherlib", VersionNotAffected, 1),
 			releaseVersionClaim("m3", "example.com/vulnlib", VersionNotAffected),
 		}, adv, releaseNotAffectedGraph(false))
 		if got.Accepted {
@@ -1932,7 +1961,7 @@ func TestDecideVulnerableOutsideRanges(t *testing.T) {
 		got := decide(CategoryVulnerable, []Claim{
 			positive,
 			releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected),
-			releaseVersionClaim("m2", "example.com/otherlib", VersionAffected),
+			releaseVersionClaimOn("m2", "example.com/otherlib", VersionAffected, 1),
 		}, adv, releaseNotAffectedGraph(false))
 		if !got.Accepted {
 			t.Fatalf("a mixed release set vetoed vulnerable: %+v", got)
@@ -1979,7 +2008,7 @@ func TestDecideVulnerableOutsideRanges(t *testing.T) {
 
 	t.Run("a graph replacement blocks the veto for the whole set", func(t *testing.T) {
 		replaced := releaseVersionClaim("m1", "example.com/vulnlib", VersionNotAffected)
-		outside := releaseVersionClaim("m2", "example.com/otherlib", VersionNotAffected)
+		outside := releaseVersionClaimOn("m2", "example.com/otherlib", VersionNotAffected, 1)
 		graph := releaseNotAffectedGraph(false)
 		graph.Replacements = map[string]string{"example.com/vulnlib": "../fork"}
 		got := decide(CategoryVulnerable, []Claim{positive, replaced, outside}, adv, graph)

@@ -1,6 +1,7 @@
 package triage
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -640,7 +641,7 @@ func TestPromptOmissionNamesObservations(t *testing.T) {
 		})
 	}
 	var b strings.Builder
-	writeObservationGroup(&b, "## Reaching sites\n", "", 700, "reaching-site reads", obs, nil)
+	writeObservationGroup(&b, "## Reaching sites\n", "", 700, "reaching-site reads", obs, "")
 	got := b.String()
 	for _, want := range []string{
 		"omitted (section cap); read them directly",
@@ -651,6 +652,163 @@ func TestPromptOmissionNamesObservations(t *testing.T) {
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("omission notice lacks %q:\n%s", want, got)
+		}
+	}
+}
+
+// TestPromptReachingArguments pins the display-only argument headers: one arg
+// line per traced argument, a built-by line for a builder declaration read and
+// a footer that stays last. None of it changes the canonical read bytes, Args
+// or Hash.
+func TestPromptReachingArguments(t *testing.T) {
+	builder := &reachingDeclRef{path: "pkg/tlsbuild/build.go", name: "Default", declLine: 6, endLine: 9}
+	result := "read main.go:1-40\n" +
+		"10: \tvuln.Run(alias.Default(), cfg.TLS)\n" +
+		"11: \tvuln.Run(raw)\n"
+	o := Observation{
+		ID:     "pre-1",
+		Kind:   KindRead,
+		Args:   map[string]any{"path": "main.go", "start": 1, "end": 40},
+		Result: result,
+		Hash:   obsHashText(result),
+		readMeta: &reachingReadMeta{
+			callLine: 10,
+			args: []reachingArg{
+				{pos: 1, text: "alias.Default()", kind: reachingArgCall, description: "first-party call Default", builder: builder, callPos: 100, callLine: 10},
+				{pos: 2, text: "cfg.TLS", kind: reachingArgField, description: "configuration field cfg.TLS", config: true, callPos: 100, callLine: 10},
+				{pos: 1, text: "raw", kind: reachingArgUnknown, description: "parameter raw", callPos: 140, callLine: 11},
+			},
+		},
+	}
+	block := preMeasurePromptBlock(o)
+	for _, want := range []string{
+		"call at line 10:",
+		"arg 1: alias.Default() <- call first-party call Default",
+		"arg 2: cfg.TLS <- field configuration field cfg.TLS",
+		"call at line 11:",
+		"arg 1: raw <- unknown parameter raw",
+	} {
+		if !strings.Contains(block, want) {
+			t.Fatalf("read block lacks %q:\n%s", want, block)
+		}
+	}
+
+	built := Observation{
+		ID:     "pre-2",
+		Kind:   KindRead,
+		Args:   map[string]any{"path": "pkg/tlsbuild/build.go", "start": 6, "end": 9},
+		Result: "read pkg/tlsbuild/build.go:6-9\n6: func Default() *config.TLSConfig {\n",
+		Hash:   obsHashText("read pkg/tlsbuild/build.go:6-9\n6: func Default() *config.TLSConfig {\n"),
+		readMeta: &reachingReadMeta{
+			built: true,
+			args:  []reachingArg{{pos: 1, text: "alias.Default()", kind: reachingArgCall, description: "first-party call Default", builder: builder, callPos: 100, callLine: 10}},
+		},
+	}
+	builtBlock := preMeasurePromptBlock(built)
+	if !strings.Contains(builtBlock, "arg 1 built by Default at pkg/tlsbuild/build.go:6") {
+		t.Fatalf("builder read lacks its built-by line:\n%s", builtBlock)
+	}
+
+	// The headers share the 4 KiB read budget with the body; a header cannot
+	// push the canonical result past the presentation limit.
+	long := strings.Repeat("x", reachingResultPromptLimit+2048)
+	args := make([]reachingArg, 0, 4)
+	for i := 1; i <= 4; i++ {
+		args = append(args, reachingArg{
+			pos: i, text: "alias.Default()", kind: reachingArgCall,
+			description: "first-party call Default", callPos: 1, callLine: 10,
+		})
+	}
+	big := Observation{
+		ID: "pre-3", Kind: KindRead,
+		Args:     map[string]any{"path": "main.go", "start": 1, "end": 80},
+		Result:   long,
+		readMeta: &reachingReadMeta{callLine: 10, args: args},
+	}
+	bigBlock := preMeasurePromptBlock(big)
+	if len(bigBlock) > reachingResultPromptLimit+512 {
+		t.Fatalf("read block with headers = %d bytes, want the %d shared budget", len(bigBlock), reachingResultPromptLimit)
+	}
+	if !strings.Contains(bigBlock, "arg 4:") {
+		t.Fatalf("argument headers were dropped instead of sharing the budget:\n%s", bigBlock)
+	}
+	if !strings.Contains(bigBlock, "... [truncated]") {
+		t.Fatal("the long body was not cut to leave room for the headers")
+	}
+
+	// Display context never enters the observation document or the canonical
+	// text.
+	encoded, err := json.Marshal(o)
+	if err != nil {
+		t.Fatalf("marshal observation: %v", err)
+	}
+	if strings.Contains(string(encoded), "readMeta") || strings.Contains(string(encoded), "arg 1") {
+		t.Fatalf("observation JSON carried display context: %s", encoded)
+	}
+	if o.Result != result || o.Hash != obsHashText(result) {
+		t.Fatalf("prompt rendering changed the canonical read: %+v", o)
+	}
+
+	// The control footer is the last line of the reaching group.
+	var b strings.Builder
+	writePreMeasuredObservations(&b, []Observation{o}, []controlHit{{token: "MinVersion", path: "pkg/tls/type.go", line: 9}})
+	group := b.String()
+	wants := []string{
+		"pre-1 | read",
+		"arg 1: alias.Default() <- call first-party call Default",
+		"control candidate: MinVersion at pkg/tls/type.go:9",
+	}
+	for _, want := range wants {
+		if !strings.Contains(group, want) {
+			t.Fatalf("reaching group lacks %q:\n%s", want, group)
+		}
+	}
+	if !strings.HasSuffix(strings.TrimSpace(group), "control candidate: MinVersion at pkg/tls/type.go:9") {
+		t.Fatalf("reaching group does not end with the footer:\n%s", group)
+	}
+}
+
+// TestPromptControlCategories pins the method and category rules that put the
+// measured argument origins and the control/environment categories in front of
+// the investigator.
+func TestPromptControlCategories(t *testing.T) {
+	flat := strings.Join(strings.Fields(BuildSystemPrompt()), " ")
+	for _, want := range []string{
+		// Method: the argument headers explain where each argument comes from.
+		"Each reaching read header shows where every argument of the reaching call comes from",
+		`arg <position>: <text> <- call|field| literal|unknown <description>`,
+		"arg <position> built by <function> at <path>:<line>",
+		// Method: a first-party builder applying the missing control is a
+		// protected-category candidate and quotes its construction.
+		"A first-party builder that applies the missing minimum protocol version, sanitizer, size limit or explicit validation is a control",
+		"answer the matching *_protected category and quote the construction",
+		// Method: a configuration-only origin is an environment fact whose
+		// trust is an assumption.
+		"An argument that comes only from configuration files is an environment fact",
+		"answer requires_environment, quote the configuration load, and state in the summary that trust in that configuration is an assumption",
+		"A field tag alone, recommended mTLS, or a control on only one branch does not establish either conclusion",
+		// requires_environment carries its own sentence.
+		"For requires_environment, an argument the reaching-site reads show coming only from configuration files is an environment fact",
+		// The protected categories name the builder construction and the
+		// runtime annotation without turning it into a verdict rule.
+		"A first-party function that builds the reaching call's argument and applies what the advisory says is missing",
+		"quote the construction",
+		"A field tag alone, recommended mTLS, or a control on only one branch does not establish the category",
+		"The runtime annotates whether the quoted line lies on the measured reaching path as control_on_path",
+		"that location fact never judges whether the control blocks this vulnerability",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Fatalf("system prompt lacks %q", want)
+		}
+	}
+	// The annotation is location evidence, not an admission rule.
+	for _, forbidden := range []string{
+		"control_on_path alone establishes",
+		"control_on_path decides the category",
+		"a control_on_path quote plus presence",
+	} {
+		if strings.Contains(flat, forbidden) {
+			t.Fatalf("the prompt advertises the annotation as evidence: %q", forbidden)
 		}
 	}
 }

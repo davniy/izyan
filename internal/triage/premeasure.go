@@ -42,6 +42,9 @@ type preMeasurePackage struct {
 type preMeasureSpec struct {
 	kind ObservationKind
 	args map[string]any
+	// readMeta is the presentation context of a seeded reaching read. It is
+	// attached to the observation only when the read succeeds.
+	readMeta *reachingReadMeta
 }
 
 // preMeasureResult is one finished scan; done is false when the context
@@ -73,10 +76,12 @@ func PreMeasure(ctx context.Context, env Env, adv *Advisory, gv GovulncheckConfi
 	}
 	packages := preMeasurePackages(env, adv)
 	var prerequisites []string
+	var controls []string
 	var reaching []preMeasureSpec
 	var generated []string
 	if len(adv.GoPackages()) > 0 {
 		prerequisites = advisoryPrerequisiteTokens(adv)
+		controls = advisoryControlTokens(adv)
 		if sites, err := reachingSites(ctx, env, adv); err != nil {
 			if ctx.Err() == nil && log != nil {
 				log("triage: pre-measure reaching sites: %v", err)
@@ -98,7 +103,7 @@ func PreMeasure(ctx context.Context, env Env, adv *Advisory, gv GovulncheckConfi
 			}
 		}
 	}
-	specs := preMeasureSpecs(packages, prerequisites, reaching, generated)
+	specs := preMeasureSpecs(packages, advisoryHasStdlibEntry(adv), prerequisites, controls, reaching, generated)
 	if limit := preMeasureMaxObservations - len(out); len(specs) > limit {
 		specs = specs[:limit]
 	}
@@ -106,7 +111,31 @@ func PreMeasure(ctx context.Context, env Env, adv *Advisory, gv GovulncheckConfi
 		return out, scan
 	}
 
+	results := runPreMeasureSpecs(ctx, env, specs)
+
+	for i := range results {
+		if !results[i].done {
+			continue
+		}
+		obs := results[i].obs
+		obs.ID = fmt.Sprintf("pre-%d", len(out)+1)
+		out = append(out, obs)
+		if obs.Error != "" && log != nil {
+			log("triage: pre-measure %s %v: %s", obs.Kind, obs.Args, obs.Error)
+		}
+	}
+	return out, scan
+}
+
+// runPreMeasureSpecs executes the planned scans with the fixed worker pool.
+// Identifiers are assigned by the caller in plan order, not completion order.
+// A read's presentation metadata is attached only when the read produced a
+// measurement: an error or a cancelled scan is never argument evidence.
+func runPreMeasureSpecs(ctx context.Context, env Env, specs []preMeasureSpec) []preMeasureResult {
 	results := make([]preMeasureResult, len(specs))
+	if len(specs) == 0 {
+		return results
+	}
 	jobs := make(chan int, len(specs))
 	for i := range specs {
 		jobs <- i
@@ -139,25 +168,14 @@ func PreMeasure(ctx context.Context, env Env, adv *Advisory, gv GovulncheckConfi
 				} else {
 					obs.Result = result
 					obs.Hash = hash
+					obs.readMeta = spec.readMeta
 				}
 				results[i] = preMeasureResult{obs: obs, done: true}
 			}
 		}()
 	}
 	wg.Wait()
-
-	for i := range results {
-		if !results[i].done {
-			continue
-		}
-		obs := results[i].obs
-		obs.ID = fmt.Sprintf("pre-%d", len(out)+1)
-		out = append(out, obs)
-		if obs.Error != "" && log != nil {
-			log("triage: pre-measure %s %v: %s", obs.Kind, obs.Args, obs.Error)
-		}
-	}
-	return out, scan
+	return results
 }
 
 // advisoryGoPackagePaths lists the Go package paths the advisory names, sorted
@@ -238,13 +256,14 @@ func preMeasurePackages(env Env, adv *Advisory) []preMeasurePackage {
 	return out
 }
 
-// preMeasureSpecs orders the plan modules, then the advisory-named
-// prerequisites, then the reaching-site reads, then the generated-code
-// measurements, then import paths, then symbols, so the most decisive facts
-// survive the observation cap. The prerequisite searches follow the first
-// modules observation; when no module observation exists they open the
-// lexical work. A search seed is added once per subject and scope.
-func preMeasureSpecs(packages []preMeasurePackage, prerequisites []string, reaching []preMeasureSpec, generated []string) []preMeasureSpec {
+// preMeasureSpecs orders the stdlib toolchain fact, then the plan modules,
+// then the advisory-named prerequisites, then the control searches, then the
+// reaching-site reads, then the generated-code measurements, then import
+// paths, then symbols, so the most decisive facts survive the observation cap.
+// The prerequisite and control searches follow the first modules observation;
+// when no module observation exists they open the lexical work. A search seed
+// is added once per subject and scope.
+func preMeasureSpecs(packages []preMeasurePackage, hasStdlib bool, prerequisites, controls []string, reaching []preMeasureSpec, generated []string) []preMeasureSpec {
 	var specs []preMeasureSpec
 	add := func(kind ObservationKind, args map[string]any) bool {
 		if len(specs) >= preMeasureMaxObservations {
@@ -252,6 +271,13 @@ func preMeasureSpecs(packages []preMeasurePackage, prerequisites []string, reach
 		}
 		specs = append(specs, preMeasureSpec{kind: kind, args: args})
 		return true
+	}
+	// The standard library's version fact is the snapshot's measured
+	// toolchain, not a selected module. Seed it once at the head of lexical
+	// work so the observation cap can never drop it; the eager govulncheck
+	// observation remains earlier in the whole seed list.
+	if hasStdlib {
+		add(KindToolchain, map[string]any{})
 	}
 	searchSeen := map[string]bool{}
 	addSearch := func(subject string, scope Scope) bool {
@@ -280,6 +306,11 @@ func preMeasureSpecs(packages []preMeasurePackage, prerequisites []string, reach
 		for _, token := range prerequisites {
 			addSearch(token, ScopeFirstParty)
 			addSearch(token, ScopeAllGo)
+		}
+		// Control identifiers are prose, not structured advisory data: one
+		// first-party search is enough to nominate a question.
+		for _, token := range controls {
+			addSearch(token, ScopeFirstParty)
 		}
 	}
 
@@ -325,7 +356,12 @@ func preMeasureSpecs(packages []preMeasurePackage, prerequisites []string, reach
 		addPrerequisites()
 	}
 	for _, spec := range reaching {
-		add(spec.kind, spec.args)
+		if len(specs) >= preMeasureMaxObservations {
+			break
+		}
+		// Keep the planned metadata: a reaching read carries its call line and
+		// traced argument headers from here to the prompt.
+		specs = append(specs, spec)
 	}
 	generatedSeen := map[string]bool{}
 	for _, dependency := range generated {

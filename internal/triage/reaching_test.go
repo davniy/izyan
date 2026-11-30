@@ -125,6 +125,62 @@ func TestAdvisoryPrerequisiteTokens(t *testing.T) {
 	}
 }
 
+func TestAdvisoryControlTokens(t *testing.T) {
+	adv := &Advisory{
+		Summary: "Builds using tls.Config values without setting MinVersion to tls.VersionTLS12 " +
+			"can negotiate TLS 1.0. A `GetNonToggled` helper is not prose.",
+		Details: "MinVersion repeats. GHSA-abcd-efgh-1234 is an id. getBoolValue and GetBool " +
+			"read config; e.g. i.e. v1.26.6.",
+		Affected: []AffectedPackage{{
+			Ecosystem:   "Go",
+			Package:     "example.com/vulnlib",
+			ImportPaths: []string{"golang.org/x/net/dns/dnsmessage"},
+			Symbols:     []string{"LookupCNAME", "Resolver.LookupCNAME"},
+		}},
+	}
+	want := []string{"tls.Config", "MinVersion", "tls.VersionTLS12", "TLS", "getBoolValue", "GetBool"}
+	if got := advisoryControlTokens(adv); !reflect.DeepEqual(got, want) {
+		t.Fatalf("control tokens = %v, want %v", got, want)
+	}
+	for _, forbidden := range []string{
+		"GetNonToggled", "CVE-2026-77405", "GO-2026-5942", "GHSA-abcd-efgh-1234",
+		"e.g", "i.e", "v1.26.6", "golang.org", "LookupCNAME", "example.com/vulnlib",
+	} {
+		for _, token := range advisoryControlTokens(adv) {
+			if token == forbidden {
+				t.Fatalf("control tokens contain %q: %v", forbidden, advisoryControlTokens(adv))
+			}
+		}
+	}
+
+	// An excluded advisory path, its domain and an excluded symbol never leak
+	// fragments; a backticked control is code, not prose.
+	excluded := &Advisory{
+		Summary: "The Resolver.LookupCNAME method and LookupCNAME call " +
+			"golang.org/x/net/dns/dnsmessage; tls.Config and `DefaultTLS` are mentioned.",
+		Affected: []AffectedPackage{{
+			Ecosystem:   "Go",
+			Package:     "example.com/vulnlib",
+			ImportPaths: []string{"golang.org/x/net/dns/dnsmessage"},
+			Symbols:     []string{"Resolver.LookupCNAME"},
+		}},
+	}
+	if got, want := advisoryControlTokens(excluded), []string{"tls.Config"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("excluded control tokens = %v, want %v", got, want)
+	}
+
+	many := &Advisory{Summary: "OneTwo ThreeFour FiveSix SevenEight NineTen ElevenTwelve " +
+		"ThirteenFourteen FifteenSixteen OneTwo"}
+	want = []string{"OneTwo", "ThreeFour", "FiveSix", "SevenEight", "NineTen", "ElevenTwelve"}
+	if got := advisoryControlTokens(many); !reflect.DeepEqual(got, want) {
+		t.Fatalf("capped control tokens = %v, want %v (order of appearance, deduplicated, six)", got, want)
+	}
+
+	if got := advisoryControlTokens(nil); got != nil {
+		t.Fatalf("nil advisory control tokens = %v, want nil", got)
+	}
+}
+
 func TestReachingSites(t *testing.T) {
 	t.Run("bound roots, aliases, cycles and multiple calls", func(t *testing.T) {
 		repo := reachingVendoredRepo(t)

@@ -251,6 +251,52 @@ func TestDecisionMarkdownFallbackSection(t *testing.T) {
 	}
 }
 
+func TestDecisionMarkdownFallbackConflict(t *testing.T) {
+	d := reportFixtureDecision(VerdictUnknown, CategoryUncertain)
+	d.Policy = PolicyResult{Accepted: false, Reasons: []string{"category uncertain always yields UNKNOWN"}}
+	d.OpenQuestions = []string{"accepted fallback investigators disagree: 0:vulnerable-model (vulnerable), 1:gated-model (requires_configuration)"}
+	d.Fallbacks = []FallbackResult{
+		{
+			Model:    ModelInfo{Requested: "vulnerable-model"},
+			Category: CategoryVulnerable,
+			Accepted: true,
+			Verdict:  VerdictExploitable,
+			Claims: []Claim{{
+				ID: "c1", Statement: "Run occurs in first-party code", Role: RoleDecisive,
+				Check: CheckOccurrence, Subject: "Run", Scope: ScopeFirstParty,
+				Status: StatusVerified, Observations: []string{"obs-4"},
+				Reason: "occurrence Run scope=first_party hits=1",
+			}},
+		},
+		{
+			Model:    ModelInfo{Requested: "gated-model"},
+			Category: CategoryRequiresConfiguration,
+			Accepted: true,
+			Verdict:  VerdictNotAffected,
+			Claims: []Claim{{
+				ID: "c1", Statement: "main.go states the gate", Role: RoleDecisive,
+				Check: CheckQuote, Subject: "main.go",
+				Status: StatusVerified, Observations: []string{"obs-1"},
+				Reason: `quote found verbatim in main.go`,
+			}},
+		},
+	}
+	card := decisionMarkdown(d)
+	for _, want := range []string{
+		"| model | category | accepted | reasons / error |",
+		"### Second investigator 0: vulnerable-model (vulnerable, EXPLOITABLE)",
+		"### Second investigator 1: gated-model (requires_configuration, NOT_AFFECTED)",
+		"| # | claim | check | scope | status | citations | reason |",
+		"| c1 | Run occurs in first-party code | occurrence | first_party | VERIFIED | obs-4 |",
+		"| c1 | main.go states the gate | quote |  | VERIFIED | obs-1 |",
+		"accepted fallback investigators disagree: 0:vulnerable-model (vulnerable), 1:gated-model (requires_configuration)",
+	} {
+		if !strings.Contains(card, want) {
+			t.Fatalf("decision.md missing %q\n%s", want, card)
+		}
+	}
+}
+
 func TestVexJustificationMapping(t *testing.T) {
 	want := map[Category]string{
 		CategoryCodeNotPresent:             "component_not_present",

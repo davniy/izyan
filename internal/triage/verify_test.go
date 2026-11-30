@@ -2205,3 +2205,179 @@ func TestVerifySlashDottedSubjectIsNotImportBinding(t *testing.T) {
 		}
 	}
 }
+
+// controlOnPathFixture writes one reaching function, one proven caller, one
+// name-only (context) caller and off-path declarations with repeated text.
+func controlOnPathFixture(t *testing.T) string {
+	t.Helper()
+	repo := reachingVendoredRepo(t)
+	writeLeanTriageFile(t, repo, "main.go", `package product
+
+import "example.com/vulnlib"
+
+type config struct {
+	Enabled bool
+}
+
+func ServeAgent() {
+	cfg := config{Enabled: true}
+	vuln.Run(buildOption())
+	_ = cfg
+}
+
+func buildOption() string {
+	return "controlled"
+}
+
+func otherText() string {
+	return "controlled"
+}
+`)
+	writeLeanTriageFile(t, repo, "caller.go", `package product
+
+func Caller() {
+	ServeAgent()
+}
+`)
+	writeLeanTriageFile(t, repo, "shadow.go", `package product
+
+func ShadowCaller() {
+	ServeAgent := func() {}
+	ServeAgent()
+}
+`)
+	writeLeanTriageFile(t, repo, "unrelated.go", `package product
+
+func Unrelated() {
+	Enabled := true
+	_ = Enabled
+}
+`)
+	return repo
+}
+
+func TestVerifyControlOnPath(t *testing.T) {
+	ctx := context.Background()
+	repo := controlOnPathFixture(t)
+	adv := reachingVulnAdvisory()
+	env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv}
+	sites, err := reachingSites(ctx, env, adv)
+	if err != nil {
+		t.Fatalf("reachingSites: %v", err)
+	}
+	byName := reachingSitesByName(t, sites)
+	root, ok := byName["ServeAgent"]
+	if !ok || root.depth != 0 || len(root.args) != 1 || root.args[0].builder == nil {
+		t.Fatalf("root = %+v, want one builder argument", root)
+	}
+	if caller := byName["Caller"]; caller.depth == 0 || !caller.proven {
+		t.Fatalf("Caller = %+v, want a proven caller frame", caller)
+	}
+	if shadow := byName["ShadowCaller"]; shadow.depth == 0 || shadow.proven {
+		t.Fatalf("ShadowCaller = %+v, want a name-only context frame", shadow)
+	}
+
+	obs := map[string]Observation{}
+	read := func(id, path string, start, end int) {
+		t.Helper()
+		args := map[string]any{"path": path, "start": start, "end": end}
+		result, hash, rerr := ExecuteObservation(ctx, env, KindRead, args)
+		if rerr != nil {
+			t.Fatalf("read %s: %v", path, rerr)
+		}
+		obs[id] = Observation{ID: id, Kind: KindRead, Args: args, Result: result, Hash: hash}
+	}
+	read("read-main", "main.go", 1, 21)
+	read("read-main-builder", "main.go", 15, 17)
+	read("read-main-outside", "main.go", 19, 21)
+	read("read-caller", "caller.go", 1, 10)
+	read("read-shadow", "shadow.go", 1, 10)
+	read("read-unrelated", "unrelated.go", 1, 10)
+	read("read-gomod", "go.mod", 1, 10)
+	read("read-vendor", "vendor/example.com/vulnlib/vuln.go", 1, 10)
+
+	claims := []Claim{
+		{ID: "q-root", Check: CheckQuote, Subject: "main.go", Quote: "Enabled: true", Observations: []string{"read-main"}},
+		{ID: "q-builder", Check: CheckQuote, Subject: "main.go", Quote: `return "controlled"`, Observations: []string{"read-main-builder"}},
+		{ID: "q-outside", ControlOnPath: true, Check: CheckQuote, Subject: "main.go", Quote: `return "controlled"`, Observations: []string{"read-main-outside"}},
+		{ID: "q-both", Check: CheckQuote, Subject: "main.go", Quote: `return "controlled"`, Observations: []string{"read-main"}},
+		{ID: "q-caller", Check: CheckQuote, Subject: "caller.go", Quote: "ServeAgent()", Observations: []string{"read-caller"}},
+		{ID: "q-context", Check: CheckQuote, Subject: "shadow.go", Quote: "ServeAgent := func() {}", Observations: []string{"read-shadow"}},
+		{ID: "q-unrelated", Check: CheckQuote, Subject: "unrelated.go", Quote: "Enabled := true", Observations: []string{"read-unrelated"}},
+		{ID: "q-nongo", Check: CheckQuote, Subject: "go.mod", Quote: "module example.com/product", Observations: []string{"read-gomod"}},
+		{ID: "q-vendor", Check: CheckQuote, Subject: "vendor/example.com/vulnlib/vuln.go", Quote: "func Run(s string) {", Observations: []string{"read-vendor"}},
+	}
+	verified := verifyClaimsForCategory(ctx, env, CategoryRequiresEnvironment, claims, obs)
+	if len(verified) != len(claims) {
+		t.Fatalf("verified claims = %d, want %d", len(verified), len(claims))
+	}
+	want := map[string]bool{
+		"q-root":      true,
+		"q-builder":   true,
+		"q-outside":   false,
+		"q-both":      true,
+		"q-caller":    true,
+		"q-context":   false,
+		"q-unrelated": false,
+		"q-nongo":     false,
+		"q-vendor":    false,
+	}
+	for i := range verified {
+		c := &verified[i]
+		if c.Status != StatusVerified {
+			t.Fatalf("quote %s = %s (%s), want VERIFIED: the annotation never changes admission",
+				c.ID, c.Status, c.Reason)
+		}
+		if got, ok := want[c.ID]; !ok || c.ControlOnPath != got {
+			t.Fatalf("control_on_path[%s] = %t, want %t", c.ID, c.ControlOnPath, got)
+		}
+	}
+
+	// A missing source and a non-file subject are off the path, never errors.
+	if classifyControlQuote(ctx, env, Claim{Quote: "x", Subject: "missing.go"}, obs, sites) {
+		t.Fatal("a missing source produced control_on_path=true")
+	}
+
+	// The annotation is decision-neutral: the same verified evidence is
+	// admitted, and a control-category answer reports each boolean.
+	d := &Decision{
+		Case:     CaseInfo{CVE: "CVE-2024-0002"},
+		Verdict:  VerdictNotAffected,
+		Category: CategoryRequiresEnvironment,
+		Claims:   verified,
+		Policy:   PolicyResult{Accepted: true},
+	}
+	md := decisionMarkdown(d)
+	for _, line := range []string{
+		"- control_on_path:",
+		"q-root (main.go) = true",
+		"q-outside (main.go) = false",
+		"q-context (shadow.go) = false",
+	} {
+		if !strings.Contains(md, line) {
+			t.Fatalf("decision.md lacks %q:\n%s", line, md)
+		}
+	}
+	d.Policy.Accepted = false
+	if md := decisionMarkdown(d); strings.Contains(md, "control_on_path:") {
+		t.Fatalf("a rejected answer reported a control annotation:\n%s", md)
+	}
+
+	// The JSON always carries the boolean, including false, and a decoded
+	// value never survives the replay's clearing.
+	raw, err := json.Marshal(Claim{ID: "q", Check: CheckQuote, Subject: "main.go", Status: StatusVerified})
+	if err != nil {
+		t.Fatalf("marshal claim: %v", err)
+	}
+	if !strings.Contains(string(raw), `"control_on_path":false`) {
+		t.Fatalf("claim JSON omits the false annotation: %s", raw)
+	}
+	var forged Claim
+	if err := json.Unmarshal([]byte(`{"id":"x","statement":"s","role":"decisive","check":"quote","subject":"main.go","status":"VERIFIED","control_on_path":true}`), &forged); err != nil {
+		t.Fatalf("decode forged claim: %v", err)
+	}
+	clearDerivedClaimAnnotations(&forged)
+	if forged.ControlOnPath {
+		t.Fatal("a decoded control_on_path survived clearDerivedClaimAnnotations")
+	}
+}

@@ -1116,10 +1116,17 @@ func fallbackVulnerableReplies() []Reply {
 // fallbackRequiresConfigurationReplies quotes a first-party gate and measures
 // the vulnerable call site, a different accepted category.
 func fallbackRequiresConfigurationReplies() []Reply {
+	return fallbackGatedReplies(CategoryRequiresConfiguration)
+}
+
+// fallbackGatedReplies is the same quote-and-presence form under any
+// requires_* category, so a test can pair two negative categories that agree on
+// the verdict.
+func fallbackGatedReplies(category Category) []Reply {
 	return []Reply{
 		{Content: `{"tool":"read","args":{"path":"main.go","start":1,"end":20},"why":"quote the gate"}`},
 		{Content: `{"tool":"search","args":{"subject":"Run","scope":"first_party"},"why":"locate the call site"}`},
-		{Content: `{"final":{"category":"requires_configuration","confidence":"high",` +
+		{Content: `{"final":{"category":"` + string(category) + `","confidence":"high",` +
 			`"summary":"The call site is gated by first-party configuration.",` +
 			`"claims":[` +
 			`{"id":"c1","statement":"main.go states the gate","role":"decisive",` +
@@ -1229,9 +1236,133 @@ func TestRunFallbacksParallelFirstAccepted(t *testing.T) {
 }
 
 func TestRunFallbacksOrderMatters(t *testing.T) {
-	run := func(t *testing.T, specs []FallbackSpec) *Decision {
+	run := func(t *testing.T, specs []FallbackSpec, wantCategories []Category) *Decision {
 		t.Helper()
 		repo := leanTriageGatedFixtureRepo(t)
+		_, client := leanAdvisoryServer(t)
+		out := filepath.Join(t.TempDir(), "out")
+		primary := &scriptedTriageCompleter{replies: []Reply{
+			{Content: fallbackUncertainFinal},
+			{Content: fallbackUncertainFinal},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo, OutDir: out},
+			Completer:   primary,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Fallbacks:   specs,
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if d.Verdict != VerdictUnknown {
+			t.Fatalf("verdict = %s, want UNKNOWN when accepted verdicts disagree", d.Verdict)
+		}
+		if d.Policy.Accepted {
+			t.Fatalf("top-level policy accepted a conflicting answer: %+v", d.Policy)
+		}
+		if !strings.HasPrefix(d.Summary, "I could not settle the reachability question.") {
+			t.Fatalf("summary = %q, want the primary's unaccepted summary kept", d.Summary)
+		}
+		if len(d.Claims) != 0 || len(d.RuntimeObservations) != 0 {
+			t.Fatalf("decision evidence = %v / %v, want the primary's unaccepted evidence kept", d.Claims, d.RuntimeObservations)
+		}
+		if d.Model.Requested != "" {
+			t.Fatalf("decision model = %+v, want the primary's model kept", d.Model)
+		}
+		if len(d.Fallbacks) != 2 || !d.Fallbacks[0].Accepted || !d.Fallbacks[1].Accepted {
+			t.Fatalf("fallback results = %+v, want both accepted", d.Fallbacks)
+		}
+		for i, want := range wantCategories {
+			fb := d.Fallbacks[i]
+			if fb.Category != want || fb.Verdict != want.Verdict() {
+				t.Fatalf("fallback[%d] = %s/%s, want %s/%s", i, fb.Category, fb.Verdict, want, want.Verdict())
+			}
+			if len(fb.Claims) == 0 {
+				t.Fatalf("fallback[%d] retained no verified claims: %+v", i, fb)
+			}
+			for _, c := range fb.Claims {
+				if c.Status != StatusVerified {
+					t.Fatalf("fallback[%d] claim %s = %s (%s), want VERIFIED", i, c.ID, c.Status, c.Reason)
+				}
+			}
+		}
+		wantQuestion := fmt.Sprintf("accepted fallback investigators disagree: 0:%s (%s), 1:%s (%s)",
+			specs[0].Model, wantCategories[0], specs[1].Model, wantCategories[1])
+		questionSeen := false
+		for _, q := range d.OpenQuestions {
+			if q == wantQuestion {
+				questionSeen = true
+			}
+		}
+		if !questionSeen {
+			t.Fatalf("open questions = %v, want %q", d.OpenQuestions, wantQuestion)
+		}
+
+		raw, err := os.ReadFile(filepath.Join(out, decisionJSONName))
+		if err != nil {
+			t.Fatalf("read decision.json: %v", err)
+		}
+		var stored Decision
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			t.Fatalf("decision.json: %v", err)
+		}
+		if stored.Verdict != VerdictUnknown || stored.Policy.Accepted {
+			t.Fatalf("decision.json = %s/%+v, want UNKNOWN with no accepted policy", stored.Verdict, stored.Policy)
+		}
+		if len(stored.Fallbacks) != 2 {
+			t.Fatalf("decision.json fallbacks = %d, want both investigators", len(stored.Fallbacks))
+		}
+		for i := range stored.Fallbacks {
+			if !stored.Fallbacks[i].Accepted || len(stored.Fallbacks[i].Claims) == 0 {
+				t.Fatalf("decision.json lost fallback[%d]'s accepted evidence: %+v", i, stored.Fallbacks[i])
+			}
+		}
+
+		card, err := os.ReadFile(filepath.Join(out, "decision.md"))
+		if err != nil {
+			t.Fatalf("read decision.md: %v", err)
+		}
+		for i, want := range wantCategories {
+			heading := fmt.Sprintf("### Second investigator %d: %s (%s, %s)",
+				i, specs[i].Model, want, want.Verdict())
+			if !strings.Contains(string(card), heading) {
+				t.Fatalf("decision.md missing %q:\n%s", heading, card)
+			}
+		}
+		for _, want := range []string{"Run occurs in first-party code", "main.go states the gate", wantQuestion} {
+			if !strings.Contains(string(card), want) {
+				t.Fatalf("decision.md missing %q:\n%s", want, card)
+			}
+		}
+		return d
+	}
+
+	t.Run("vulnerable listed first", func(t *testing.T) {
+		d := run(t, []FallbackSpec{
+			{Model: "vulnerable-model", Completer: &scriptedTriageCompleter{replies: fallbackVulnerableReplies()}},
+			{Model: "gated-model", Completer: &scriptedTriageCompleter{replies: fallbackRequiresConfigurationReplies()}},
+		}, []Category{CategoryVulnerable, CategoryRequiresConfiguration})
+		if d.Category != CategoryUncertain {
+			t.Fatalf("category = %s, want the primary's unaccepted category kept", d.Category)
+		}
+	})
+
+	t.Run("requires_configuration listed first", func(t *testing.T) {
+		d := run(t, []FallbackSpec{
+			{Model: "gated-model", Completer: &scriptedTriageCompleter{replies: fallbackRequiresConfigurationReplies()}},
+			{Model: "vulnerable-model", Completer: &scriptedTriageCompleter{replies: fallbackVulnerableReplies()}},
+		}, []Category{CategoryRequiresConfiguration, CategoryVulnerable})
+		if d.Category != CategoryUncertain {
+			t.Fatalf("category = %s, want the primary's unaccepted category kept", d.Category)
+		}
+	})
+}
+
+func TestRunFallbacksAgree(t *testing.T) {
+	run := func(t *testing.T, repo string, specs []FallbackSpec) *Decision {
+		t.Helper()
 		_, client := leanAdvisoryServer(t)
 		primary := &scriptedTriageCompleter{replies: []Reply{
 			{Content: fallbackUncertainFinal},
@@ -1254,29 +1385,54 @@ func TestRunFallbacksOrderMatters(t *testing.T) {
 		return d
 	}
 
-	t.Run("vulnerable listed first", func(t *testing.T) {
-		d := run(t, []FallbackSpec{
-			{Model: "vulnerable-model", Completer: &scriptedTriageCompleter{replies: fallbackVulnerableReplies()}},
-			{Model: "gated-model", Completer: &scriptedTriageCompleter{replies: fallbackRequiresConfigurationReplies()}},
+	t.Run("two accepted positives", func(t *testing.T) {
+		d := run(t, leanTriageFixtureRepo(t), []FallbackSpec{
+			{Model: "positive-a", Completer: &scriptedTriageCompleter{replies: fallbackVulnerableReplies()}},
+			{Model: "positive-b", Completer: &scriptedTriageCompleter{replies: fallbackVulnerableReplies()}},
 		})
-		if d.Category != CategoryVulnerable || d.Verdict != VerdictExploitable {
-			t.Fatalf("decision = %s/%s, want the first-listed vulnerable answer", d.Verdict, d.Category)
+		if d.Verdict != VerdictExploitable || d.Category != CategoryVulnerable || !d.Policy.Accepted {
+			t.Fatalf("decision = %s/%s/%+v, want the first accepted positive", d.Verdict, d.Category, d.Policy)
 		}
-		if !strings.HasPrefix(d.Summary, "[fallback vulnerable-model] ") {
-			t.Fatalf("summary = %q, want the first-listed model", d.Summary)
+		if want := "[fallback positive-a] First-party code calls the affected vulnlib.Run."; d.Summary != want {
+			t.Fatalf("summary = %q, want the first investigator's %q", d.Summary, want)
+		}
+		if d.Model.Requested != "positive-a" {
+			t.Fatalf("decision model = %+v, want the first investigator", d.Model)
+		}
+		if len(d.Claims) != 2 || d.Claims[0].Check != CheckOccurrence || d.Claims[1].Check != CheckModuleVersion {
+			t.Fatalf("published claims = %+v, want the first investigator's two claims", d.Claims)
+		}
+		if !reflect.DeepEqual(d.Claims, d.Fallbacks[0].Claims) {
+			t.Fatalf("published claims = %+v, want the first investigator's %+v", d.Claims, d.Fallbacks[0].Claims)
+		}
+		for _, c := range d.Claims {
+			if c.Status != StatusVerified {
+				t.Fatalf("claim %s = %s (%s), want VERIFIED", c.ID, c.Status, c.Reason)
+			}
 		}
 	})
 
-	t.Run("requires_configuration listed first", func(t *testing.T) {
-		d := run(t, []FallbackSpec{
-			{Model: "gated-model", Completer: &scriptedTriageCompleter{replies: fallbackRequiresConfigurationReplies()}},
-			{Model: "vulnerable-model", Completer: &scriptedTriageCompleter{replies: fallbackVulnerableReplies()}},
+	t.Run("two negative categories", func(t *testing.T) {
+		d := run(t, leanTriageGatedFixtureRepo(t), []FallbackSpec{
+			{Model: "gated-a", Completer: &scriptedTriageCompleter{replies: fallbackRequiresConfigurationReplies()}},
+			{Model: "env-b", Completer: &scriptedTriageCompleter{replies: fallbackGatedReplies(CategoryRequiresEnvironment)}},
 		})
-		if d.Category != CategoryRequiresConfiguration || d.Verdict != VerdictNotAffected {
-			t.Fatalf("decision = %s/%s, want the first-listed gated answer", d.Verdict, d.Category)
+		if d.Fallbacks[1].Category != CategoryRequiresEnvironment {
+			t.Fatalf("fallback[1] category = %s, want requires_environment", d.Fallbacks[1].Category)
 		}
-		if !strings.HasPrefix(d.Summary, "[fallback gated-model] ") {
-			t.Fatalf("summary = %q, want the first-listed model", d.Summary)
+		if d.Verdict != VerdictNotAffected || d.Category != CategoryRequiresConfiguration || !d.Policy.Accepted {
+			t.Fatalf("decision = %s/%s/%+v, want the first accepted negative", d.Verdict, d.Category, d.Policy)
+		}
+		if !strings.HasPrefix(d.Summary, "[fallback gated-a] ") {
+			t.Fatalf("summary = %q, want the first investigator's prefix", d.Summary)
+		}
+		if d.Model.Requested != "gated-a" {
+			t.Fatalf("decision model = %+v, want the first investigator", d.Model)
+		}
+		for _, q := range d.OpenQuestions {
+			if strings.HasPrefix(q, "accepted fallback investigators disagree") {
+				t.Fatalf("open questions = %v, want no conflict for agreeing verdicts", d.OpenQuestions)
+			}
 		}
 	})
 }
@@ -3654,4 +3810,583 @@ func TestRunGateVerdicts(t *testing.T) {
 			t.Fatalf("prerequisite absence role = %s, want the submitted decisive role", c.Role)
 		}
 	})
+}
+
+// --- control check (E6/E7) ----------------------------------------------
+
+const controlHitOSV = `{
+  "id": "CVE-2027-0001",
+  "summary": "vulnlib command injection; MinVersion is the safe setting",
+  "details": "The Run function does not escape input.",
+  "affected": [
+    {
+      "package": {"ecosystem": "Go", "name": "example.com/vulnlib"},
+      "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.2.0"}]}],
+      "ecosystem_specific": {"imports": [{"path": "example.com/vulnlib", "symbols": ["Run"]}]}
+    }
+  ],
+  "references": []
+}`
+
+const controlPlainOSV = `{
+  "id": "CVE-2027-0002",
+  "summary": "vulnlib command injection",
+  "details": "The Run function does not escape input.",
+  "affected": [
+    {
+      "package": {"ecosystem": "Go", "name": "example.com/vulnlib"},
+      "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.2.0"}]}],
+      "ecosystem_specific": {"imports": [{"path": "example.com/vulnlib", "symbols": ["Run"]}]}
+    }
+  ],
+  "references": []
+}`
+
+// controlHitFixtureRepo is leanTriageFixtureRepo plus a first-party
+// MinVersion occurrence, the advisory prose's control token.
+func controlHitFixtureRepo(t *testing.T) string {
+	t.Helper()
+	repo := leanTriageFixtureRepo(t)
+	writeLeanTriageFile(t, repo, "main.go", `package product
+
+import vulnlib "example.com/vulnlib"
+
+const MinVersion = "1.2"
+
+func ServeAgent() {
+	vulnlib.Run()
+}
+`)
+	return repo
+}
+
+// controlArgFixtureRepo has no control token in the advisory prose, but the
+// reaching call receives one argument from a proven first-party builder and
+// one from a config-tagged field.
+func controlArgFixtureRepo(t *testing.T) string {
+	t.Helper()
+	repo := leanTriageFixtureRepo(t)
+	writeLeanTriageFile(t, repo, "main.go", `package product
+
+import vulnlib "example.com/vulnlib"
+
+type version string
+
+type serverConfig struct {
+	MinVersion version `+"`yaml:\"min_version\"`"+`
+}
+
+func ServeAgent(cfg serverConfig) {
+	vulnlib.Run(buildConfig(), cfg.MinVersion)
+}
+
+func buildConfig() string {
+	return "x"
+}
+`)
+	return repo
+}
+
+// controlVulnerableFinal is an accepted vulnerable proposal: a first-party
+// occurrence of the advisory symbol plus the affected module version.
+func controlVulnerableFinal(occurrenceID, moduleID string) string {
+	return fmt.Sprintf(`{"final":{"category":"vulnerable","confidence":"high",`+
+		`"summary":"First-party code calls the affected vulnlib.Run.",`+
+		`"claims":[`+
+		`{"id":"c1","statement":"Run occurs in first-party code",`+
+		`"role":"decisive","check":"occurrence","subject":"Run",`+
+		`"scope":"first_party","observations":[%q]},`+
+		`{"id":"c2","statement":"vulnlib is pinned at an affected version",`+
+		`"role":"decisive","check":"module_version","subject":"example.com/vulnlib",`+
+		`"want":"v1.0.0","observations":[%q]}`+
+		`],"open_questions":[]}}`, occurrenceID, moduleID)
+}
+
+// controlCheckTurns returns the control-check user turns in one call's
+// transcript. The session repeats the transcript, so the last call shows every
+// turn the run sent.
+func controlCheckTurns(call triageScriptCall) []string {
+	var out []string
+	for _, m := range call.Messages {
+		if m.Role == "user" && strings.Contains(m.Content, `"control_check"`) {
+			out = append(out, m.Content)
+		}
+	}
+	return out
+}
+
+// singleControlCheck asserts exactly one control-check turn was sent and
+// decodes it.
+func singleControlCheck(t *testing.T, stub *scriptedTriageCompleter) (controlCheckEnvelope, string) {
+	t.Helper()
+	if len(stub.calls) == 0 {
+		t.Fatal("completer was never called")
+	}
+	turns := controlCheckTurns(stub.calls[len(stub.calls)-1])
+	if len(turns) != 1 {
+		t.Fatalf("control-check turns = %d, want exactly one", len(turns))
+	}
+	var envelope controlCheckEnvelope
+	if err := json.Unmarshal([]byte(turns[0]), &envelope); err != nil {
+		t.Fatalf("control-check turn is not JSON: %v\n%s", err, turns[0])
+	}
+	return envelope, turns[0]
+}
+
+func TestRunControlCheck(t *testing.T) {
+	t.Run("hit-only positive is challenged once and the question recorded", func(t *testing.T) {
+		repo := controlHitFixtureRepo(t)
+		client := leanAdvisoryServerFor(t, "CVE-2027-0001", controlHitOSV)
+		final := controlVulnerableFinal("obs-1", "obs-2")
+		stub := &scriptedTriageCompleter{replies: []Reply{
+			{Content: `{"tool":"search","args":{"subject":"Run","scope":"first_party"},"why":"locate the call"}`},
+			{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"},"why":"measure the version"}`},
+			{Content: final},
+			{Content: final},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2027-0001", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if d.Error != "" {
+			t.Fatalf("decision error = %q", d.Error)
+		}
+		if len(stub.calls) != 4 {
+			t.Fatalf("provider calls = %d, want 3 primary and 1 control-check", len(stub.calls))
+		}
+		if d.Usage.LLMCalls != 4 || d.Usage.ToolCalls != 2 {
+			t.Fatalf("usage = %+v, want 4 model calls and 2 tool calls", d.Usage)
+		}
+		if turns := controlCheckTurns(stub.calls[2]); len(turns) != 0 {
+			t.Fatalf("the accepted answer was challenged before it was published: %v", turns)
+		}
+		envelope, raw := singleControlCheck(t, stub)
+		if !strings.Contains(raw, `"hits":["MinVersion at main.go:5"]`) {
+			t.Fatalf("control-check hits are not the ordered measured witness:\n%s", raw)
+		}
+		if !strings.Contains(raw, `"args":[]`) {
+			t.Fatalf("a missing side must encode as [] not null:\n%s", raw)
+		}
+		if len(envelope.ControlCheck.Hits) != 1 || envelope.ControlCheck.Hits[0] != "MinVersion at main.go:5" {
+			t.Fatalf("hits = %v", envelope.ControlCheck.Hits)
+		}
+		if len(envelope.ControlCheck.Args) != 0 {
+			t.Fatalf("args = %v, want none", envelope.ControlCheck.Args)
+		}
+		const wantInstruction = "The advisory names MinVersion; first-party code sets or reads them at main.go:5, " +
+			"and the reaching call receives none from none. Before answering vulnerable, decide whether a control " +
+			"the product applies at that site, or the origin of that input, makes the vulnerability not " +
+			"exploitable; if so answer the matching requires_* or *_protected category and quote the " +
+			"construction or the configuration load. Reply with the complete final answer."
+		if envelope.ControlCheck.Instruction != wantInstruction {
+			t.Fatalf("control-check instruction = %q, want the spec text", envelope.ControlCheck.Instruction)
+		}
+		if d.Verdict != VerdictExploitable || d.Category != CategoryVulnerable || !d.Policy.Accepted {
+			t.Fatalf("verdict/category/policy = %s/%s/%+v, want the retained positive", d.Verdict, d.Category, d.Policy)
+		}
+		wantQuestion := "control candidates were not addressed: MinVersion at main.go:5"
+		if len(d.OpenQuestions) != 1 || d.OpenQuestions[0] != wantQuestion {
+			t.Fatalf("open questions = %v, want %q", d.OpenQuestions, wantQuestion)
+		}
+	})
+
+	t.Run("no signal means no continuation", func(t *testing.T) {
+		repo := leanTriageFixtureRepo(t)
+		_, client := leanAdvisoryServer(t)
+		final := controlVulnerableFinal("obs-1", "obs-2")
+		stub := &scriptedTriageCompleter{replies: []Reply{
+			{Content: `{"tool":"search","args":{"subject":"Run","scope":"first_party"}}`},
+			{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"}}`},
+			{Content: final},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if len(stub.calls) != 3 {
+			t.Fatalf("provider calls = %d, want no continuation", len(stub.calls))
+		}
+		if turns := controlCheckTurns(stub.calls[len(stub.calls)-1]); len(turns) != 0 {
+			t.Fatalf("a case without measures issued a control turn: %v", turns)
+		}
+		if len(d.OpenQuestions) != 0 {
+			t.Fatalf("open questions = %v, want none", d.OpenQuestions)
+		}
+		if !d.Policy.Accepted {
+			t.Fatalf("policy = %+v", d.Policy)
+		}
+	})
+
+	t.Run("argument-only signal carries the builder and configuration field", func(t *testing.T) {
+		repo := controlArgFixtureRepo(t)
+		client := leanAdvisoryServerFor(t, "CVE-2027-0002", controlPlainOSV)
+		final := controlVulnerableFinal("obs-1", "obs-2")
+		stub := &scriptedTriageCompleter{replies: []Reply{
+			{Content: `{"tool":"search","args":{"subject":"Run","scope":"first_party"}}`},
+			{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"}}`},
+			{Content: final},
+			{Content: final},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2027-0002", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if len(stub.calls) != 4 {
+			t.Fatalf("provider calls = %d, want 3 primary and 1 control-check", len(stub.calls))
+		}
+		envelope, raw := singleControlCheck(t, stub)
+		if !strings.Contains(raw, `"hits":[]`) {
+			t.Fatalf("a missing hit side must encode as []:\n%s", raw)
+		}
+		wantArgs := []string{
+			"arg 1: buildConfig() <- call first-party call buildConfig at main.go:15 (reaching call main.go:12)",
+			"arg 2: cfg.MinVersion <- field configuration field cfg.MinVersion (reaching call main.go:12)",
+		}
+		if !reflect.DeepEqual(envelope.ControlCheck.Args, wantArgs) {
+			t.Fatalf("args = %v, want %v", envelope.ControlCheck.Args, wantArgs)
+		}
+		for _, want := range []string{
+			"The advisory names none; first-party code sets or reads them at none, and the reaching call receives arg 1: buildConfig(), arg 2: cfg.MinVersion",
+			"from first-party call buildConfig at main.go:15 (reaching call main.go:12), configuration field cfg.MinVersion (reaching call main.go:12).",
+		} {
+			if !strings.Contains(envelope.ControlCheck.Instruction, want) {
+				t.Fatalf("instruction lacks %q: %s", want, envelope.ControlCheck.Instruction)
+			}
+		}
+		wantQuestion := "control candidates were not addressed: arg 1 at main.go:15, arg 2 at main.go:12"
+		if len(d.OpenQuestions) != 1 || d.OpenQuestions[0] != wantQuestion {
+			t.Fatalf("open questions = %v, want %q", d.OpenQuestions, wantQuestion)
+		}
+	})
+
+	t.Run("verified replacement replaces the positive", func(t *testing.T) {
+		repo := controlHitFixtureRepo(t)
+		client := leanAdvisoryServerFor(t, "CVE-2027-0001", controlHitOSV)
+		stub := &scriptedTriageCompleter{replies: []Reply{
+			{Content: `{"tool":"search","args":{"subject":"Run","scope":"first_party"}}`},
+			{Content: `{"tool":"read","args":{"path":"main.go","start":1,"end":20}}`},
+			{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"}}`},
+			{Content: controlVulnerableFinal("obs-1", "obs-3")},
+			{Content: `{"final":{"category":"requires_environment","confidence":"high",` +
+				`"summary":"The control is loaded from configuration; trust in that configuration is an assumption.",` +
+				`"claims":[` +
+				`{"id":"q1","statement":"MinVersion is set at the reaching site","role":"decisive",` +
+				`"check":"quote","subject":"main.go","quote":"vulnlib.Run()","observations":["obs-2"]},` +
+				`{"id":"c1","statement":"Run occurs in first-party code","role":"decisive",` +
+				`"check":"occurrence","subject":"Run","scope":"first_party","observations":["obs-1"]}` +
+				`],"open_questions":[]}}`},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2027-0001", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if len(stub.calls) != 5 {
+			t.Fatalf("provider calls = %d, want one control turn", len(stub.calls))
+		}
+		if d.Verdict != VerdictNotAffected || d.Category != CategoryRequiresEnvironment || !d.Policy.Accepted {
+			t.Fatalf("verdict/category/policy = %s/%s/%+v, want the replacement", d.Verdict, d.Category, d.Policy)
+		}
+		if len(d.OpenQuestions) != 0 {
+			t.Fatalf("a successful mitigation kept the control question: %v", d.OpenQuestions)
+		}
+		var quote *Claim
+		for i := range d.Claims {
+			if d.Claims[i].Check == CheckQuote {
+				quote = &d.Claims[i]
+			}
+		}
+		if quote == nil || quote.Status != StatusVerified || !quote.ControlOnPath {
+			t.Fatalf("control quote = %+v, want verified and on the reaching path", quote)
+		}
+	})
+
+	failedFinal := controlVulnerableFinal("obs-1", "obs-2")
+	primaryReplies := []Reply{
+		{Content: `{"tool":"search","args":{"subject":"Run","scope":"first_party"}}`},
+		{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"}}`},
+		{Content: failedFinal},
+	}
+	runControlFailure := func(t *testing.T, replies []Reply, errs []error, wantWarning string, wantCalls, wantTools int) *Decision {
+		t.Helper()
+		repo := controlHitFixtureRepo(t)
+		client := leanAdvisoryServerFor(t, "CVE-2027-0001", controlHitOSV)
+		stub := &scriptedTriageCompleter{replies: replies, errs: errs}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2027-0001", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if len(stub.calls) != wantCalls {
+			t.Fatalf("provider calls = %d, want %d", len(stub.calls), wantCalls)
+		}
+		if d.Usage.ToolCalls != wantTools {
+			t.Fatalf("tool calls = %d, want %d (the control turn executes no tool)", d.Usage.ToolCalls, wantTools)
+		}
+		if !strings.Contains(d.Warning, "control-check continuation failed") || !strings.Contains(d.Warning, wantWarning) {
+			t.Fatalf("warning = %q, want the control failure %q", d.Warning, wantWarning)
+		}
+		if d.Verdict != VerdictExploitable || d.Category != CategoryVulnerable || !d.Policy.Accepted {
+			t.Fatalf("the previous positive was not retained: %s/%s/%+v", d.Verdict, d.Category, d.Policy)
+		}
+		wantQuestion := "control candidates were not addressed: MinVersion at main.go:5"
+		if len(d.OpenQuestions) != 1 || d.OpenQuestions[0] != wantQuestion {
+			t.Fatalf("open questions = %v, want the unresolved candidates", d.OpenQuestions)
+		}
+		return d
+	}
+
+	t.Run("tool request in the control turn fails without executing it", func(t *testing.T) {
+		replies := append(append([]Reply(nil), primaryReplies...),
+			Reply{Content: `{"tool":"read","args":{"path":"main.go","start":1,"end":5}}`})
+		runControlFailure(t, replies, nil, "a final answer is required", 4, 2)
+	})
+
+	t.Run("invalid control reply keeps the prior answer", func(t *testing.T) {
+		replies := append(append([]Reply(nil), primaryReplies...), Reply{Content: "not a JSON object"})
+		runControlFailure(t, replies, nil, "final reply", 4, 2)
+	})
+
+	t.Run("provider failure keeps the prior answer", func(t *testing.T) {
+		replies := append(append([]Reply(nil), primaryReplies...), Reply{})
+		errs := []error{nil, nil, nil, fmt.Errorf("gateway down")}
+		runControlFailure(t, replies, errs, "gateway down", 4, 2)
+	})
+
+	t.Run("exhausted budget sends no turn", func(t *testing.T) {
+		repo := controlHitFixtureRepo(t)
+		client := leanAdvisoryServerFor(t, "CVE-2027-0001", controlHitOSV)
+		stub := &scriptedTriageCompleter{replies: append([]Reply(nil), primaryReplies...)}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2027-0001", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			MaxLLMCalls: 3,
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if len(stub.calls) != 3 {
+			t.Fatalf("provider calls = %d, want no call beyond the budget", len(stub.calls))
+		}
+		if turns := controlCheckTurns(stub.calls[len(stub.calls)-1]); len(turns) != 0 {
+			t.Fatalf("an unspendable turn entered the transcript: %v", turns)
+		}
+		if !strings.Contains(d.Warning, "control-check continuation failed") ||
+			!strings.Contains(d.Warning, "completion budget exhausted") {
+			t.Fatalf("warning = %q", d.Warning)
+		}
+		if d.Verdict != VerdictExploitable || !d.Policy.Accepted {
+			t.Fatalf("previous positive lost: %s/%+v", d.Verdict, d.Policy)
+		}
+		wantQuestion := "control candidates were not addressed: MinVersion at main.go:5"
+		if len(d.OpenQuestions) != 1 || d.OpenQuestions[0] != wantQuestion {
+			t.Fatalf("open questions = %v", d.OpenQuestions)
+		}
+	})
+
+	t.Run("valid replacement with a failed decisive claim is UNKNOWN", func(t *testing.T) {
+		replies := append(append([]Reply(nil), primaryReplies...), Reply{Content: `{"final":{"category":"vulnerable","confidence":"high",` +
+			`"summary":"The installed version is the fixed one.",` +
+			`"claims":[` +
+			`{"id":"c1","statement":"Run occurs in first-party code","role":"decisive",` +
+			`"check":"occurrence","subject":"Run","scope":"first_party","observations":["obs-1"]},` +
+			`{"id":"c2","statement":"vulnlib is pinned at the fixed version","role":"decisive",` +
+			`"check":"module_version","subject":"example.com/vulnlib","want":"v9.9.9","observations":["obs-2"]}` +
+			`],"open_questions":[]}}`})
+		repo := controlHitFixtureRepo(t)
+		client := leanAdvisoryServerFor(t, "CVE-2027-0001", controlHitOSV)
+		stub := &scriptedTriageCompleter{replies: replies}
+		d, err := Run(context.Background(), Config{
+			Case:        Case{CVE: "CVE-2027-0001", RepoPath: repo},
+			Completer:   stub,
+			HTTP:        client,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if len(stub.calls) != 4 {
+			t.Fatalf("provider calls = %d, want one control turn", len(stub.calls))
+		}
+		if d.Policy.Accepted || d.Verdict != VerdictUnknown {
+			t.Fatalf("a failed decisive claim did not veto the replacement: %s/%+v", d.Verdict, d.Policy)
+		}
+		if d.Category != CategoryVulnerable {
+			t.Fatalf("category = %s, want the model's replacement category preserved", d.Category)
+		}
+		var version *Claim
+		for i := range d.Claims {
+			if d.Claims[i].Check == CheckModuleVersion {
+				version = &d.Claims[i]
+			}
+		}
+		if version == nil || version.Status != StatusRefuted || version.Want != "v9.9.9" {
+			t.Fatalf("failed decisive claim = %+v, want it published as REFUTED", version)
+		}
+		if len(d.OpenQuestions) != 0 {
+			t.Fatalf("a rejected replacement kept the control question: %v", d.OpenQuestions)
+		}
+	})
+
+	t.Run("positive reached through the lazy continuation is challenged after it", func(t *testing.T) {
+		repo := controlHitFixtureRepo(t)
+		client := leanAdvisoryServerFor(t, "CVE-2027-0001", controlHitOSV)
+		bin, logPath := writeFakeGovulncheck(t, t.TempDir(), lazyGovulncheckSymbolStream)
+		uncertain := `{"final":{"category":"uncertain","confidence":"low","summary":"not decided yet",` +
+			`"claims":[{"id":"c1","statement":"explanation","role":"supporting","check":"other","subject":"none"}],` +
+			`"open_questions":[]}}`
+		vulnerable := controlVulnerableFinal("obs-1", "obs-2")
+		stub := &scriptedTriageCompleter{replies: []Reply{
+			{Content: `{"tool":"search","args":{"subject":"Run","scope":"first_party"}}`},
+			{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"}}`},
+			{Content: uncertain},
+			{Content: uncertain},
+			{Content: vulnerable},
+			{Content: vulnerable},
+		}}
+		d, err := Run(context.Background(), Config{
+			Case:      Case{CVE: "CVE-2027-0001", RepoPath: repo},
+			Completer: stub,
+			HTTP:      client,
+			CacheDir:  t.TempDir(),
+			Govulncheck: GovulncheckConfig{
+				Mode:    GovulncheckModeLazy,
+				Bin:     bin,
+				Timeout: time.Minute,
+			},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if len(stub.calls) != 6 {
+			t.Fatalf("provider calls = %d, want tools, commit, call-graph and the control turn", len(stub.calls))
+		}
+		if turns := controlCheckTurns(stub.calls[4]); len(turns) != 0 {
+			t.Fatalf("the control check preempted the call-graph turn: %v", turns)
+		}
+		singleControlCheck(t, stub)
+		if d.Verdict != VerdictExploitable || d.Category != CategoryVulnerable || !d.Policy.Accepted {
+			t.Fatalf("verdict/category/policy = %s/%s/%+v, want the lazy positive", d.Verdict, d.Category, d.Policy)
+		}
+		wantQuestion := "control candidates were not addressed: MinVersion at main.go:5"
+		if len(d.OpenQuestions) != 1 || d.OpenQuestions[0] != wantQuestion {
+			t.Fatalf("open questions = %v, want the unresolved candidates", d.OpenQuestions)
+		}
+		if n := fakeGovulncheckScanCount(t, logPath); n != 1 {
+			t.Fatalf("scans = %d, want exactly one", n)
+		}
+	})
+}
+
+// TestControlCheckFeedbackSignals pins what does and does not nominate the
+// one challenge: a plain parameter, an untagged field, an unknown, a literal,
+// a context or builder read and a zero-hit search never trigger alone.
+func TestControlCheckFeedbackSignals(t *testing.T) {
+	builder := &reachingDeclRef{path: "main.go", name: "build", declLine: 20, endLine: 22}
+	noSignal := []Observation{
+		{
+			ID: "pre-1", Kind: KindRead,
+			Args: map[string]any{"path": "main.go"},
+			readMeta: &reachingReadMeta{
+				callLine: 5,
+				args: []reachingArg{
+					{pos: 1, text: "x", kind: reachingArgUnknown, description: "parameter x", callLine: 5},
+					{pos: 2, text: "1", kind: reachingArgLiteral, description: "basic literal", callLine: 5},
+					{pos: 3, text: "cfg.Other", kind: reachingArgField, description: "field cfg.Other", callLine: 5},
+				},
+			},
+		},
+		{
+			ID: "pre-2", Kind: KindSearch,
+			Args:   map[string]any{"subject": "MinVersion", "scope": string(ScopeFirstParty)},
+			Result: "search MinVersion first_party\nexample.com/vulnlib: no hits\n",
+		},
+		{
+			ID: "pre-3", Kind: KindRead,
+			Args: map[string]any{"path": "main.go"},
+			readMeta: &reachingReadMeta{
+				built: true,
+				args:  []reachingArg{{pos: 1, text: "build()", kind: reachingArgCall, description: "first-party call build", builder: builder, callLine: 5}},
+			},
+		},
+		{
+			ID: "pre-4", Kind: KindRead,
+			Args: map[string]any{"path": "main.go"},
+			readMeta: &reachingReadMeta{
+				context: true,
+				args:    []reachingArg{{pos: 1, text: "cfg.TLS", kind: reachingArgField, description: "configuration field cfg.TLS", config: true, callLine: 5}},
+			},
+		},
+		{
+			ID: "obs-1", Kind: KindRead,
+			Args: map[string]any{"path": "main.go"},
+			readMeta: &reachingReadMeta{
+				args: []reachingArg{{pos: 1, text: "cfg.TLS", kind: reachingArgField, description: "configuration field cfg.TLS", config: true, callLine: 5}},
+			},
+		},
+	}
+	if feedback, ok := controlCheckFeedbackFor(nil, noSignal); ok {
+		t.Fatalf("a case without a measured signal nominated a challenge: %+v", feedback)
+	}
+
+	signal := append(append([]Observation(nil), noSignal...), Observation{
+		ID: "pre-5", Kind: KindRead,
+		Args: map[string]any{"path": "main.go"},
+		readMeta: &reachingReadMeta{
+			callLine: 5,
+			args:     []reachingArg{{pos: 1, text: "build()", kind: reachingArgCall, description: "first-party call build", builder: builder, callLine: 5}},
+		},
+	})
+	feedback, ok := controlCheckFeedbackFor(nil, signal)
+	if !ok {
+		t.Fatal("a proven first-party builder argument did not nominate a challenge")
+	}
+	if len(feedback.Hits) != 0 || len(feedback.Args) != 1 {
+		t.Fatalf("feedback = %+v, want one argument source and no hits", feedback)
+	}
+	raw, err := json.Marshal(controlCheckEnvelope{ControlCheck: feedback})
+	if err != nil {
+		t.Fatalf("marshal feedback: %v", err)
+	}
+	if !strings.Contains(string(raw), `"hits":[]`) || strings.Contains(string(raw), `"hits":null`) {
+		t.Fatalf("a missing hit side is not []: %s", raw)
+	}
+	if !strings.Contains(feedback.Instruction, "The advisory names none; first-party code sets or reads them at none, ") {
+		t.Fatalf("empty substitutions are not prose 'none': %s", feedback.Instruction)
+	}
+	if got := feedback.question(); !strings.Contains(got, "arg 1 at main.go:20") {
+		t.Fatalf("question = %q, want the builder declaration location", got)
+	}
 }

@@ -127,6 +127,11 @@ const (
 	// whose artifacts carry that generator's header, and whether those
 	// artifacts contain an emission only the installed generator produces.
 	KindGenerated ObservationKind = "generated"
+	// KindToolchain reads the snapshot's root go.mod: the go directive (a
+	// language minimum) and the toolchain directive when present. It is the
+	// measured version fact for a stdlib advisory entry; it invokes no
+	// toolchain.
+	KindToolchain ObservationKind = "toolchain"
 )
 
 // KindGovulncheck runs govulncheck over the snapshot once (raw stream cached,
@@ -169,6 +174,10 @@ type Observation struct {
 	Result string          `json:"result,omitempty"`
 	Hash   string          `json:"hash,omitempty"`
 	Error  string          `json:"error,omitempty"`
+	// readMeta is presentation-only context carried from the seed plan: the
+	// reaching call line, a context-only frame label and the traced argument
+	// headers. It never enters the canonical read bytes, Args or Hash.
+	readMeta *reachingReadMeta
 }
 
 // CheckKind is the machine-checkable predicate behind a claim.
@@ -281,11 +290,25 @@ type Claim struct {
 	// runtime-only: the final answer is decoded without it and VerifyClaims
 	// clears it before the binder runs.
 	Bound bool `json:"-"`
+	// Entry is the zero-based index of the normalized advisory Go entry whose
+	// package, import path or symbol the predicate matched at verification
+	// time; noAdvisoryEntry when none matched or the match was ambiguous. It
+	// is runtime-only: a model value is ignored and every verification clears
+	// it before measuring.
+	Entry int `json:"-"`
 	// GateVerified is the runtime's annotation that a requires_* quote matches
 	// the narrow literal-key opt-in gate rule. It is decision-neutral: the
 	// policy never reads it; the report shows it to the human. The verifier
 	// clears a decoded value before classification.
 	GateVerified bool `json:"gate_verified"`
+	// ControlOnPath is the runtime's annotation that a verified control quote
+	// lies inside a declaration on the measured reaching path: the reaching
+	// function, one of its proven caller frames, or a first-party function
+	// that builds one of its arguments. It is decision-neutral: the policy
+	// never reads it, and the verifier re-measures it on every replay. The
+	// false value is published so a reader can tell an off-path quote from a
+	// quote that was never classified.
+	ControlOnPath bool `json:"control_on_path"`
 	// prerequisiteFact marks an exact R1 token absence in a requires_* answer.
 	// It is a fact for the report, not a verdict basis, so the third-party
 	// guard must not refute it. Unexported and runtime-only.
@@ -295,6 +318,25 @@ type Claim struct {
 	// verifier derives it from the measured generator source, and the policy
 	// pairs the module_version claim with it.
 	generatedModules []string
+	// generatedPackages records the advisory generator package paths the
+	// generated-code measurement matched. The claim's Entry is derived from
+	// them. Unexported and runtime-only.
+	generatedPackages []string
+	// coverageModule records the module a fixed_code_present,
+	// release_code_matches or module-level govulncheck_unreachable claim
+	// measured; every advisory entry the module provides is covered by that
+	// comparison. Unexported and runtime-only.
+	coverageModule string
+	// graphAllEntries marks a govulncheck_unreachable claim whose complete
+	// scan proves every advisory entry outside the measured build graph.
+	// Unexported and runtime-only.
+	graphAllEntries bool
+	// boundEntry and boundEntrySet carry the declaration binder's measured
+	// owner into CheckClaim. The binder runs before the predicate; CheckClaim
+	// clears Entry for direct callers and only reuses an owner this replay
+	// actually measured. Unexported and runtime-only.
+	boundEntry    int
+	boundEntrySet bool
 }
 
 // Advisory is the normalized public vulnerability record. Only Go-ecosystem
@@ -395,6 +437,7 @@ type Module struct {
 type ModuleGraph struct {
 	MainPath  string   `json:"main_path,omitempty"`
 	GoVersion string   `json:"go_version,omitempty"`
+	Toolchain string   `json:"toolchain,omitempty"`
 	Modules   []Module `json:"modules"`
 	Source    string   `json:"source,omitempty"` // vendor|gomod
 	Vendored  bool     `json:"vendored,omitempty"`
@@ -525,21 +568,29 @@ type ModelInfo struct {
 }
 
 // FallbackResult records the second investigator's outcome when the primary
-// model abstained: the same deterministic policy judged it.
+// model abstained: the same deterministic policy judged it. Claims are that
+// investigator's own verified evidence; they keep a conflicting answer's proof
+// readable and never join Decision.Claims. RuntimeObservations resolves the
+// rt-* observations those claims cite.
 type FallbackResult struct {
-	Model    ModelInfo `json:"model"`
-	Category Category  `json:"category,omitempty"`
-	Accepted bool      `json:"accepted"`
-	Verdict  Verdict   `json:"verdict,omitempty"`
-	Reasons  []string  `json:"reasons,omitempty"`
-	Summary  string    `json:"summary,omitempty"`
-	Usage    Usage     `json:"usage,omitempty"`
-	Error    string    `json:"error,omitempty"`
+	Model               ModelInfo     `json:"model"`
+	Category            Category      `json:"category,omitempty"`
+	Accepted            bool          `json:"accepted"`
+	Verdict             Verdict       `json:"verdict,omitempty"`
+	Reasons             []string      `json:"reasons,omitempty"`
+	Summary             string        `json:"summary,omitempty"`
+	Claims              []Claim       `json:"claims,omitempty"`
+	RuntimeObservations []Observation `json:"runtime_observations,omitempty"`
+	Usage               Usage         `json:"usage,omitempty"`
+	Error               string        `json:"error,omitempty"`
 }
 
 // FallbackSpec names one second investigator: a model and its completer. When
 // the primary answer is UNKNOWN every spec runs in parallel under the same
-// policy; the first accepted result in list order decides.
+// policy. The first accepted result in configuration order decides unless
+// accepted results disagree on the verdict (EXPLOITABLE against NOT_AFFECTED);
+// a disagreement publishes no answer and is recorded as an open question.
+// Categories are not compared: two negative categories agree.
 type FallbackSpec struct {
 	Model     string
 	Completer Completer
@@ -601,7 +652,9 @@ type Config struct {
 	Log             func(format string, args ...any)
 	// Fallbacks are second investigators run in parallel only when the primary
 	// model's answer is UNKNOWN; each answer passes the same policy. The first
-	// accepted result in list order decides. Empty disables the mechanism.
+	// accepted result in configuration order decides, unless accepted results
+	// disagree on the verdict; a disagreement publishes no answer. Empty
+	// disables the mechanism.
 	Fallbacks []FallbackSpec
 	// Govulncheck configures the mandatory call-graph measurement.
 	Govulncheck GovulncheckConfig

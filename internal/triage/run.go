@@ -22,7 +22,7 @@ const defaultCaseTimeout = 10 * time.Minute
 const evidenceRepairInstruction = "The runtime re-ran your decisive claims. For each listed claim either " +
 	"(a) cite the observation named in \"cite\" when present — it already measured exactly this check — " +
 	"or run that exact measurement yourself (search/symbols with this subject and scope, modules with " +
-	"this module path, read of this file) and cite its id, or (b) drop the claim. A REFUTED claim means " +
+	"this module path, toolchain for a stdlib version, read of this file) and cite its id, or (b) drop the claim. A REFUTED claim means " +
 	"the runtime measured the opposite of the statement; correct the claim, and change the category only " +
 	"if that correction changes your conclusion. Then reply with the complete corrected final answer."
 
@@ -62,7 +62,10 @@ const commitInstruction = "Your summary states a conclusion but no decisive clai
 	"(cite the govulncheck observation); " +
 	"requires_configuration / requires_dependency / requires_environment — a verified quote of the blocking condition or control from a first-party file " +
 	"plus an occurrence or symbol_present of advisory code (or a transitive_import with its first-party occurrence). " +
-	"A refuted or unverified decisive claim vetoes the answer. Otherwise keep uncertain. Reply with the complete final answer."
+	"A refuted or unverified decisive claim vetoes the answer. " +
+	"Every vulnerable form must pair the module_version and the reachability of one advisory entry; code_not_present and code_not_reachable must close every advisory Go entry by its own claims. " +
+	"For a stdlib entry use subject stdlib and the toolchain observation; a go directive alone supports want not_affected only when it is at or above every fixed release. " +
+	"Otherwise keep uncertain. Reply with the complete final answer."
 
 // fallbackMinTime is how much of the case deadline must remain before the
 // second investigator runs.
@@ -249,10 +252,17 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		time.Until(deadlineOf(runCtx)) >= govulncheckMinTimeout {
 		applyLazyGovulncheck(runCtx, cfg, &env, adv, res, &pre, &answer, d)
 	}
+	// An accepted positive gets at most one control-check continuation after
+	// the lazy scan and any call-graph turn have settled which primary answer
+	// survived. The release closure judges the replacement afterwards.
+	controlQuestion := applyControlCheck(runCtx, cfg, env, adv, res, pre, &answer, d)
 	// The runtime closes a complete release proof at the publication
 	// boundary: after every primary, repair, call-graph and fallback
 	// verification, and before the verdict or a fallback is considered.
 	applyReleaseClosure(runCtx, env, adv, res.Observations, &answer)
+	if controlQuestion != "" && answer.Policy.Accepted && answer.Category == CategoryVulnerable {
+		answer.OpenQuestions = appendOpenQuestion(answer.OpenQuestions, controlQuestion)
+	}
 	d.setAnswer(answer)
 	d.Usage = res.Usage
 	d.Model.Requested = firstNonEmpty(res.Model.Requested, d.Model.Requested)
@@ -437,6 +447,70 @@ func applyLazyGovulncheck(ctx context.Context, cfg Config, env *Env, adv *Adviso
 	*answer = replacement
 }
 
+// applyControlCheck challenges an accepted positive once when the pre-measured
+// seeds carry a control signal: a first-party control-search hit or a reaching
+// call argument supplied by a proven first-party builder or a measured
+// configuration field. Exactly one single-reply continuation is issued; the
+// reply is verified like any final answer and a failed turn keeps the previous
+// answer with a warning. The returned question names the unresolved candidates
+// while an accepted vulnerable answer still stands after the continuation; the
+// caller repeats it only after the release closure has judged the replacement.
+func applyControlCheck(ctx context.Context, cfg Config, env Env, adv *Advisory, res *sessionResult, seed []Observation, answer *verifiedAnswer, d *Decision) string {
+	if res == nil || answer == nil || d == nil || res.Final == nil {
+		return ""
+	}
+	if !answer.Policy.Accepted || answer.Category != CategoryVulnerable {
+		return ""
+	}
+	feedback, ok := controlCheckFeedbackFor(adv, seed)
+	if !ok {
+		return ""
+	}
+	question := feedback.question()
+	raw, err := json.Marshal(controlCheckEnvelope{ControlCheck: feedback})
+	if err != nil {
+		d.Warning = appendDecisionError(d.Warning, "control-check continuation failed: feedback could not be rendered")
+		return question
+	}
+	controlStarted := time.Now()
+	defer func() {
+		// The control turn is a model call, never part of the scan.
+		d.Timing.ModelMS += time.Since(controlStarted).Milliseconds()
+	}()
+	if err := ctx.Err(); err != nil {
+		d.Warning = appendDecisionError(d.Warning, "control-check continuation failed: "+err.Error())
+		return question
+	}
+	logf(cfg, "triage: control check: %d hit(s), %d argument source(s)",
+		len(feedback.Hits), len(feedback.Args))
+	previousFinal := res.Final
+	if err := res.ContinueFinalOnce(ctx, string(raw)); err != nil {
+		d.Warning = appendDecisionError(d.Warning, "control-check continuation failed: "+err.Error())
+		logf(cfg, "triage: control-check continuation failed, keeping the previous answer: %v", err)
+		return question
+	}
+	if err := ctx.Err(); err != nil {
+		d.Warning = appendDecisionError(d.Warning, "control-check continuation failed: "+err.Error())
+		return question
+	}
+	if res.Final == nil || res.Final == previousFinal {
+		d.Warning = appendDecisionError(d.Warning, "control-check continuation failed: session finished without a new final answer")
+		return question
+	}
+	replacement := verifyAnswer(ctx, env, adv, res.Final, res.Observations)
+	if err := ctx.Err(); err != nil {
+		d.Warning = appendDecisionError(d.Warning, "control-check continuation failed: "+err.Error())
+		return question
+	}
+	// A valid but policy-rejected replacement travels the ordinary UNKNOWN
+	// path: its failed decisive claim stays visible instead of being discarded.
+	*answer = replacement
+	if !answer.Policy.Accepted || answer.Category != CategoryVulnerable {
+		return ""
+	}
+	return question
+}
+
 // settleDeadline applies a case deadline that passed while the answer was
 // judged. An accepted answer is published and the overrun recorded as a
 // warning; it returns true when no accepted answer existed and the verdict
@@ -510,6 +584,9 @@ func verifyAnswer(ctx context.Context, env Env, adv *Advisory, final *finalAnswe
 	claims := verifyClaimsForCategory(ctx, env, category, final.Claims, obs)
 	claims = appendSynthesizedTransitiveClaims(ctx, env, adv, claims, obs)
 	claims = appendSynthesizedGovulncheckClaims(ctx, env, adv, claims, obs)
+	// The wrapper-use half of the transitive form inherits its entry only
+	// after every explicit and synthesized edge is available.
+	bindTransitiveUseEntries(claims)
 	return verifiedAnswer{
 		Category:      category,
 		Confidence:    strings.TrimSpace(final.Confidence),
@@ -524,7 +601,7 @@ func verifyAnswer(ctx context.Context, env Env, adv *Advisory, final *finalAnswe
 // own verification. It never overrides a failed decisive claim, a verified
 // reachable trace or a technical failure with no verified answer, and it
 // replaces the model's category (including an accepted positive) only when
-// every advisory module is covered by a nonempty, fully verified proof. A
+// every advisory entry is covered by a nonempty, fully verified proof. A
 // partial proof decides nothing and is recorded as one open question.
 func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[string]Observation, answer *verifiedAnswer) {
 	if answer == nil || ctx.Err() != nil || adv == nil || env.Graph == nil || obs == nil {
@@ -560,11 +637,7 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 			return
 		}
 	}
-	modules := make([]string, 0, len(requirements))
-	for module := range requirements {
-		modules = append(modules, module)
-	}
-	sort.Strings(modules)
+	keys := sortedReleaseKeys(requirements)
 
 	// Synthesize only the requirements the model's eligible verified evidence
 	// does not already meet. The eligible set is exactly what decide evaluates:
@@ -573,8 +646,8 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 	// is; the runtime does not promote it just to obtain an unsuffixed basis.
 	eligibleAnswer := dropUnstructuredPrerequisiteClaims(answer.Claims, adv)
 	var candidates []Claim
-	for _, module := range modules {
-		for _, req := range releaseRequiredProof(requirements[module], module, eligibleAnswer, env.Graph) {
+	for _, key := range keys {
+		for _, req := range releaseRequiredProof(requirements[key], key, eligibleAnswer, env.Graph) {
 			if releaseRequirementMet(req, eligibleAnswer, env.Graph) {
 				continue
 			}
@@ -596,30 +669,33 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 	}
 	evidence := append([]Claim(nil), answer.Claims...)
 	if len(candidates) > 0 {
-		verifiedCandidates := verifyClaimsForCategory(ctx, env, CategoryCodeNotPresent, candidates, obs)
-		if ctx.Err() != nil {
-			return
-		}
-		for _, c := range verifiedCandidates {
-			if c.Status != StatusVerified {
+		// Each synthesized claim is verified at its own entry: a shared
+		// measurement supports several entries only through separate,
+		// entry-scoped claims with distinct ids.
+		for _, candidate := range candidates {
+			verified := verifyClaimsAtEntry(ctx, env, []Claim{candidate}, obs, candidate.Entry)
+			if ctx.Err() != nil {
+				return
+			}
+			if len(verified) != 1 || verified[0].Status != StatusVerified {
 				continue
 			}
-			if claimDuplicate(c, dropUnstructuredPrerequisiteClaims(evidence, adv)) {
+			if claimDuplicate(verified[0], dropUnstructuredPrerequisiteClaims(evidence, adv)) {
 				continue
 			}
-			evidence = append(evidence, c)
+			evidence = append(evidence, verified[0])
 		}
 	}
 	// Coverage is computed even with no candidates: an uncertain answer may
-	// already carry the complete proof, and an already-covered module beside
+	// already carry the complete proof, and an already-covered entry beside
 	// an unresolved obligation still needs the partial-coverage question. The
 	// claim set is exactly the one decide evaluates.
 	coverageEvidence := dropUnstructuredPrerequisiteClaims(evidence, adv)
 	covered, uncovered := releaseProofCoverage(requirements, coverageEvidence, env.Graph)
 	if len(covered) == 0 {
-		// A module with no requirements has no release proof to attempt:
-		// affected, replaced, unresolved or unclassifiable modules never
-		// reach the closure. Only a module whose release is outside its
+		// An entry with no requirements has no release proof to attempt:
+		// affected, replaced, unresolved or unclassifiable entries never
+		// reach the closure. Only an entry whose release is outside its
 		// ranges and whose code proof can be formed makes it an attempt.
 		attempted := false
 		for _, required := range requirements {
@@ -631,11 +707,11 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 		if !attempted {
 			return
 		}
-		// The closure was attempted and no module qualified. Name the first
-		// unmet requirement per module so a human sees why the fixed release
+		// The closure was attempted and no entry qualified. Name the first
+		// unmet requirement per entry so a human sees why the fixed release
 		// did not close the case; the model's outcome stands.
 		answer.OpenQuestions = appendOpenQuestion(answer.OpenQuestions,
-			"release closure incomplete: no advisory module qualified: "+
+			"release closure incomplete: no advisory entry qualified: "+
 				strings.Join(releaseUnmetReasons(requirements, coverageEvidence, env.Graph), "; "))
 		return
 	}
@@ -645,7 +721,7 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 		}
 		answer.OpenQuestions = appendOpenQuestion(answer.OpenQuestions,
 			"release closure incomplete: the installed release of "+
-				strings.Join(uncovered, ", ")+" is not proven outside the advisory's affected ranges")
+				strings.Join(releaseKeyLabels(uncovered, requirements), ", ")+" is not proven outside the advisory's affected ranges")
 		return
 	}
 	if ctx.Err() != nil {
@@ -662,35 +738,100 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 	answer.Claims = evidence
 	answer.Policy = policy
 	answer.RuntimeObservations = citedRuntimeObservations(obs, evidence)
-	answer.Summary = "[runtime] every advisory module is installed at an unreplaced release " +
-		"outside the advisory's affected ranges (" + strings.Join(covered, ", ") +
-		") and the advisory code is absent from first-party code or, on a vendored snapshot, byte-identical to the published release"
+	answer.Summary = "[runtime] " + releaseClosureSummary(covered, requirements)
 }
 
-// releaseUnmetReasons names, per module, the first requirement the evidence
-// did not meet. A module whose requirements could not be formed (unresolved
-// advisory path, replaced module, release not outside every affected range)
-// names the release itself as unproven. Modules are listed in stable order.
-func releaseUnmetReasons(requirements map[string][]Claim, claims []Claim, graph *ModuleGraph) []string {
-	modules := make([]string, 0, len(requirements))
-	for module := range requirements {
-		modules = append(modules, module)
+// releaseKeyLabel names one obligation in a reason. A single-entry module
+// keeps its module name; a module shared by several entries is disambiguated
+// by the entry number. The standard library is named as such.
+func releaseKeyLabel(key releaseKey, requirements map[releaseKey][]Claim) string {
+	if key.module == stdlibPackage {
+		return "the standard library (entry " + itoa(key.entry) + ")"
+	}
+	sameModule := 0
+	for other := range requirements {
+		if other.module == key.module {
+			sameModule++
+		}
+	}
+	if sameModule <= 1 {
+		return key.module
+	}
+	return key.module + " (entry " + itoa(key.entry) + ")"
+}
+
+// releaseKeyLabels renders keys in stable order for a reason.
+func releaseKeyLabels(keys []releaseKey, requirements map[releaseKey][]Claim) []string {
+	out := make([]string, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, releaseKeyLabel(key, requirements))
+	}
+	return out
+}
+
+// releaseClosureSummary states what the runtime measured without claiming an
+// installed patch release when the proof rests on the language minimum.
+func releaseClosureSummary(covered []releaseKey, requirements map[releaseKey][]Claim) string {
+	var modules, stdlib []string
+	seenModule := map[string]bool{}
+	minimumOnly := false
+	for _, key := range covered {
+		if key.module == stdlibPackage {
+			stdlib = append(stdlib, releaseKeyLabel(key, requirements))
+			for _, req := range requirements[key] {
+				if req.Check == CheckModuleVersion && normalizeSubject(req.Subject) == stdlibPackage &&
+					strings.EqualFold(strings.TrimSpace(req.Want), string(VersionNotAffected)) {
+					minimumOnly = true
+				}
+			}
+			continue
+		}
+		if !seenModule[key.module] {
+			seenModule[key.module] = true
+			modules = append(modules, key.module)
+		}
 	}
 	sort.Strings(modules)
+	parts := make([]string, 0, 2)
+	if len(modules) > 0 {
+		parts = append(parts, "every advisory module is installed at an unreplaced release outside the advisory's affected ranges ("+
+			strings.Join(modules, ", ")+") and the advisory code is absent from first-party code or, on a vendored snapshot, byte-identical to the published release")
+	}
+	if len(stdlib) > 0 {
+		if minimumOnly {
+			parts = append(parts, "the snapshot's go directive is at or above every fixed release of "+strings.Join(stdlib, ", ")+" and the listed standard-library code is absent from first-party code")
+		} else {
+			parts = append(parts, "the measured toolchain places "+strings.Join(stdlib, ", ")+" outside the advisory's affected ranges and the listed standard-library code is absent from first-party code")
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+// releaseUnmetReasons names, per entry, the first requirement the evidence
+// did not meet. An entry whose requirements could not be formed (unresolved
+// advisory path, replaced module, release not outside every affected range)
+// names the release itself as unproven. Entries are listed in stable order.
+func releaseUnmetReasons(requirements map[releaseKey][]Claim, claims []Claim, graph *ModuleGraph) []string {
 	var reasons []string
-	for _, module := range modules {
-		required := releaseRequiredProof(requirements[module], module, claims, graph)
+	for _, key := range sortedReleaseKeys(requirements) {
+		label := releaseKeyLabel(key, requirements)
+		required := releaseRequiredProof(requirements[key], key, claims, graph)
 		if graph == nil || len(required) == 0 ||
-			strings.TrimSpace(graph.Replacements[module]) != "" {
+			(key.module != stdlibPackage && strings.TrimSpace(graph.Replacements[key.module]) != "") {
+			if key.module == stdlibPackage {
+				reasons = append(reasons, fmt.Sprintf(
+					"%s: the measured toolchain is not proven outside the advisory's affected ranges", label))
+				continue
+			}
 			reasons = append(reasons, fmt.Sprintf(
-				"%s: the installed release is not proven outside the advisory's affected ranges", module))
+				"%s: the installed release is not proven outside the advisory's affected ranges", label))
 			continue
 		}
 		for _, req := range required {
 			if releaseRequirementMet(req, claims, graph) {
 				continue
 			}
-			reasons = append(reasons, releaseRequirementFailure(module, req))
+			reasons = append(reasons, releaseRequirementFailure(label, req))
 			break
 		}
 	}
@@ -702,6 +843,12 @@ func releaseRequirementFailure(module string, req Claim) string {
 	subject := normalizeSubject(req.Subject)
 	switch req.Check {
 	case CheckModuleVersion:
+		if normalizeSubject(req.Subject) == stdlibPackage {
+			if strings.EqualFold(strings.TrimSpace(req.Want), string(VersionNotAffected)) {
+				return fmt.Sprintf("%s: the go directive does not clear every fixed release", module)
+			}
+			return fmt.Sprintf("%s: the measured toolchain at %s is not verified", module, strings.TrimSpace(req.Want))
+		}
 		return fmt.Sprintf("%s: module_version at %s is not verified", module, strings.TrimSpace(req.Want))
 	case CheckReleaseCodeMatches:
 		return fmt.Sprintf("%s: release_code_matches is not verified", module)
@@ -789,6 +936,9 @@ func releaseObservation(c Claim) (ObservationKind, map[string]any, bool) {
 	}
 	switch c.Check {
 	case CheckModuleVersion:
+		if subject == stdlibPackage {
+			return KindToolchain, map[string]any{}, true
+		}
 		return KindModules, map[string]any{"path": subject}, true
 	case CheckReleaseCodeMatches:
 		return KindReleaseCheck, map[string]any{"module": subject}, true
@@ -806,6 +956,12 @@ func releaseRequirementStatement(c Claim) string {
 	subject := strings.TrimSpace(c.Subject)
 	switch c.Check {
 	case CheckModuleVersion:
+		if subject == stdlibPackage {
+			if strings.EqualFold(strings.TrimSpace(c.Want), string(VersionNotAffected)) {
+				return "the measured Go toolchain places the standard library outside the advisory's affected ranges"
+			}
+			return fmt.Sprintf("the measured Go toolchain is %s, outside the advisory's affected ranges", strings.TrimSpace(c.Want))
+		}
 		return fmt.Sprintf("%s is installed at %s, outside the advisory's affected ranges", subject, strings.TrimSpace(c.Want))
 	case CheckReleaseCodeMatches:
 		return fmt.Sprintf("the vendored %s source is byte-identical to the published release", subject)
@@ -863,6 +1019,8 @@ func claimDuplicate(c Claim, claims []Claim) bool {
 		if other.Check != c.Check ||
 			strings.TrimSpace(other.Subject) != strings.TrimSpace(c.Subject) ||
 			other.Scope != c.Scope ||
+			other.Entry != c.Entry ||
+			strings.TrimSpace(other.coverageModule) != strings.TrimSpace(c.coverageModule) ||
 			!versionEqual(other.Want, c.Want) ||
 			other.Quote != c.Quote {
 			continue
@@ -1067,16 +1225,17 @@ func hasFailedDecisive(claims []Claim) bool {
 }
 
 // fallbackOutcome is one second investigator's result plus the verified
-// answer the decision needs when that result is the first accepted one.
+// answer the decision publishes when that result wins.
 type fallbackOutcome struct {
 	result FallbackResult
 	answer verifiedAnswer
 }
 
 // runFallbackInvestigators runs every configured second investigator in
-// parallel on the primary's abstention, records each outcome in list order and
-// publishes the first accepted answer. Usage is added for every investigator;
-// a per-investigator failure is recorded and never fails the run.
+// parallel on the primary's abstention, records each outcome in configuration
+// order and publishes an accepted answer only when the accepted verdicts
+// agree. Usage is added for every investigator; a per-investigator failure is
+// recorded and never fails the run.
 func runFallbackInvestigators(ctx context.Context, cfg Config, env Env, adv *Advisory, g *ModuleGraph, seed []Observation, d *Decision) {
 	outcomes := make([]fallbackOutcome, len(cfg.Fallbacks))
 	for i, spec := range cfg.Fallbacks {
@@ -1106,26 +1265,81 @@ func runFallbackInvestigators(ctx context.Context, cfg Config, env Env, adv *Adv
 		d.Fallbacks = append(d.Fallbacks, outcomes[i].result)
 		addUsage(&d.Usage, outcomes[i].result.Usage)
 	}
-	for i := range outcomes {
-		out := outcomes[i]
-		if !out.result.Accepted {
-			continue
-		}
-		model := firstNonEmpty(out.result.Model.Requested, cfg.Fallbacks[i].Model, "unknown")
-		d.setAnswer(out.answer)
-		if strings.HasPrefix(out.answer.Summary, "[runtime] ") {
-			// A runtime decision keeps its marker; the fallback identity is
-			// recorded in d.Model and d.Fallbacks.
-			d.Summary = out.answer.Summary
-		} else {
-			d.Summary = "[fallback " + model + "] " + out.answer.Summary
-		}
-		d.Model = out.result.Model
-		d.Verdict = out.result.Verdict
-		logf(cfg, "triage: fallback %s decided %s", model, out.result.Category)
+	accepted := fallbackAcceptedIndices(d.Fallbacks)
+	if len(accepted) == 0 {
+		logf(cfg, "triage: none of %d fallbacks decided", len(outcomes))
 		return
 	}
-	logf(cfg, "triage: none of %d fallbacks decided", len(outcomes))
+	if fallbackConflict(d.Fallbacks) {
+		// Accepted investigators with opposite verdicts decide nothing. The
+		// primary's unaccepted answer, evidence and model stay published; each
+		// investigator's own proof stays in its FallbackResult.
+		d.Verdict = VerdictUnknown
+		d.OpenQuestions = appendOpenQuestion(d.OpenQuestions, fallbackConflictQuestion(d.Fallbacks))
+		logf(cfg, "triage: %d accepted fallbacks disagree; publishing UNKNOWN", len(accepted))
+		return
+	}
+	i := accepted[0]
+	out := outcomes[i]
+	model := firstNonEmpty(out.result.Model.Requested, cfg.Fallbacks[i].Model, "unknown")
+	d.setAnswer(out.answer)
+	if strings.HasPrefix(out.answer.Summary, "[runtime] ") {
+		// A runtime decision keeps its marker; the fallback identity is
+		// recorded in d.Model and d.Fallbacks.
+		d.Summary = out.answer.Summary
+	} else {
+		d.Summary = "[fallback " + model + "] " + out.answer.Summary
+	}
+	d.Model = out.result.Model
+	d.Verdict = out.result.Verdict
+	logf(cfg, "triage: fallback %s decided %s", model, out.result.Category)
+}
+
+// fallbackAcceptedIndices lists the accepted investigators in configuration
+// order.
+func fallbackAcceptedIndices(fallbacks []FallbackResult) []int {
+	var accepted []int
+	for i, fb := range fallbacks {
+		if fb.Accepted {
+			accepted = append(accepted, i)
+		}
+	}
+	return accepted
+}
+
+// fallbackConflict reports whether accepted investigators published different
+// verdicts. Categories are not compared: requires_configuration and
+// code_not_reachable are both NOT_AFFECTED and agree.
+func fallbackConflict(fallbacks []FallbackResult) bool {
+	first := -1
+	for i, fb := range fallbacks {
+		if !fb.Accepted {
+			continue
+		}
+		if first < 0 {
+			first = i
+			continue
+		}
+		if fb.Verdict != fallbacks[first].Verdict {
+			return true
+		}
+	}
+	return false
+}
+
+// fallbackConflictQuestion names every accepted investigator in configuration
+// order. The zero-based position keeps investigators with the same model name
+// distinguishable.
+func fallbackConflictQuestion(fallbacks []FallbackResult) string {
+	parts := make([]string, 0, len(fallbacks))
+	for i, fb := range fallbacks {
+		if !fb.Accepted {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%d:%s (%s)",
+			i, firstNonEmpty(fb.Model.Requested, "unknown"), fb.Category))
+	}
+	return "accepted fallback investigators disagree: " + strings.Join(parts, ", ")
 }
 
 // investigateFallback runs one second investigator through the same session,
@@ -1173,6 +1387,12 @@ func investigateFallback(ctx context.Context, cfg Config, env Env, adv *Advisory
 	if answer.Policy.Accepted {
 		out.result.Verdict = answer.Category.Verdict()
 	}
+	// The evidence is captured after this investigator's release closure and
+	// deadline handling. It stays local to the result: a conflicting answer is
+	// never merged into the published decision's claims, and its rt-*
+	// citations stay resolvable from the report.
+	out.result.Claims = answer.Claims
+	out.result.RuntimeObservations = citedRuntimeObservations(res.Observations, answer.Claims)
 	logf(cfg, "triage: fallback %d (%s) verdict=%s category=%s accepted=%t",
 		index, spec.Model, out.result.Verdict, out.result.Category, out.result.Accepted)
 	return out

@@ -1871,6 +1871,9 @@ func checkGovulncheckFinding(ctx context.Context, env Env, c *Claim) (VerifyStat
 		findings := govulncheckAdvisoryFindings(scan, subject, false)
 		symbols := govulncheckFindingsAtLevel(findings, govulncheckLevelSymbol)
 		if firstParty := govulncheckFirstPartyFinding(symbols); firstParty != nil {
+			if !stampGovulncheckFinding(env, c, *firstParty) {
+				return StatusUnverified, entryVerificationReason(env)
+			}
 			return StatusVerified, govulncheckReachableReason(subject, *firstParty)
 		}
 		if len(symbols) > 0 {
@@ -1901,6 +1904,7 @@ func checkGovulncheckFinding(ctx context.Context, env Env, c *Claim) (VerifyStat
 				return StatusUnverified, govulncheckGeneratorReason
 			}
 			if module, pkg, ok := govulncheckAbsentAdvisoryModule(env); ok {
+				stampAllAdvisoryEntries(env, c)
 				if module != "" {
 					return StatusVerified, fmt.Sprintf("govulncheck's build graph does not contain module %s", module)
 				}
@@ -1913,6 +1917,11 @@ func checkGovulncheckFinding(ctx context.Context, env Env, c *Claim) (VerifyStat
 		}
 		level := govulncheckBestLevel(findings)
 		if level == govulncheckLevelModule || level == govulncheckLevelPackage {
+			if finding := govulncheckFirstFindingAtLevel(findings, level); finding != nil {
+				if !stampGovulncheckFinding(env, c, *finding) {
+					return StatusUnverified, entryVerificationReason(env)
+				}
+			}
 			return StatusVerified, fmt.Sprintf(
 				"govulncheck scanned the module of %s and found no symbol-level call path (level=%s)", subject, level)
 		}
@@ -2007,6 +2016,71 @@ func govulncheckAdvisoryID(adv *Advisory, subject string) bool {
 		}
 	}
 	return false
+}
+
+// stampGovulncheckFinding records the advisory entry of the finding's
+// vulnerable frame. A package-level frame names one package; a module-level
+// frame without a package covers every entry that module provides. The
+// record's OSV id is never used as the owner: two entries may share a CVE.
+func stampGovulncheckFinding(env Env, c *Claim, finding GovulncheckFinding) bool {
+	module := govulncheckTraceModule(finding.Trace)
+	pkg := govulncheckTracePackage(finding.Trace)
+	if pkg != "" {
+		owners := advisoryEntriesForImportPath(env.Advisory, pkg)
+		if len(owners) == 0 && module != "" {
+			owners = advisoryEntriesForModule(env.Advisory, moduleGraphForEnv(env), module)
+		}
+		return stampEntry(env, c, owners)
+	}
+	if module == "" {
+		return true
+	}
+	return stampGovulncheckModule(env, c, module)
+}
+
+// stampGovulncheckModule records a module-level negative. Every advisory entry
+// the module provides is covered; the module is kept on the claim so the
+// policy can apply the coverage to each entry.
+func stampGovulncheckModule(env Env, c *Claim, module string) bool {
+	owners := advisoryEntriesForModule(env.Advisory, moduleGraphForEnv(env), module)
+	if !stampEntry(env, c, owners) {
+		return false
+	}
+	c.coverageModule = module
+	return true
+}
+
+// stampAllAdvisoryEntries records the complete outside-build-graph proof: it
+// covers every advisory entry, so a scoped verification may stamp its target
+// and an unscoped one keeps no single index.
+func stampAllAdvisoryEntries(env Env, c *Claim) {
+	c.graphAllEntries = true
+	if env.entryScoped {
+		c.Entry = env.entryTarget
+		return
+	}
+	c.Entry = noAdvisoryEntry
+}
+
+// moduleGraphForEnv returns the run's measured graph, loading it only for
+// direct callers that did not pre-load one.
+func moduleGraphForEnv(env Env) *ModuleGraph {
+	if env.Graph != nil {
+		return env.Graph
+	}
+	graph, _ := LoadModuleGraph(env.Repo)
+	return graph
+}
+
+// govulncheckFirstFindingAtLevel returns the first finding at one level in the
+// already sorted finding list.
+func govulncheckFirstFindingAtLevel(findings []GovulncheckFinding, level string) *GovulncheckFinding {
+	for i := range findings {
+		if findings[i].Level == level {
+			return &findings[i]
+		}
+	}
+	return nil
 }
 
 func govulncheckFindingsAtLevel(findings []GovulncheckFinding, level string) []GovulncheckFinding {

@@ -26,6 +26,12 @@ const (
 	preMeasureMaxCallerDepth = 2
 	// preMeasureMaxReachingReads bounds the seeded reaching-site reads.
 	preMeasureMaxReachingReads = 6
+	// preMeasureMaxControlTokens bounds the prose control identifiers seeded
+	// as first-party searches.
+	preMeasureMaxControlTokens = 6
+	// preMeasureMaxBuilderReads bounds the argument-builder declaration reads
+	// inside the reaching-site budget.
+	preMeasureMaxBuilderReads = 4
 	// reachingReadLookback is how far above the first qualifying call a
 	// reaching-site read starts.
 	reachingReadLookback = 25
@@ -68,6 +74,10 @@ type reachingSite struct {
 	// empty on a reaching function itself and on a synthetic site, which the
 	// read selector never filters.
 	roots []string
+	// args holds the traced arguments of every reaching call in this
+	// function, in call source order. It is populated for reaching functions
+	// only; a caller frame carries none.
+	args []reachingArg
 }
 
 // advisoryPrerequisiteTokens extracts the backticked prerequisites of the
@@ -138,6 +148,212 @@ func prerequisiteToken(token string, excluded map[string]bool) bool {
 		}
 	}
 	return dotted
+}
+
+// advisoryControlTokens extracts the Go-looking identifiers the advisory's
+// prose names as controls: tokens of letters, digits, '_' and internal dots
+// that either carry a dot between identifier characters (tls.Config,
+// tls.VersionTLS12) or two uppercase humps (MinVersion, GetBool). Backtick
+// spans, advisory ids, advisory package paths, import paths and symbols are
+// not control tokens: the prerequisite seeds already measure them. Summary is
+// scanned before Details; the order of appearance is preserved, duplicates
+// are dropped and at most preMeasureMaxControlTokens tokens are kept.
+func advisoryControlTokens(adv *Advisory) []string {
+	if adv == nil {
+		return nil
+	}
+	excluded := advisoryControlExclusions(adv)
+	out := make([]string, 0, preMeasureMaxControlTokens)
+	seen := map[string]bool{}
+	for _, text := range []string{adv.Summary, adv.Details} {
+		for _, token := range advisoryProseTokens(text) {
+			if seen[token] || excluded[token] || !controlToken(token) {
+				continue
+			}
+			seen[token] = true
+			out = append(out, token)
+			if len(out) == preMeasureMaxControlTokens {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+// advisoryControlExclusions is the set of advisory-owned spellings a prose
+// token may not repeat: package paths, import paths, symbols and their
+// searched spellings, the package basename and the advisory ids.
+func advisoryControlExclusions(adv *Advisory) map[string]bool {
+	excluded := advisoryPackagePaths(adv)
+	for _, p := range adv.GoPackages() {
+		for _, sym := range p.Symbols {
+			sym = strings.TrimSpace(sym)
+			if sym == "" {
+				continue
+			}
+			excluded[sym] = true
+			excluded[lastSegment(sym, ".")] = true
+		}
+		paths := append([]string{p.Package}, p.ImportPaths...)
+		for _, path := range paths {
+			path = strings.TrimSpace(path)
+			if path == "" || !strings.Contains(path, "/") {
+				continue
+			}
+			// The package basename is the advisory's own package too; a
+			// prose mention of it must not become a control search.
+			excluded[lastSegment(path, "/")] = true
+		}
+	}
+	if adv.ID != "" {
+		excluded[adv.ID] = true
+	}
+	for _, alias := range adv.Aliases {
+		if alias != "" {
+			excluded[alias] = true
+		}
+	}
+	return excluded
+}
+
+// advisoryProseTokens returns the identifier-shaped tokens of one advisory
+// text outside backticks, in appearance order. An advisory id or a slash-
+// containing path spelling is consumed whole before tokenizing, so its
+// fragments (CVE-, GO-, or the domain of an excluded path) never leak.
+func advisoryProseTokens(text string) []string {
+	var out []string
+	for i := 0; i < len(text); {
+		c := text[i]
+		switch {
+		case c == '`':
+			end := strings.IndexByte(text[i+1:], '`')
+			if end < 0 {
+				// An unpaired backtick leaves the rest of the text open; the
+				// conservative reading is that it is still code.
+				return out
+			}
+			i += end + 2
+		case controlIDAt(text, i):
+			i = scanProseSpelling(text, i)
+		case isControlSpellingChar(c):
+			end := scanProseSpelling(text, i)
+			if strings.ContainsRune(text[i:end], '/') {
+				i = end
+				continue
+			}
+			if !isControlIdentChar(c) || !isControlIdentStart(c) {
+				i = end
+				continue
+			}
+			token, next := scanControlToken(text, i)
+			if token != "" {
+				out = append(out, token)
+			}
+			i = next
+		default:
+			i++
+		}
+	}
+	return out
+}
+
+// controlIDAt reports an advisory id prefix at i: CVE-, GHSA- or GO-
+// followed by an id character.
+func controlIDAt(text string, i int) bool {
+	for _, prefix := range []string{"CVE-", "GHSA-", "GO-"} {
+		if !strings.HasPrefix(text[i:], prefix) {
+			continue
+		}
+		next := i + len(prefix)
+		if next < len(text) && isControlIdentChar(text[next]) {
+			return true
+		}
+	}
+	return false
+}
+
+// scanProseSpelling consumes one word, path or id spelling: letters, digits,
+// '_', '.', '/', '@', '+' and '-'. It is the pre-tokenizer that keeps a path
+// or an id from being split into fragments.
+func scanProseSpelling(text string, i int) int {
+	for i < len(text) && isControlSpellingChar(text[i]) {
+		i++
+	}
+	return i
+}
+
+func isControlSpellingChar(c byte) bool {
+	return isControlIdentChar(c) || c == '.' || c == '/' || c == '@' || c == '+' || c == '-'
+}
+
+func isControlIdentChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
+}
+
+func isControlIdentStart(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+}
+
+// scanControlToken consumes one Go-looking token: an identifier, optionally
+// dotted at identifier boundaries. A trailing sentence dot is left out
+// because the character after it is not an identifier character.
+func scanControlToken(text string, i int) (string, int) {
+	j := i
+	for j < len(text) && isControlIdentChar(text[j]) {
+		j++
+	}
+	for j+1 < len(text) && text[j] == '.' && isControlIdentChar(text[j+1]) {
+		j++
+		for j < len(text) && isControlIdentChar(text[j]) {
+			j++
+		}
+	}
+	return text[i:j], j
+}
+
+// controlToken reports whether one token shape is a control identifier: it
+// has an internal dot between identifier characters, or two uppercase humps.
+// The initial capital counts as the first hump, so MinVersion (M, V) and
+// GetBool (G, B) qualify; a lowercase-leading getBoolValue (B, V) does too.
+// A dotted token whose segments are all one letter (e.g. "e.g") is prose, not
+// a Go spelling.
+func controlToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	for _, prefix := range []string{"CVE-", "GHSA-", "GO-"} {
+		if strings.HasPrefix(token, prefix) {
+			return false
+		}
+	}
+	dotted := false
+	uppers := 0
+	longSegment := false
+	segment := 0
+	for i := range len(token) {
+		switch c := token[i]; {
+		case c >= 'A' && c <= 'Z':
+			uppers++
+			segment++
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '_':
+			segment++
+		case c == '.':
+			dotted = true
+			if segment > 1 {
+				longSegment = true
+			}
+			segment = 0
+		default:
+			return false
+		}
+	}
+	if segment > 1 {
+		longSegment = true
+	}
+	if dotted {
+		return longSegment
+	}
+	return uppers >= 2
 }
 
 // vendoredAdvisoryEdges finds the vendored package directories that import an
@@ -383,6 +599,7 @@ type reachingDecl struct {
 // reachingFile is one parsed first-party file: its canonical path, directory,
 // package clause and the import bindings the file establishes.
 type reachingFile struct {
+	path    string
 	display string
 	dir     string
 	pkg     string
@@ -398,12 +615,17 @@ type reachingFile struct {
 type reachingAnalysis struct {
 	files        []reachingFile
 	decls        []reachingDecl
+	declsByName  map[string][]int // declared name -> declarations, including leaf functions
 	callers      map[string][]int // invoked name -> declarations that call it
 	graph        *ModuleGraph
 	mainPath     string
 	env          Env
 	packageTypes map[string]map[string]bool
 	structFields map[reachingTypeID]map[string]reachingTypeID
+	// configFields marks the struct fields that carry a yaml, json or
+	// mapstructure tag. A tag is a marker, not a claim about who writes the
+	// value.
+	configFields map[reachingTypeID]map[string]bool
 	importDirs   map[string]reachingImportDir
 }
 
@@ -510,6 +732,7 @@ func reachingSites(ctx context.Context, env Env, adv *Advisory) ([]reachingSite,
 			sites = append(sites, site)
 		}
 	}
+	analysis.attachReachingArgs(sites)
 	return sites, nil
 }
 
@@ -614,12 +837,14 @@ func reachingFirstParty(ctx context.Context, env Env, adv *Advisory) (*reachingA
 	}
 	graph, _ := LoadModuleGraph(env.Repo)
 	analysis := &reachingAnalysis{
+		declsByName:  map[string][]int{},
 		callers:      map[string][]int{},
 		graph:        graph,
 		env:          env,
 		mainPath:     reachingMainModulePath(env.Repo, graph),
 		packageTypes: map[string]map[string]bool{},
 		structFields: map[reachingTypeID]map[string]reachingTypeID{},
+		configFields: map[reachingTypeID]map[string]bool{},
 		importDirs:   map[string]reachingImportDir{},
 	}
 	packageNames := map[string]string{}
@@ -639,6 +864,7 @@ func reachingFirstParty(ctx context.Context, env Env, adv *Advisory) (*reachingA
 		}
 		fileIndex := len(analysis.files)
 		fi := reachingFile{
+			path:    target.path,
 			display: target.display,
 			dir:     filepath.Dir(target.path),
 			pkg:     file.Name.Name,
@@ -711,11 +937,14 @@ func reachingFirstParty(ctx context.Context, env Env, adv *Advisory) (*reachingA
 				decl.receiver = receiverBase(fd.Recv.List[0].Type)
 			}
 			decl.calls = reachingBodyCalls(fset, fd, fi)
+			analysis.decls = append(analysis.decls, decl)
+			declIndex := len(analysis.decls) - 1
+			analysis.declsByName[decl.name] = append(analysis.declsByName[decl.name], declIndex)
+			// A leaf function still declares a name: it can be the builder of
+			// an argument, but it contributes no caller edge.
 			if len(decl.calls) == 0 {
 				continue
 			}
-			analysis.decls = append(analysis.decls, decl)
-			declIndex := len(analysis.decls) - 1
 			indexed := map[string]bool{}
 			for _, call := range decl.calls {
 				if indexed[call.name] {
@@ -752,6 +981,16 @@ func (a *reachingAnalysis) indexTypes(file reachingFile, parsed *ast.File) {
 				continue
 			}
 			var fields map[string]reachingTypeID
+			var config map[string]bool
+			markConfig := func(name string) {
+				if name == "" || name == "_" {
+					return
+				}
+				if config == nil {
+					config = map[string]bool{}
+				}
+				config[name] = true
+			}
 			for _, field := range structType.Fields.List {
 				ref := reachingTypeRefOf(field.Type)
 				if ref.name == "" {
@@ -761,11 +1000,15 @@ func (a *reachingAnalysis) indexTypes(file reachingFile, parsed *ast.File) {
 				if !ok {
 					continue
 				}
+				tagged := field.Tag != nil && configOriginTag(field.Tag.Value)
 				if len(field.Names) == 0 {
 					if fields == nil {
 						fields = map[string]reachingTypeID{}
 					}
 					fields[ref.name] = fieldID
+					if tagged {
+						markConfig(ref.name)
+					}
 					continue
 				}
 				for _, name := range field.Names {
@@ -776,10 +1019,16 @@ func (a *reachingAnalysis) indexTypes(file reachingFile, parsed *ast.File) {
 						fields = map[string]reachingTypeID{}
 					}
 					fields[name.Name] = fieldID
+					if tagged {
+						markConfig(name.Name)
+					}
 				}
 			}
 			if len(fields) > 0 {
 				a.structFields[reachingTypeID{dir: file.dir, name: ts.Name.Name}] = fields
+			}
+			if len(config) > 0 {
+				a.configFields[reachingTypeID{dir: file.dir, name: ts.Name.Name}] = config
 			}
 		}
 	}
@@ -964,6 +1213,11 @@ func reachingImportDirResolve(env Env, graph *ModuleGraph, mainPath, importPath 
 	}
 	repo := strings.TrimSpace(env.Repo)
 	if repo != "" {
+		// scopeTargets walks the resolved root; the same spelling keeps the
+		// type directories of first-party imports comparable with file.dir.
+		if resolved, err := filepath.EvalSymlinks(repo); err == nil {
+			repo = resolved
+		}
 		vendorDir := filepath.Join(repo, "vendor", filepath.FromSlash(importPath))
 		if isSourceDir(vendorDir) {
 			return reachingImportDir{dir: vendorDir, ok: true}
@@ -1646,6 +1900,28 @@ func reachingReadSpecs(sites []reachingSite) []preMeasureSpec {
 	for _, site := range roots {
 		add(site)
 	}
+	// One hop only: the declaration that builds a selected argument, in
+	// root/call/argument order, deduplicated by declaration and bounded by the
+	// builder cap. A builder that does not fit leaves the argument origin
+	// intact.
+	builders := 0
+	for _, root := range roots {
+		for _, arg := range root.args {
+			if builders >= preMeasureMaxBuilderReads || len(specs) >= preMeasureMaxReachingReads {
+				break
+			}
+			if arg.builder == nil {
+				continue
+			}
+			key := reachingDeclKey(arg.builder.path, arg.builder.declLine)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			specs = append(specs, reachingBuilderReadSpec(*arg.builder, arg))
+			builders++
+		}
+	}
 	for _, site := range frames {
 		if len(specs) >= preMeasureMaxReachingReads {
 			break
@@ -1673,7 +1949,8 @@ func reachingFrameSelected(site reachingSite, selected map[string]bool) bool {
 	return false
 }
 
-// reachingReadSpec builds the read arguments of one site.
+// reachingReadSpec builds the read arguments of one site and the presentation
+// metadata of its reaching call and traced arguments.
 func reachingReadSpec(site reachingSite) (preMeasureSpec, bool) {
 	start := reachingFirstCall(site) - reachingReadLookback
 	if start < site.declLine {
@@ -1701,5 +1978,34 @@ func reachingReadSpec(site reachingSite) (preMeasureSpec, bool) {
 	return preMeasureSpec{
 		kind: KindRead,
 		args: map[string]any{"path": site.path, "start": start, "end": end},
+		readMeta: &reachingReadMeta{
+			callLine: reachingFirstCall(site),
+			context:  site.depth > 0 && !site.proven,
+			args:     site.args,
+		},
 	}, true
+}
+
+// reachingBuilderReadSpec plans the ordinary numbered declaration read of one
+// argument builder: from its declaration line through at most 80 lines. The
+// metadata names the argument the declaration builds, so the prompt block
+// explains why the read exists.
+func reachingBuilderReadSpec(builder reachingDeclRef, arg reachingArg) preMeasureSpec {
+	start := builder.declLine
+	if start < 1 {
+		start = 1
+	}
+	end := start + reachingReadMaxLines - 1
+	if builder.endLine > 0 && end > builder.endLine {
+		end = builder.endLine
+	}
+	if end < start {
+		end = start
+	}
+	built := arg
+	return preMeasureSpec{
+		kind:     KindRead,
+		args:     map[string]any{"path": builder.path, "start": start, "end": end},
+		readMeta: &reachingReadMeta{args: []reachingArg{built}, built: true},
+	}
 }

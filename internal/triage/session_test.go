@@ -1012,3 +1012,157 @@ func TestSessionReleaseCheckTool(t *testing.T) {
 		t.Fatalf("model-requested releasecheck did not verify: %+v", verified)
 	}
 }
+
+// newContinueFinalSession finishes a one-call session with a valid final and
+// returns the result, ready for a single-reply continuation.
+func newContinueFinalSession(t *testing.T, replies []Reply, errs []error, maxCalls int) (*sessionResult, *scriptedTriageCompleter) {
+	t.Helper()
+	repo := leanTriageFixtureRepo(t)
+	g, err := LoadModuleGraph(repo)
+	if err != nil {
+		t.Fatalf("LoadModuleGraph: %v", err)
+	}
+	stub := &scriptedTriageCompleter{replies: replies, errs: errs}
+	res, err := runSession(context.Background(), Config{
+		Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo},
+		Completer:   stub,
+		MaxLLMCalls: maxCalls,
+	}, Env{Repo: repo, Advisory: &Advisory{ID: "CVE-2024-0001"}}, g, nil)
+	if err != nil {
+		t.Fatalf("runSession: %v", err)
+	}
+	return res, stub
+}
+
+func TestSessionContinueFinalOnce(t *testing.T) {
+	const feedback = `{"control_check":{"hits":["MinVersion at main.go:5"],"args":[],"instruction":"reply with the complete final answer"}}`
+	validFinal := `{"final":{"category":"vulnerable","confidence":"high","summary":"second pass",` +
+		`"claims":[{"id":"c1","statement":"explanation","role":"supporting","check":"other","subject":"none"}],` +
+		`"open_questions":[]}}`
+
+	t.Run("valid final replaces the answer after one call", func(t *testing.T) {
+		res, stub := newContinueFinalSession(t, []Reply{{Content: sessionMinimalFinal}, {Content: validFinal}}, nil, 0)
+		first := res.Final
+		if err := res.ContinueFinalOnce(context.Background(), feedback); err != nil {
+			t.Fatalf("ContinueFinalOnce: %v", err)
+		}
+		if len(stub.calls) != 2 {
+			t.Fatalf("model calls = %d, want exactly one continuation", len(stub.calls))
+		}
+		if res.Final == first {
+			t.Fatal("the continuation did not replace the final answer pointer")
+		}
+		if res.Final == nil || res.Final.Category != CategoryVulnerable ||
+			res.Final.Claims[0].Statement != "explanation" {
+			t.Fatalf("final = %+v", res.Final)
+		}
+		if got := lastUserMessage(t, stub.calls[1]); got != feedback {
+			t.Fatalf("continuation user turn = %q, want the feedback verbatim", got)
+		}
+		if res.Usage.LLMCalls != 2 || res.Repairs != 0 || res.ForcedFinal {
+			t.Fatalf("usage/repairs = %+v/%d, want 2 calls and no repair", res.Usage, res.Repairs)
+		}
+		if msgs := res.Transcript(); len(msgs) != 4 || msgs[2].Role != "user" || msgs[2].Content != feedback {
+			t.Fatalf("transcript = %+v, want prompt, final, feedback, answer", msgs)
+		}
+	})
+
+	t.Run("tool request is an error and executes nothing", func(t *testing.T) {
+		res, _ := newContinueFinalSession(t, []Reply{
+			{Content: sessionMinimalFinal},
+			{Content: `{"tool":"search","args":{"subject":"Run","scope":"first_party"}}`},
+		}, nil, 0)
+		first := res.Final
+		err := res.ContinueFinalOnce(context.Background(), feedback)
+		if err == nil || !strings.Contains(err.Error(), "requested tool") || !strings.Contains(err.Error(), "final answer is required") {
+			t.Fatalf("error = %v, want the tool refusal", err)
+		}
+		if res.Final != first {
+			t.Fatal("a refused tool turn replaced the final answer")
+		}
+		if res.Usage.LLMCalls != 2 || res.Usage.ToolCalls != 0 || res.Repairs != 0 {
+			t.Fatalf("usage/repairs = %+v/%d, want the call spent and no tool or repair", res.Usage, res.Repairs)
+		}
+	})
+
+	t.Run("malformed reply spends no repair", func(t *testing.T) {
+		res, _ := newContinueFinalSession(t, []Reply{
+			{Content: sessionMinimalFinal},
+			{Content: "not a JSON object"},
+		}, nil, 0)
+		first := res.Final
+		err := res.ContinueFinalOnce(context.Background(), feedback)
+		if err == nil || !strings.Contains(err.Error(), "final reply") {
+			t.Fatalf("error = %v, want the malformed-reply refusal", err)
+		}
+		if res.Final != first || res.Repairs != 0 {
+			t.Fatalf("final/repairs = %+v/%d, want the previous answer and no repair", res.Final, res.Repairs)
+		}
+	})
+
+	t.Run("invalid final is an error and spends no repair", func(t *testing.T) {
+		res, _ := newContinueFinalSession(t, []Reply{
+			{Content: sessionMinimalFinal},
+			{Content: `{"final":{"category":"bogus","summary":"x"}}`},
+		}, nil, 0)
+		first := res.Final
+		err := res.ContinueFinalOnce(context.Background(), feedback)
+		if err == nil || !strings.Contains(err.Error(), "not valid") && !strings.Contains(err.Error(), "category") {
+			t.Fatalf("error = %v, want the validation failure", err)
+		}
+		if res.Final != first || res.Repairs != 0 {
+			t.Fatalf("final/repairs = %+v/%d", res.Final, res.Repairs)
+		}
+	})
+
+	t.Run("provider failure keeps the previous answer", func(t *testing.T) {
+		res, _ := newContinueFinalSession(t, []Reply{
+			{Content: sessionMinimalFinal},
+			{Content: ""},
+		}, []error{nil, fmt.Errorf("gateway down")}, 0)
+		first := res.Final
+		err := res.ContinueFinalOnce(context.Background(), feedback)
+		if err == nil || !strings.Contains(err.Error(), "gateway down") {
+			t.Fatalf("error = %v", err)
+		}
+		if res.Final != first || res.Usage.LLMCalls != 1 {
+			t.Fatalf("final/usage = %+v/%+v, want the previous answer and no counted call", res.Final, res.Usage)
+		}
+	})
+
+	t.Run("exhausted budget appends no feedback", func(t *testing.T) {
+		res, _ := newContinueFinalSession(t, []Reply{{Content: sessionMinimalFinal}}, nil, 1)
+		first := res.Final
+		err := res.ContinueFinalOnce(context.Background(), feedback)
+		if err == nil || !strings.Contains(err.Error(), "completion budget exhausted") {
+			t.Fatalf("error = %v", err)
+		}
+		if res.Final != first || res.Usage.LLMCalls != 1 {
+			t.Fatalf("final/usage = %+v/%+v", res.Final, res.Usage)
+		}
+		for _, msg := range res.Transcript() {
+			if strings.Contains(msg.Content, `"control_check"`) {
+				t.Fatalf("an unspendable feedback turn entered the transcript: %+v", msg)
+			}
+		}
+	})
+
+	t.Run("deadline before the turn appends no feedback", func(t *testing.T) {
+		res, _ := newContinueFinalSession(t, []Reply{{Content: sessionMinimalFinal}}, nil, 0)
+		first := res.Final
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := res.ContinueFinalOnce(ctx, feedback)
+		if err == nil || !strings.Contains(err.Error(), "context canceled") {
+			t.Fatalf("error = %v", err)
+		}
+		if res.Final != first || res.Usage.LLMCalls != 1 {
+			t.Fatalf("final/usage = %+v/%+v", res.Final, res.Usage)
+		}
+		for _, msg := range res.Transcript() {
+			if strings.Contains(msg.Content, `"control_check"`) {
+				t.Fatalf("a feedback turn entered the transcript past the deadline: %+v", msg)
+			}
+		}
+	})
+}

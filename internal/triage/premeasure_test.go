@@ -625,7 +625,7 @@ func main() {
 	t.Run("search dedupe across companion and bulk imports", func(t *testing.T) {
 		specs := preMeasureSpecs([]preMeasurePackage{{
 			imports: []string{"example.com/gen/wrapper/command"},
-		}}, nil, nil, []string{"example.com/gen/wrapper/command"})
+		}}, false, nil, nil, nil, []string{"example.com/gen/wrapper/command"})
 		searches := 0
 		generated := -1
 		companion := -1
@@ -910,3 +910,305 @@ func Call`+tc.pkg+`() {
 		}
 	})
 }
+
+// TestPreMeasureSpecsToolchainSeed pins the toolchain seed: one observation at
+// the head of lexical work iff a normalized Go entry is stdlib, and none
+// otherwise. The eager govulncheck observation is prepended outside this list.
+func TestPreMeasureSpecsToolchainSeed(t *testing.T) {
+	packages := []preMeasurePackage{{modulePath: "example.com/dep", inGraph: true}}
+	specs := preMeasureSpecs(packages, true, []string{"Run"}, nil, nil, nil)
+	if len(specs) == 0 || specs[0].kind != KindToolchain || len(specs[0].args) != 0 {
+		t.Fatalf("toolchain seed is not the first lexical spec: %+v", specs)
+	}
+	toolchains := 0
+	for _, spec := range specs {
+		if spec.kind == KindToolchain {
+			toolchains++
+		}
+	}
+	if toolchains != 1 {
+		t.Fatalf("toolchain seeds = %d, want exactly one", toolchains)
+	}
+	without := preMeasureSpecs(packages, false, []string{"Run"}, nil, nil, nil)
+	for _, spec := range without {
+		if spec.kind == KindToolchain {
+			t.Fatalf("toolchain seeded without a stdlib entry: %+v", without)
+		}
+	}
+}
+
+// controlCandidateRepo writes a vendored product with a first-party reaching
+// call and a control-tagged configuration package.
+func controlCandidateRepo(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+
+require example.com/vulnlib v1.0.0
+`)
+	writeLeanTriageFile(t, repo, "vendor/modules.txt", `# example.com/vulnlib v1.0.0
+## explicit; go 1.22
+example.com/vulnlib
+`)
+	writeLeanTriageFile(t, repo, "vendor/example.com/vulnlib/vuln.go", `package vuln
+
+// DialTimeout is a library constant, not first-party code.
+func Run(v any) { _ = v }
+`)
+	writeLeanTriageFile(t, repo, "components/amqp/config.go", `package amqp
+
+type TLSConfig struct {
+	MinVersion string
+}
+
+type Config struct {
+	TLS           *TLSConfig `+"`mapstructure:\"tls\"`"+`
+	BrokerAddress string     `+"`mapstructure:\"broker_address\"`"+`
+}
+`)
+	writeLeanTriageFile(t, repo, "components/amqp/helper.go", `package amqp
+
+import "example.com/vulnlib"
+
+func Dial(cfg *Config) {
+	vuln.Run(cfg.TLS)
+}
+`)
+	writeLeanTriageFile(t, repo, "pkg/tls/type.go", `package tls
+
+import "crypto/tls"
+
+type Config struct {
+	MinVersion string
+}
+
+func Default() *tls.Config {
+	return &tls.Config{MinVersion: tls.VersionTLS12}
+}
+`)
+	return repo
+}
+
+// controlCandidateAdvisory names prose controls: TLS is repeated on several
+// lines, MinVersion and tls.Config are unbackticked controls, BrokerAddress is
+// a config field, UnusedControl has no hit and DialTimeout exists only in
+// vendor code.
+func controlCandidateAdvisory() *Advisory {
+	return &Advisory{
+		ID:      "CVE-2026-77405",
+		Summary: "The TLS configuration must set MinVersion; tls.Config values without it are unsafe.",
+		Details: "A BrokerAddress comes from the configuration. An UnusedControl is never named here. " +
+			"DialTimeout is used by the library. `TLSConfig` is code.",
+		Affected: []AffectedPackage{{
+			Ecosystem:   "Go",
+			Package:     "example.com/vulnlib",
+			ImportPaths: []string{"example.com/vulnlib"},
+			Symbols:     []string{"Run"},
+			Intervals:   []VersionInterval{{Introduced: "0", Fixed: "1.2.0"}},
+		}},
+	}
+}
+
+func TestPreMeasureControlCandidates(t *testing.T) {
+	repo := controlCandidateRepo(t)
+	adv := controlCandidateAdvisory()
+	env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv}
+	obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{Mode: GovulncheckModeOff}, nil)
+
+	t.Run("searches follow the prerequisites", func(t *testing.T) {
+		wantTokens := []string{"TLS", "MinVersion", "tls.Config", "BrokerAddress", "UnusedControl", "DialTimeout"}
+		if len(obs) < 1+len(wantTokens) || obs[0].Kind != KindModules {
+			t.Fatalf("seed does not open with the module fact: %+v", obs)
+		}
+		for i, token := range wantTokens {
+			o := obs[1+i]
+			if o.Kind != KindSearch || o.Args["subject"] != token || o.Args["scope"] != string(ScopeFirstParty) {
+				t.Fatalf("control %d = %s %v, want search %s first_party", i, o.Kind, o.Args, token)
+			}
+		}
+		comparison := obs[1+len(wantTokens)]
+		if comparison.Kind != KindFixCheck || comparison.Args["module"] != "example.com/vulnlib" {
+			t.Fatalf("comparison after controls = %s %v, want the advisory fixcheck", comparison.Kind, comparison.Args)
+		}
+
+		hits := controlHits(adv, obs)
+		wantPaths := []struct {
+			token string
+			path  string
+			line  int
+		}{
+			{"TLS", "components/amqp/config.go", reachingSourceLine(controlCandidateConfigSource, "type TLSConfig struct")},
+			{"MinVersion", "components/amqp/config.go", reachingSourceLine(controlCandidateConfigSource, "MinVersion string")},
+			{"tls.Config", "pkg/tls/type.go", reachingSourceLine(controlCandidateTLSSource, "func Default() *tls.Config")},
+			{"BrokerAddress", "components/amqp/config.go", reachingSourceLine(controlCandidateConfigSource, "BrokerAddress string")},
+		}
+		if len(hits) != len(wantPaths) {
+			t.Fatalf("control hits = %+v, want %d (zero-hit and vendor-only tokens are absent)", hits, len(wantPaths))
+		}
+		for i, want := range wantPaths {
+			if hits[i] != want {
+				t.Fatalf("control hit %d = %+v, want %+v", i, hits[i], want)
+			}
+		}
+	})
+
+	t.Run("prompt footer and argument headers", func(t *testing.T) {
+		g, err := LoadModuleGraph(repo)
+		if err != nil {
+			t.Fatalf("LoadModuleGraph: %v", err)
+		}
+		cfg := &Config{Case: Case{CVE: adv.ID, RepoPath: repo}}
+		prompt := BuildUserPrompt(cfg, adv, g, obs)
+		start := strings.Index(prompt, "## Reaching sites")
+		end := strings.Index(prompt[start:], "## Pre-measured observations")
+		if start < 0 || end < 0 {
+			t.Fatalf("prompt sections missing:\n%s", prompt)
+		}
+		group := prompt[start : start+end]
+		if !strings.Contains(group, "arg 1: cfg.TLS <- field configuration field cfg.TLS") {
+			t.Fatalf("reaching read lacks the argument origin header:\n%s", group)
+		}
+		for _, want := range []string{
+			"control candidate: TLS at components/amqp/config.go:3",
+			"control candidate: MinVersion at components/amqp/config.go:4",
+			"control candidate: tls.Config at pkg/tls/type.go:9",
+			"control candidate: BrokerAddress at components/amqp/config.go:9",
+		} {
+			if !strings.Contains(group, want) {
+				t.Fatalf("reaching group lacks %q:\n%s", want, group)
+			}
+		}
+		if got := strings.Count(group, "control candidate: TLS at "); got != 1 {
+			t.Fatalf("repeated token rendered %d footers, want one:\n%s", got, group)
+		}
+		if !strings.HasSuffix(strings.TrimSpace(group), "control candidate: BrokerAddress at components/amqp/config.go:9") {
+			t.Fatalf("reaching group does not end with the last control candidate:\n%s", group)
+		}
+		for _, absent := range []string{"control candidate: UnusedControl", "control candidate: DialTimeout"} {
+			if strings.Contains(prompt, absent) {
+				t.Fatalf("prompt names a zero-hit or vendor-only control %q:\n%s", absent, prompt)
+			}
+		}
+		ordinaryStart := start + end
+		ordinaryEnd := strings.Index(prompt[ordinaryStart:], "## Advisory (JSON)")
+		ordinary := prompt[ordinaryStart : ordinaryStart+ordinaryEnd]
+		if got := strings.Count(ordinary, `"subject":"MinVersion"`); got != 1 {
+			t.Fatalf("the citable MinVersion search appears %d times in the ordinary group, want once:\n%s", got, ordinary)
+		}
+		if strings.Count(prompt, `"subject":"MinVersion"`) != 1 {
+			t.Fatalf("the MinVersion search is rendered more than once:\n%s", prompt)
+		}
+
+		// The headers are display-only: canonical bytes, args and hash are the
+		// measured read.
+		for _, o := range obs {
+			if o.Kind != KindRead {
+				continue
+			}
+			replayed, err := ReplayObservation(context.Background(), env, o)
+			if err != nil {
+				t.Fatalf("replay %s: %v", o.ID, err)
+			}
+			if replayed != o.Result || obsHashText(replayed) != o.Hash {
+				t.Fatalf("read %s changed its canonical contract: replay=%q hash=%s want %s", o.ID, replayed, obsHashText(replayed), o.Hash)
+			}
+			break
+		}
+	})
+
+	t.Run("hit without a reaching read", func(t *testing.T) {
+		repo := t.TempDir()
+		writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
+
+go 1.22
+
+require example.com/vulnlib v1.0.0
+`)
+		writeLeanTriageFile(t, repo, "vendor/modules.txt", `# example.com/vulnlib v1.0.0
+## explicit; go 1.22
+example.com/vulnlib
+`)
+		writeLeanTriageFile(t, repo, "vendor/example.com/vulnlib/vuln.go", "package vuln\n\nfunc Run(v any) { _ = v }\n")
+		writeLeanTriageFile(t, repo, "main.go", `package product
+
+var BrokerAddress = "amqp://localhost"
+`)
+		adv := &Advisory{
+			ID:      "CVE-2026-77405",
+			Summary: "The BrokerAddress comes from configuration.",
+			Affected: []AffectedPackage{{
+				Ecosystem: "Go", Package: "example.com/vulnlib", ImportPaths: []string{"example.com/vulnlib"},
+			}},
+		}
+		env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv}
+		obs, _ := PreMeasure(context.Background(), env, adv, GovulncheckConfig{Mode: GovulncheckModeOff}, nil)
+		for _, o := range obs {
+			if o.Kind == KindRead {
+				t.Fatalf("fixture seeded a reaching read: %+v", o)
+			}
+		}
+		g, _ := LoadModuleGraph(repo)
+		prompt := BuildUserPrompt(&Config{Case: Case{RepoPath: repo}}, adv, g, obs)
+		start := strings.Index(prompt, "## Reaching sites")
+		end := strings.Index(prompt[start:], "## Pre-measured observations")
+		if start < 0 || end < 0 {
+			t.Fatalf("the footer group is missing without reads:\n%s", prompt)
+		}
+		group := prompt[start : start+end]
+		if !strings.HasSuffix(strings.TrimSpace(group), "control candidate: BrokerAddress at main.go:3") {
+			t.Fatalf("reaching group = %q, want the control candidate footer", group)
+		}
+	})
+
+	t.Run("footer is reserved inside the section budget", func(t *testing.T) {
+		seed := make([]Observation, 0, 8)
+		for i := range 8 {
+			seed = append(seed, Observation{
+				ID:     fmt.Sprintf("pre-%d", i+1),
+				Kind:   KindRead,
+				Args:   map[string]any{"path": fmt.Sprintf("f%d.go", i+1), "start": 1, "end": 80},
+				Result: strings.Repeat("r", 3500),
+			})
+		}
+		hits := []controlHit{{token: "MinVersion", path: "pkg/tls/type.go", line: 9}}
+		var b strings.Builder
+		writePreMeasuredObservations(&b, seed, hits)
+		group := b.String()
+		if len(group) > reachingSectionPromptLimit {
+			t.Fatalf("reaching group = %d bytes, want <= %d", len(group), reachingSectionPromptLimit)
+		}
+		if !strings.Contains(group, "reaching-site reads omitted (section cap)") {
+			t.Fatalf("overflowing group does not name its omissions:\n%s", group)
+		}
+		if !strings.HasSuffix(strings.TrimSpace(group), "control candidate: MinVersion at pkg/tls/type.go:9") {
+			t.Fatalf("the footer was not reserved and kept last:\n%s", group)
+		}
+	})
+}
+
+const controlCandidateConfigSource = `package amqp
+
+type TLSConfig struct {
+	MinVersion string
+}
+
+type Config struct {
+	TLS           *TLSConfig ` + "`mapstructure:\"tls\"`" + `
+	BrokerAddress string     ` + "`mapstructure:\"broker_address\"`" + `
+}
+`
+
+const controlCandidateTLSSource = `package tls
+
+import "crypto/tls"
+
+type Config struct {
+	MinVersion string
+}
+
+func Default() *tls.Config {
+	return &tls.Config{MinVersion: tls.VersionTLS12}
+}
+`

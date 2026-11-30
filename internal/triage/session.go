@@ -115,7 +115,7 @@ func runSession(ctx context.Context, cfg Config, env Env, g *ModuleGraph, seed [
 		return nil, err
 	}
 	res := &sessionResult{session: s}
-	err = s.continueToFinal(ctx, "")
+	err = s.continueToFinal(ctx, "", false)
 	res.refresh()
 	return res, err
 }
@@ -173,7 +173,21 @@ func (r *sessionResult) Continue(ctx context.Context, feedback string) error {
 	if r == nil || r.session == nil {
 		return fmt.Errorf("triage session: result is not continuable")
 	}
-	err := r.session.continueToFinal(ctx, feedback)
+	err := r.session.continueToFinal(ctx, feedback, false)
+	r.refresh()
+	return err
+}
+
+// ContinueFinalOnce appends feedback and allows exactly one completion call,
+// which must be the final answer. It shares the session's protocol, budgets,
+// accounting and transcript; a tool request, a malformed reply or a budget or
+// deadline overrun is an error and never spends a repair turn. Final is
+// replaced only by a valid final answer.
+func (r *sessionResult) ContinueFinalOnce(ctx context.Context, feedback string) error {
+	if r == nil || r.session == nil {
+		return fmt.Errorf("triage session: result is not continuable")
+	}
+	err := r.session.continueToFinal(ctx, feedback, true)
 	r.refresh()
 	return err
 }
@@ -190,13 +204,26 @@ func (r *sessionResult) refresh() {
 }
 
 // continueToFinal runs the protocol loop until the model produces a valid
-// final answer. A non-empty feedback is appended as one user turn first.
-func (s *session) continueToFinal(ctx context.Context, feedback string) error {
+// final answer. A non-empty feedback is appended as one user turn first. In
+// singleReply mode the loop makes exactly one completion attempt, which must be
+// a valid final answer: a tool request, malformed output or a validation
+// failure is returned as an error instead of spending a repair or a tool call.
+func (s *session) continueToFinal(ctx context.Context, feedback string, singleReply bool) error {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	if singleReply {
+		// A turn that cannot be attempted must not enter the transcript: the
+		// caller keeps the previous answer and reports the overrun.
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("triage session: %w", err)
+		}
+		if s.usage.LLMCalls >= s.maxCalls {
+			return fmt.Errorf("triage session: completion budget exhausted after %d model calls", s.usage.LLMCalls)
+		}
+	}
 	if feedback != "" {
 		s.messages = append(s.messages, Message{Role: "user", Content: feedback})
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -205,11 +232,13 @@ func (s *session) continueToFinal(ctx context.Context, feedback string) error {
 		if s.usage.LLMCalls >= s.maxCalls {
 			return fmt.Errorf("triage session: completion budget exhausted after %d model calls", s.usage.LLMCalls)
 		}
-		switch {
-		case s.usage.LLMCalls == s.maxCalls-1:
-			s.forceFinal(forcedFinalCalls)
-		case deadlineWithin(ctx, forcedFinalWindow):
-			s.forceFinal(forcedFinalTime)
+		if !singleReply {
+			switch {
+			case s.usage.LLMCalls == s.maxCalls-1:
+				s.forceFinal(forcedFinalCalls)
+			case deadlineWithin(ctx, forcedFinalWindow):
+				s.forceFinal(forcedFinalTime)
+			}
 		}
 
 		callStarted := time.Now()
@@ -259,6 +288,9 @@ func (s *session) continueToFinal(ctx context.Context, feedback string) error {
 			if strings.Contains(reply.Content, "{") {
 				reason = "reply is not one decodable JSON object; keep every quote a single-line fragment without double quotes or backslashes"
 			}
+			if singleReply {
+				return fmt.Errorf("triage session: final reply: %s", reason)
+			}
 			if err := s.repair(reason, reply.Content); err != nil {
 				return err
 			}
@@ -269,6 +301,9 @@ func (s *session) continueToFinal(ctx context.Context, feedback string) error {
 		s.messages[len(s.messages)-1].Content = raw
 		var turn turnEnvelope
 		if err := unmarshalLenient(raw, &turn); err != nil {
+			if singleReply {
+				return fmt.Errorf("triage session: final reply is not valid JSON: %w", err)
+			}
 			if rerr := s.repair("turn is not valid JSON: "+err.Error()+"; keep every quote a single-line fragment without double quotes or backslashes", reply.Content); rerr != nil {
 				return rerr
 			}
@@ -278,6 +313,9 @@ func (s *session) continueToFinal(ctx context.Context, feedback string) error {
 		// A turn is exactly one action: either a tool call or the final
 		// answer, never both and never a final the policy cannot read.
 		if strings.TrimSpace(turn.Tool) != "" && hasFinal(turn.Final) {
+			if singleReply {
+				return fmt.Errorf("triage session: final reply has both tool and final; exactly one action is required")
+			}
 			if err := s.repair("turn has both tool and final; reply with exactly one", reply.Content); err != nil {
 				return err
 			}
@@ -286,12 +324,18 @@ func (s *session) continueToFinal(ctx context.Context, feedback string) error {
 		if hasFinal(turn.Final) {
 			var final finalAnswer
 			if err := unmarshalLenient(string(turn.Final), &final); err != nil {
+				if singleReply {
+					return fmt.Errorf("triage session: final answer is invalid: %w", err)
+				}
 				if rerr := s.repair("final answer is invalid: "+err.Error(), reply.Content); rerr != nil {
 					return rerr
 				}
 				continue
 			}
 			if problem := finalAnswerProblem(&final, s.lastResort); problem != "" {
+				if singleReply {
+					return fmt.Errorf("triage session: final answer: %s", problem)
+				}
 				if err := s.repair(problem, reply.Content); err != nil {
 					return err
 				}
@@ -300,10 +344,18 @@ func (s *session) continueToFinal(ctx context.Context, feedback string) error {
 			s.final = &final
 			return nil
 		}
+		if singleReply {
+			// A tool request, or a turn with neither action, cannot become the
+			// one required final answer, and this mode never executes a tool.
+			if strings.TrimSpace(turn.Tool) == "" {
+				return fmt.Errorf("triage session: final reply has neither a tool nor a final answer")
+			}
+			return fmt.Errorf("triage session: final reply requested tool %q; a final answer is required", turn.Tool)
+		}
 
 		kind := ObservationKind(strings.TrimSpace(turn.Tool))
 		if !knownTool(kind) {
-			reason := fmt.Sprintf("unknown tool %q; valid tools are read, search, symbols, modules, fixcheck, releasecheck, generated, govulncheck, fetch", turn.Tool)
+			reason := fmt.Sprintf("unknown tool %q; valid tools are read, search, symbols, modules, toolchain, fixcheck, releasecheck, generated, govulncheck, fetch", turn.Tool)
 			if strings.TrimSpace(turn.Tool) == "" {
 				reason = "missing tool; reply with a tool call or a final answer"
 			}
@@ -431,7 +483,7 @@ func repairInstruction(reason string) string {
 	raw, err := json.Marshal(map[string]any{
 		"repair": reason,
 		"instruction": "Reply with exactly one JSON object and nothing else: either " +
-			`{"tool":"read|search|symbols|modules|fixcheck|releasecheck|generated|govulncheck|fetch","args":{...},"why":"..."} ` +
+			`{"tool":"read|search|symbols|modules|toolchain|fixcheck|releasecheck|generated|govulncheck|fetch","args":{...},"why":"..."} ` +
 			`or {"final":{"category":"...","confidence":"high|medium|low","summary":"...",` +
 			`"claims":[...],"open_questions":[...]}}.`,
 	})
@@ -448,7 +500,7 @@ func hasFinal(raw json.RawMessage) bool {
 
 func knownTool(k ObservationKind) bool {
 	switch k {
-	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindReleaseCheck, KindGenerated, KindGovulncheck, KindFetch:
+	case KindRead, KindSearch, KindSymbols, KindModules, KindToolchain, KindFixCheck, KindReleaseCheck, KindGenerated, KindGovulncheck, KindFetch:
 		return true
 	}
 	return false

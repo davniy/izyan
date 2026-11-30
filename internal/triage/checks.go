@@ -26,6 +26,17 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 	if c == nil {
 		return StatusUnverified, "claim is nil"
 	}
+	// Entry, Bound and the companion coverage fields are measurements of this
+	// run. A direct caller may have authored any value; never trust it.
+	c.Entry = noAdvisoryEntry
+	if !env.binderTrusted {
+		c.boundEntry = noAdvisoryEntry
+		c.boundEntrySet = false
+	}
+	c.coverageModule = ""
+	c.graphAllEntries = false
+	c.generatedModules = nil
+	c.generatedPackages = nil
 	subject := strings.TrimSpace(c.Subject)
 	switch c.Check {
 	case CheckSymbolPresent, CheckSymbolAbsent:
@@ -38,6 +49,10 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 		hits, cov, err := DeclarationHits(ctx, env, c.Scope, c.Subject)
 		if err != nil {
 			return StatusUnverified, err.Error()
+		}
+		owners := advisoryEntriesForSymbolMeasurement(ctx, env, c.Scope, c.Subject, hits)
+		if !stampEntry(env, c, owners) {
+			return StatusUnverified, entryVerificationReason(env)
 		}
 		present := len(hits) > 0
 		if c.Check == CheckSymbolPresent {
@@ -75,7 +90,11 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 			return StatusUnverified, err.Error()
 		}
 		if c.Check == CheckOccurrence && c.Scope == ScopeFirstParty && occurrenceIsAdvisorySymbol(env.Advisory, subject) {
-			return checkImportScopedOccurrence(env, subject, hits, cov)
+			return checkImportScopedOccurrence(env, c, subject, hits, cov)
+		}
+		owners := advisoryEntriesForSubject(env.Advisory, *c, subject)
+		if !stampEntry(env, c, owners) {
+			return StatusUnverified, entryVerificationReason(env)
 		}
 		if c.Check == CheckOccurrence {
 			if len(hits) > 0 {
@@ -109,7 +128,7 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 		if subject == "" {
 			return StatusUnverified, "subject is empty"
 		}
-		return checkTransitiveImport(ctx, env, subject)
+		return checkTransitiveImport(ctx, env, c, subject)
 
 	case CheckFixedCodePresent:
 		return checkFixedCodePresent(ctx, env, c, subject)
@@ -252,6 +271,14 @@ func checkSymbolCallSites(ctx context.Context, env Env, c *Claim, subject string
 		dirList = append(dirList, dir)
 	}
 	sort.Strings(dirList)
+	measured := callSites
+	if c.Check == CheckSymbolNotLive {
+		measured = decls
+	}
+	owners := advisoryEntriesForSymbolMeasurement(ctx, env, c.Scope, subject, measured)
+	if !stampEntry(env, c, owners) {
+		return StatusUnverified, entryVerificationReason(env)
+	}
 	live := len(callSites) > 0
 	if c.Check == CheckSymbolLive {
 		if live {
@@ -580,10 +607,12 @@ func occurrenceIsAdvisorySymbol(adv *Advisory, subject string) bool {
 }
 
 // checkImportScopedOccurrence counts only the occurrences that sit in a file
-// importing the vulnerable package. A generic symbol name such as New or Decode
-// occurs all over a product; only the occurrences inside importers of the
-// package the advisory names for that symbol say anything about reachability.
-func checkImportScopedOccurrence(env Env, subject string, hits []Hit, cov Coverage) (VerifyStatus, string) {
+// importing the vulnerable package, and pairs the symbol with the entry whose
+// import surface that file actually imports. A generic symbol name such as New
+// or Decode occurs all over a product; only the occurrences inside importers
+// of the package the advisory names for that symbol say anything about
+// reachability. “symbol in A, importing B” from two unioned sets never counts.
+func checkImportScopedOccurrence(env Env, c *Claim, subject string, hits []Hit, cov Coverage) (VerifyStatus, string) {
 	exact, prefixes := advisorySymbolImportScope(env.Advisory, subject)
 	label := advisoryImportScopeLabel(exact, prefixes)
 	counts := make(map[string]int, len(hits))
@@ -592,14 +621,36 @@ func checkImportScopedOccurrence(env Env, subject string, hits []Hit, cov Covera
 	}
 	kept := 0
 	skipped := cov.Skipped
-	for path, n := range counts {
-		matched, ok := fileImportsAdvisoryPackage(env, path, exact, prefixes)
+	ownerSet := map[int]bool{}
+	paths := make([]string, 0, len(counts))
+	for path := range counts {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		n := counts[path]
+		owners, ok := fileImportsAdvisoryEntries(env, path, subject)
 		if !ok {
 			skipped++
 			continue
 		}
-		if matched {
-			kept += n
+		if env.entryScoped {
+			matched := false
+			for _, owner := range owners {
+				if owner == env.entryTarget {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		} else if len(owners) == 0 {
+			continue
+		}
+		kept += n
+		for _, owner := range owners {
+			ownerSet[owner] = true
 		}
 	}
 	if kept == 0 {
@@ -609,11 +660,61 @@ func checkImportScopedOccurrence(env Env, subject string, hits []Hit, cov Covera
 		}
 		return StatusRefuted, reason
 	}
+	var owners []int
+	for owner := range ownerSet {
+		owners = append(owners, owner)
+	}
+	sort.Ints(owners)
+	if !stampEntry(env, c, owners) {
+		return StatusUnverified, entryVerificationReason(env)
+	}
 	reason := fmt.Sprintf("%d of %d occurrences are in files importing %s (%q)", kept, len(hits), label, subject)
 	if skipped > 0 {
 		reason += fmt.Sprintf("; %d files skipped", skipped)
 	}
 	return StatusVerified, reason
+}
+
+// fileImportsAdvisoryEntries parses one file's imports and returns the
+// advisory entries that both own an imported path and name the symbol. ok is
+// false when the file cannot be read or parsed; such a file is skipped, never
+// counted against the file.
+func fileImportsAdvisoryEntries(env Env, path, subject string) (owners []int, ok bool) {
+	_, full, err := snapshotPath(env.Repo, path)
+	if err != nil {
+		return nil, false
+	}
+	info, err := os.Stat(full)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > scanMaxFileBytes {
+		return nil, false
+	}
+	f, err := parser.ParseFile(token.NewFileSet(), full, nil, parser.ImportsOnly)
+	if err != nil || f == nil {
+		return nil, false
+	}
+	last := lastSegment(subject, ".")
+	seen := map[int]bool{}
+	for _, spec := range f.Imports {
+		importPath, uerr := strconv.Unquote(spec.Path.Value)
+		if uerr != nil {
+			continue
+		}
+		for _, owner := range advisoryEntriesForImportPath(env.Advisory, importPath) {
+			p, found := advisoryEntryAt(env.Advisory, owner)
+			if !found {
+				continue
+			}
+			if len(p.Symbols) > 0 && !affectedPackageNamesSymbol(p, subject, last) {
+				continue
+			}
+			if !seen[owner] {
+				seen[owner] = true
+				owners = append(owners, owner)
+			}
+		}
+	}
+	sort.Ints(owners)
+	return owners, true
 }
 
 // advisorySymbolImportScope scopes an advisory symbol occurrence to the import
@@ -821,7 +922,7 @@ func matchesAdvisoryImport(importPath string, exact map[string]bool, prefixes []
 // subject reaches an advisory package, directly or through one more vendored
 // module import hop. A first-party import absence does not close the case when
 // a dependency reaches the vulnerable package.
-func checkTransitiveImport(ctx context.Context, env Env, subject string) (VerifyStatus, string) {
+func checkTransitiveImport(ctx context.Context, env Env, c *Claim, subject string) (VerifyStatus, string) {
 	exact, prefixes := advisoryImportMatchers(env.Advisory)
 	if len(exact) == 0 {
 		return StatusUnverified, "advisory names no import path or package"
@@ -847,6 +948,17 @@ func checkTransitiveImport(ctx context.Context, env Env, subject string) (Verify
 		return StatusUnverified, err.Error()
 	}
 	if match.file != "" {
+		// The terminal import is the actual import path (a direct edge) or the
+		// advisory path the intermediate module imports (a two-hop edge). The
+		// wrapper subject and the intermediate module are not entry owners.
+		terminal := match.advisoryPath
+		if terminal == "" {
+			terminal = match.importPath
+		}
+		owners := advisoryEntriesForImportPath(env.Advisory, terminal)
+		if !stampEntry(env, c, owners) {
+			return StatusUnverified, entryVerificationReason(env)
+		}
 		if match.advisoryPath != "" {
 			return StatusVerified, fmt.Sprintf("%s:%d imports %s, which imports %s",
 				match.file, match.line, match.importPath, match.advisoryPath)
@@ -882,6 +994,9 @@ func checkFixedCodePresent(ctx context.Context, env Env, c *Claim, subject strin
 	}
 	switch res.status {
 	case fixCheckIdentical:
+		if status, reason := stampModuleCompanion(env, c, subject); status != "" {
+			return status, reason
+		}
 		return StatusVerified, fmt.Sprintf("installed %s and fixed %s carry byte-identical vulnerable packages (%d): %s",
 			res.installed, res.fixed, len(res.symbols), fixCheckSymbolList(res, func(s fixCheckSymbolResult) bool {
 				return s.status == fixCheckIdentical
@@ -929,6 +1044,9 @@ func checkReleaseCodeMatches(ctx context.Context, env Env, c *Claim, subject str
 	}
 	switch res.status {
 	case fixCheckIdentical:
+		if status, reason := stampModuleCompanion(env, c, subject); status != "" {
+			return status, reason
+		}
 		return StatusVerified, fmt.Sprintf("vendor %s and the published %s release carry byte-identical packages (%d): %s",
 			subject, res.installed, len(res.symbols), fixCheckSymbolList(res, func(pkg fixCheckSymbolResult) bool {
 				return pkg.status == fixCheckIdentical
@@ -951,6 +1069,24 @@ func checkReleaseCodeMatches(ctx context.Context, env Env, c *Claim, subject str
 		}
 		return StatusUnverified, reason
 	}
+}
+
+// stampModuleCompanion records the entry ownership of a fixed-code or
+// release-code comparison. The comparison covers every advisory entry the
+// module provides; its claim also carries the module for the policy's
+// entry-coverage test. A scoped verification whose target the module does not
+// provide is ineligible.
+func stampModuleCompanion(env Env, c *Claim, module string) (VerifyStatus, string) {
+	graph := env.Graph
+	if graph == nil {
+		graph, _ = LoadModuleGraph(env.Repo)
+	}
+	owners := advisoryEntriesForModule(env.Advisory, graph, module)
+	if !stampEntry(env, c, owners) {
+		return StatusUnverified, entryVerificationReason(env)
+	}
+	c.coverageModule = module
+	return "", ""
 }
 
 // fixCheckSymbolList names the symbols whose comparison status matches keep.
@@ -1343,15 +1479,34 @@ func checkModuleVersion(env Env, c *Claim, subject string) (VerifyStatus, string
 	if releaseWorkspaceUnmeasured(env.Repo) {
 		return StatusUnverified, workspaceSelectionReason
 	}
+	if subject == stdlibPackage {
+		return checkStdlibModuleVersion(env, c, want)
+	}
 	graph, err := LoadModuleGraph(env.Repo)
 	if err != nil {
 		return StatusUnverified, "module graph: " + err.Error()
 	}
 	mod, found := lookupClaimModule(graph, subject)
+	// Entry ownership is measured before the version comparison, so an absent
+	// module still names a provider of the entry the claim is about.
+	owners := advisoryEntriesForModule(env.Advisory, graph, subject)
+	if !stampEntry(env, c, owners) {
+		return StatusUnverified, entryVerificationReason(env)
+	}
+	entryStatus := VersionUnknown
+	if c.Entry != noAdvisoryEntry {
+		if entry, ok := advisoryEntryAt(env.Advisory, c.Entry); ok {
+			installed := mod.Version
+			if !found {
+				installed = ""
+			}
+			entryStatus = classifyPackageVersion(entry, installed)
+		}
+	}
 	advisoryStatus := ClassifyVersion(env.Advisory, subject, mod.Version)
 	if strings.EqualFold(want, "absent") {
 		if !found {
-			c.VersionStatus = VersionUnknown
+			c.VersionStatus = entryStatus
 			return StatusVerified, fmt.Sprintf("module %s is absent; %s", subject, moduleVersionSuffix(c.VersionStatus, ""))
 		}
 		return StatusRefuted, fmt.Sprintf("module %s is present at %s; advisory: %s", subject, claimVersion(mod), advisoryStatus)
@@ -1360,11 +1515,79 @@ func checkModuleVersion(env Env, c *Claim, subject string) (VerifyStatus, string
 		return StatusRefuted, fmt.Sprintf("module %s is absent; want %s; advisory: %s", subject, want, ClassifyVersion(env.Advisory, subject, ""))
 	}
 	if versionEqual(mod.Version, want) {
-		c.VersionStatus = moduleVersionStatus(env.Advisory, graph, subject, mod.Version)
+		c.VersionStatus = entryStatus
 		c.ReplacedBy = graph.Replacements[subject]
 		return StatusVerified, fmt.Sprintf("module %s is %s; want %s; %s", subject, claimVersion(mod), want, moduleVersionSuffix(c.VersionStatus, c.ReplacedBy))
 	}
 	return StatusRefuted, fmt.Sprintf("module %s is %s; want %s; advisory: %s", subject, claimVersion(mod), want, advisoryStatus)
+}
+
+// checkStdlibModuleVersion verifies a module_version claim whose subject is
+// the standard library pseudo-module. The fact is the snapshot's measured
+// toolchain, never a selected module: a concrete pin is compared with the
+// entry's intervals; a language minimum can only prove not_affected when it is
+// at or above every fixed bound. An exact version want is accepted on a
+// measured pin; a classification want is accepted only when the measured fact
+// proves that classification.
+func checkStdlibModuleVersion(env Env, c *Claim, want string) (VerifyStatus, string) {
+	entryIndex := advisoryStdlibEntry(env.Advisory)
+	if entryIndex < 0 {
+		return StatusUnverified, "the advisory names no stdlib entry"
+	}
+	entry, _ := advisoryEntryAt(env.Advisory, entryIndex)
+	if !stampEntry(env, c, []int{entryIndex}) {
+		return StatusUnverified, entryVerificationReason(env)
+	}
+	fact := measureToolchain(env.Repo)
+	if strings.EqualFold(want, "absent") {
+		return StatusRefuted, "stdlib is the standard library, never an absent module; use the toolchain version"
+	}
+	status := stdlibVersionStatus(entry, fact)
+	note := stdlibVersionNote(fact, status)
+	switch {
+	case fact.status == toolchainStatusUnknown:
+		return StatusUnverified, fmt.Sprintf("stdlib toolchain version is unknown; limitation %s", fact.limitation)
+	case isClassificationWant(want):
+		if fact.status == toolchainStatusMinimum {
+			// A language minimum is a lower bound: it can never prove the
+			// installed toolchain affected, and it proves not_affected only
+			// through the every-fix bound checked above. Every other outcome
+			// keeps the limitation rather than inventing a patch release.
+			if strings.EqualFold(want, string(VersionNotAffected)) && status == VersionNotAffected {
+				c.VersionStatus = status
+				return StatusVerified, fmt.Sprintf("stdlib: %s", note)
+			}
+			return StatusUnverified, fmt.Sprintf("stdlib: %s; limitation %s", note, fact.limitation)
+		}
+		if status == VersionUnknown {
+			return StatusUnverified, fmt.Sprintf("stdlib: %s; the measured toolchain cannot be classified against the entry", note)
+		}
+		if strings.EqualFold(want, string(status)) {
+			c.VersionStatus = status
+			return StatusVerified, fmt.Sprintf("stdlib: %s", note)
+		}
+		return StatusRefuted, fmt.Sprintf("stdlib: %s; want %s; advisory: %s", note, want, status)
+	}
+	if fact.status != toolchainStatusMeasured {
+		return StatusUnverified, fmt.Sprintf("stdlib: %s; limitation %s", note, fact.limitation)
+	}
+	measured := normalizeGoRelease(fact.directive)
+	wanted := normalizeGoRelease(want)
+	if measured == "" || wanted == "" {
+		return StatusUnverified, fmt.Sprintf("stdlib: %q is not a Go release", want)
+	}
+	if semver.Compare(measured, wanted) != 0 {
+		return StatusRefuted, fmt.Sprintf("stdlib: the measured toolchain is %s; want %s; advisory: %s", fact.directive, want, status)
+	}
+	c.VersionStatus = status
+	return StatusVerified, fmt.Sprintf("stdlib: the measured toolchain is %s; want %s; %s", fact.directive, want, note)
+}
+
+// isClassificationWant reports whether a stdlib want asks for the advisory's
+// classification rather than naming a concrete Go release.
+func isClassificationWant(want string) bool {
+	return strings.EqualFold(want, string(VersionAffected)) ||
+		strings.EqualFold(want, string(VersionNotAffected))
 }
 
 // moduleVersionSuffix is the tail of every verified module_version reason: the

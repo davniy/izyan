@@ -39,7 +39,7 @@ Every change is generic; none names a CVE, a product or a vulnerability class.
 | Synthesized transitive claims | B | for every first-party occurrence of a vendored package the runtime evaluates `transitive_import` itself, so the model need not pair the subjects |
 | Commit continuation | A | when the answer is `uncertain` with nothing to repair, one turn asks the model to state the category its measurements support |
 | Think-block stripping | — | reasoning models emit `<think>` text before the JSON |
-| Parallel second investigators | A, D | when the primary answer is UNKNOWN, every configured second model (a repeat of the primary, DeepSeek) runs the same session concurrently under the same policy; the first accepted result in list order decides |
+| Parallel second investigators | A, D | when the primary answer is UNKNOWN, every configured second model (a repeat of the primary, DeepSeek) runs the same session concurrently under the same policy; when the accepted results agree on the verdict, the first in configuration order decides, and when two accepted verdicts disagree (`EXPLOITABLE` against `NOT_AFFECTED`) nothing is published: the decision stays `UNKNOWN`, records the investigators and categories as an open question, and keeps each investigator's verified claims in the report |
 | Bounded context | — | older observation results are stubbed in the prompt (ids kept), the assistant turn keeps only its action, the first JSON object of a reply is the action; long tool loops of a reasoning model no longer overflow its window |
 
 Safety invariants unchanged: refuted or unverified decisive claims veto, version-only

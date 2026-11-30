@@ -42,6 +42,7 @@ type generatedResult struct {
 	status      string
 	binaries    []string
 	modules     []string
+	packages    []string
 	artifacts   int
 	prefixLines int
 	fixedLines  int
@@ -232,6 +233,7 @@ func measureGenerated(ctx context.Context, env Env, dependency string) (generate
 	graph, _ := LoadModuleGraph(env.Repo)
 	type generatedComparison struct {
 		module string
+		pkg    string
 		prefix map[string]bool
 		fixed  map[string]bool
 	}
@@ -283,7 +285,7 @@ func measureGenerated(ctx context.Context, env Env, dependency string) (generate
 		if !installedComplete || !fixedComplete {
 			continue
 		}
-		comparison := generatedComparison{module: module, prefix: map[string]bool{}, fixed: map[string]bool{}}
+		comparison := generatedComparison{module: module, pkg: edge.advisoryPath, prefix: map[string]bool{}, fixed: map[string]bool{}}
 		for line := range installed {
 			if fixed[line] {
 				continue
@@ -303,6 +305,7 @@ func measureGenerated(ctx context.Context, env Env, dependency string) (generate
 	res.prefixLines = len(prefixAll)
 	res.fixedLines = len(fixedAll)
 	matchedModules := map[string]bool{}
+	matchedPackages := map[string]bool{}
 	fixedObserved := false
 	for _, comparison := range comparisons {
 		for _, artifact := range artifacts {
@@ -325,10 +328,14 @@ func measureGenerated(ctx context.Context, env Env, dependency string) (generate
 				continue
 			}
 			matchedModules[comparison.module] = true
+			if comparison.pkg != "" {
+				matchedPackages[comparison.pkg] = true
+			}
 			res.hits = append(res.hits, prefixHits...)
 		}
 	}
 	res.modules = sortedStringSet(matchedModules)
+	res.packages = sortedStringSet(matchedPackages)
 	sortHits(res.hits)
 	res.hits = distinctHits(res.hits)
 	switch {
@@ -597,7 +604,8 @@ func checkGeneratedCode(ctx context.Context, env Env, c *Claim, subject string) 
 	case generatedUnknown:
 		return StatusUnverified, fmt.Sprintf("generated_code %s status=unknown: no artifact matches an installed-only emission with complete source coverage", subject)
 	}
-	transitiveStatus, transitiveReason := checkTransitiveImport(ctx, env, subject)
+	transitiveClaim := Claim{Check: CheckTransitiveImport, Subject: subject, Scope: ScopeVendor}
+	transitiveStatus, transitiveReason := checkTransitiveImport(ctx, env, &transitiveClaim, subject)
 	if transitiveStatus != StatusVerified {
 		return transitiveStatus, "transitive_import of " + subject + ": " + transitiveReason
 	}
@@ -610,11 +618,36 @@ func checkGeneratedCode(ctx context.Context, env Env, c *Claim, subject string) 
 		return occurrenceStatus, "first-party occurrence of " + subject + ": " + occurrenceReason
 	}
 	if c != nil {
+		owners := generatedEntryOwners(env.Advisory, res.packages)
+		if !stampEntry(env, c, owners) {
+			return StatusUnverified, entryVerificationReason(env)
+		}
 		c.generatedModules = append([]string(nil), res.modules...)
+		c.generatedPackages = append([]string(nil), res.packages...)
 	}
 	return StatusVerified, fmt.Sprintf(
 		"generated_code %s status=pre_fix: a checked-in artifact among %d carries the installed generator's emission (%d installed-only lines, %d fixed-only lines); %s; %s",
 		subject, res.artifacts, res.prefixLines, res.fixedLines, transitiveReason, occurrenceReason)
+}
+
+// generatedEntryOwners maps the matched generator package paths to the
+// advisory entries that own them. Several matched packages from different
+// entries make the generated claim ambiguous rather than assigning it to every
+// entry the CVE covers.
+func generatedEntryOwners(adv *Advisory, packages []string) []int {
+	seen := map[int]bool{}
+	var owners []int
+	for _, pkg := range packages {
+		for _, owner := range advisoryEntriesForImportPath(adv, pkg) {
+			if seen[owner] {
+				continue
+			}
+			seen[owner] = true
+			owners = append(owners, owner)
+		}
+	}
+	sort.Ints(owners)
+	return owners
 }
 
 // sortedStringSet returns the keys of set in sorted order.

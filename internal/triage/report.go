@@ -204,6 +204,21 @@ func decisionMarkdown(d *Decision) string {
 				fb.Accepted,
 				markdownCell(strings.Join(detail, "; ")))
 		}
+		// A conflict publishes nothing, so the primary's evidence table does
+		// not carry either proof. Each accepted investigator gets its own
+		// evidence table so the reader can find both.
+		if fallbackConflict(d.Fallbacks) {
+			for i, fb := range d.Fallbacks {
+				if !fb.Accepted {
+					continue
+				}
+				fmt.Fprintf(&b, "\n### Second investigator %d: %s (%s, %s)\n\n", i,
+					markdownCell(nonEmpty(fb.Model.Requested, "(unknown)")),
+					markdownCell(nonEmpty(string(fb.Category), "(none)")),
+					markdownCell(nonEmpty(string(fb.Verdict), "(none)")))
+				writeFallbackEvidence(&b, fb.Claims)
+			}
+		}
 	}
 
 	b.WriteString("\n## Measurement\n\n")
@@ -219,7 +234,32 @@ func decisionMarkdown(d *Decision) string {
 	if verified, ok := measurementGateVerified(d); ok {
 		fmt.Fprintf(&b, "- gate_verified: %t\n", verified)
 	}
+	if quotes, ok := measurementControlOnPath(d); ok {
+		fmt.Fprintf(&b, "- control_on_path: %s\n", strings.Join(quotes, ", "))
+	}
 	return b.String()
+}
+
+// writeFallbackEvidence renders one investigator's verified claims after a
+// conflicting second-investigator table. The citation column keeps the
+// observation ids that the published Evidence table does not show.
+func writeFallbackEvidence(b *strings.Builder, claims []Claim) {
+	b.WriteString("| # | claim | check | scope | status | citations | reason |\n")
+	b.WriteString("|---|-------|-------|-------|--------|-----------|--------|\n")
+	if len(claims) == 0 {
+		b.WriteString("| _none_ | | | | | | |\n")
+		return
+	}
+	for i, c := range claims {
+		id := strings.TrimSpace(c.ID)
+		if id == "" {
+			id = fmt.Sprintf("c%d", i+1)
+		}
+		fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s | %s |\n",
+			markdownCell(id), markdownCell(c.Statement), markdownCell(string(c.Check)),
+			markdownCell(string(c.Scope)), markdownCell(string(c.Status)),
+			markdownCell(strings.Join(c.Observations, ", ")), markdownCell(c.Reason))
+	}
 }
 
 // measurementGateVerified reports the runtime gate annotation when the verdict
@@ -240,6 +280,29 @@ func measurementGateVerified(d *Decision) (bool, bool) {
 		}
 	}
 	return false, found
+}
+
+// measurementControlOnPath lists the verified control quotes of an accepted
+// control-category answer with their runtime path annotation. The policy never
+// reads the annotation; the report shows it so a reader can tell "the quoted
+// code is on the reaching path" from "the investigator judges that it blocks
+// this vulnerability".
+func measurementControlOnPath(d *Decision) ([]string, bool) {
+	if d == nil || !d.Policy.Accepted || !annotatesControlQuote(d.Category) {
+		return nil, false
+	}
+	var out []string
+	for i, c := range d.Claims {
+		if c.Status != StatusVerified || c.Check != CheckQuote || !quoteSubjectOK(c.Subject) {
+			continue
+		}
+		id := strings.TrimSpace(c.ID)
+		if id == "" {
+			id = fmt.Sprintf("c%d", i+1)
+		}
+		out = append(out, fmt.Sprintf("%s (%s) = %t", id, c.Subject, c.ControlOnPath))
+	}
+	return out, len(out) > 0
 }
 
 func markdownCell(s string) string {

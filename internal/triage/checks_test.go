@@ -268,9 +268,12 @@ replace (
 		{name: "verified absent", subject: "example.com/absent", want: "absent", wantStatus: StatusVerified, wantVersion: VersionUnknown},
 		{name: "local replacement", subject: "example.com/local", want: "v3.1.0", wantStatus: StatusVerified, wantVersion: VersionNotAffected, wantReplaced: "../local"},
 		{name: "old-version mismatch", subject: "example.com/stale", want: "v2.0.0", wantStatus: StatusVerified, wantVersion: VersionNotAffected},
-		{name: "affected sub-package wins", subject: "example.com/any_aff", want: "v2.0.0", wantStatus: StatusVerified, wantVersion: VersionAffected},
-		{name: "unknown sub-package wins", subject: "example.com/any_unknown", want: "v2.0.0", wantStatus: StatusVerified, wantVersion: VersionUnknown},
-		{name: "every entry outside ranges", subject: "example.com/all_not", want: "v2.0.0", wantStatus: StatusVerified, wantVersion: VersionNotAffected},
+		// The module provides two entries; a single version claim names no one
+		// selected entry, so its entry-local status is unknown even though the
+		// aggregate inventory says affected.
+		{name: "affected sub-package leaves the module ambiguous", subject: "example.com/any_aff", want: "v2.0.0", wantStatus: StatusVerified, wantVersion: VersionUnknown},
+		{name: "unknown sub-package leaves the module ambiguous", subject: "example.com/any_unknown", want: "v2.0.0", wantStatus: StatusVerified, wantVersion: VersionUnknown},
+		{name: "every entry outside ranges is still ambiguous", subject: "example.com/all_not", want: "v2.0.0", wantStatus: StatusVerified, wantVersion: VersionUnknown},
 		{name: "refuted version", subject: "example.com/affected", want: "v9.9.9", wantStatus: StatusRefuted},
 	}
 	for _, tc := range cases {
@@ -297,6 +300,19 @@ replace (
 				t.Fatalf("reason = %q, want suffix %q", reason, suffix)
 			}
 		})
+	}
+
+	// The aggregate inventory keeps its own meaning: the verifier's
+	// entry-local status above is not the module inventory's classification.
+	inventory := &ModuleGraph{Modules: []Module{
+		{Path: "example.com/any_aff", Version: "v2.0.0"},
+		{Path: "example.com/all_not", Version: "v2.0.0"},
+	}}
+	if got := moduleVersionStatus(adv, inventory, "example.com/any_aff", ""); got != VersionAffected {
+		t.Fatalf("aggregate inventory of any_aff = %s, want affected", got)
+	}
+	if got := moduleVersionStatus(adv, inventory, "example.com/all_not", ""); got != VersionNotAffected {
+		t.Fatalf("aggregate inventory of all_not = %s, want not_affected", got)
 	}
 
 	var encoded map[string]any

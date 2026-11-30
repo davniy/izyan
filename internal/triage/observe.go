@@ -66,6 +66,15 @@ type Env struct {
 	// reads vendoring and module ownership from it; it is never reconstructed
 	// per policy call.
 	Graph *ModuleGraph
+	// entryScoped restricts a verification to one advisory entry: the target
+	// counts as a candidate but never as a stamp the caller can force. The
+	// fields are runtime-only; the zero value is unrestricted.
+	entryScoped bool
+	entryTarget int
+	// binderTrusted marks a verification whose declaration binder ran in this
+	// replay. A direct CheckClaim caller has no such measurement and must not
+	// inherit a stale binder owner.
+	binderTrusted bool
 }
 
 // Coverage reports how many files a scan attempted and how many it could not
@@ -101,6 +110,8 @@ func ExecuteObservation(ctx context.Context, env Env, kind ObservationKind, args
 		text, err = executeReleaseCheck(ctx, env, args)
 	case KindGenerated:
 		text, err = executeGenerated(ctx, env, args)
+	case KindToolchain:
+		text, err = executeToolchain(env, args)
 	case KindGovulncheck:
 		text, err = executeGovulncheck(env)
 	case KindFetch:
@@ -151,7 +162,7 @@ func executeGovulncheck(env Env) (string, error) {
 // cache, so a reference that disappears from the network still verifies.
 func ReplayObservation(ctx context.Context, env Env, o Observation) (string, error) {
 	switch o.Kind {
-	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindReleaseCheck, KindGenerated, KindGovulncheck, KindFetch:
+	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindReleaseCheck, KindGenerated, KindToolchain, KindGovulncheck, KindFetch:
 		result, _, err := ExecuteObservation(ctx, env, o.Kind, o.Args)
 		return result, err
 	default:
@@ -694,6 +705,11 @@ func writeIncomplete(b *strings.Builder, cov Coverage) {
 func executeModules(repo string, adv *Advisory, args map[string]any) (string, error) {
 	pathArg, _ := obsArgString(args, "path")
 	pathArg = strings.TrimSpace(pathArg)
+	if pathArg == stdlibPackage {
+		// The standard library is not a selected module and is never absent
+		// from the build; its version is the measured toolchain.
+		return "modules stdlib\nstandard library; use the toolchain observation for its version", nil
+	}
 	graph, err := LoadModuleGraph(repo)
 	if err != nil {
 		return "", err
@@ -733,8 +749,10 @@ func executeModules(repo string, adv *Advisory, args map[string]any) (string, er
 	if adv != nil {
 		pkgs := map[string]bool{}
 		for _, p := range adv.GoPackages() {
-			if p.Package != "" {
-				pkgs[p.Package] = true
+			// The standard library is not a dependency module and is never
+			// absent from the build: its version is the measured toolchain.
+			if pkg := strings.TrimSpace(p.Package); pkg != "" && pkg != stdlibPackage {
+				pkgs[pkg] = true
 			}
 		}
 		names := make([]string, 0, len(pkgs))

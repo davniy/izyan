@@ -1,9 +1,9 @@
 package triage
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
+	"go/token"
 	"strconv"
 	"strings"
 )
@@ -74,6 +74,9 @@ Tools (all measurements are over the pinned snapshot):
            Go declarations (func, method, type, var, const) of that identifier.
 - modules  {"path":"example.com/dep"} or {} for the whole module graph;
            installed versions plus the advisory's affected-package status.
+- toolchain {} reads the snapshot's root go.mod: the go directive (a language
+           minimum) and the toolchain directive when present. It is the version
+           fact for a stdlib advisory entry; it never invokes a toolchain.
 - fixcheck {"module":"example.com/dep"}
            compares the advisory symbols between the installed source and the
            first fixed release the advisory names; status identical|differs|
@@ -133,7 +136,13 @@ checks:
 - module_version: subject is a module path; want is a version or "absent".
   A verified claim also reports version_status affected|not_affected|unknown
   for the installed release and replaced_by (empty when the module is not
-  replaced). A replacement is never the published release.
+  replaced). A replacement is never the published release. For the advisory's
+  stdlib entry the subject is "stdlib": the fact is the measured toolchain
+  observation, want is a Go release (go1.26.6) or "not_affected"/"affected",
+  and only that toolchain observation supports it. A go directive alone is a
+  lower bound and can verify want "not_affected" only when it is at or above
+  every fixed release; never turn the language minimum into an installed
+  patch release.
 - symbol_live / symbol_not_live: subject is an advisory symbol; the runtime
   counts call sites of the symbol, excluding declarations and comments.
   symbol_live needs scope module:<path> or vendor (the library's declaring
@@ -260,7 +269,17 @@ note the scan status in the summary.
    also look in the Reaching sites reads for a control the product applies
    at that site — a TLS configuration, a sanitizer, an input size limit, an
    explicit validation — and quote it with the matching *_protected category
-   when one is present.
+   when one is present. Each reaching read header shows where every argument
+   of the reaching call comes from: "arg <position>: <text> <- call|field|
+   literal|unknown <description>", and "arg <position> built by <function> at
+   <path>:<line>" when a first-party function builds it. A first-party
+   builder that applies the missing minimum protocol version, sanitizer, size
+   limit or explicit validation is a control: answer the matching *_protected
+   category and quote the construction. An argument that comes only from
+   configuration files is an environment fact: answer requires_environment,
+   quote the configuration load, and state in the summary that trust in that
+   configuration is an assumption. A field tag alone, recommended mTLS, or a
+   control on only one branch does not establish either conclusion.
 4. Check the gates: an opt-in flag or configuration value that is off by
    default and whose condition encloses the reaching call means
    requires_configuration; quote the blocking condition, flag or registration.
@@ -285,6 +304,12 @@ Binding rule: for a negative, each absence or symbol_absent subject the form
 counts must be a symbol, import path or package path named in the advisory (or
 the last dot/slash segment of one). The runtime ignores other subjects and
 rejects a decisive one with a reason, so measure exactly the advisory's names.
+Entry rule: every advisory Go affected entry is a separate obligation. A
+vulnerable form must pair the module version and the reachability of one and
+the same entry; code_not_present and code_not_reachable must close every entry
+by its own claims. The runtime stamps the entry on each verified claim; you do
+not write an entry index. When two entries share a name or a CVE id, measure
+each entry's own package, import path or symbol.
 
 - vulnerable: a verified occurrence or symbol_present of an advisory
   symbol (or its last dot segment) over first_party; OR a verified
@@ -308,7 +333,9 @@ rejects a decisive one with a reason, so measure exactly the advisory's names.
   When every verified module_version claim for an advisory module
   reports version_status=not_affected with an empty replaced_by, the installed
   release is outside the advisory's affected ranges and the answer is rejected
-  as vulnerable. An unknown, affected or replaced applicable claim prevents
+  as vulnerable. The module_version and every reachability claim you offer
+  must name the same advisory entry; a version from one entry never rescues a
+  route from another. An unknown, affected or replaced applicable claim prevents
   that rejection; it does not prove vulnerable by itself.
 - code_not_present: ANY ONE of four forms. (1) A verified absence
   of an advisory import path or package path over all_go, vendor or repo, AND
@@ -354,17 +381,28 @@ rejects a decisive one with a reason, so measure exactly the advisory's names.
   reaching call), but it does not reject another quote: the judgment that the
   quoted condition blocks the exploit is yours. A functional condition
   (err != nil, a non-empty list, an address, a string comparison) is not a
-  gate. Presence may be an occurrence or symbol_present bound to the advisory
-  (for example an occurrence of the advisory import path in vendor, or a
-  symbol_present in a module scope), or a transitive_import plus the decisive
-  first-party occurrence of that dependency. An advisory-named mechanism with
+  gate. For requires_environment, an argument the reaching-site reads show
+  coming only from configuration files is an environment fact: quote the
+  configuration load and state in the summary that trust in that
+  configuration is an assumption. Presence may be an occurrence or
+  symbol_present bound to the advisory (for example an occurrence of the
+  advisory import path in vendor, or a symbol_present in a module scope), or a
+  transitive_import plus the decisive first-party occurrence of that
+  dependency. An advisory-named mechanism with
   no occurrence in the build closure is an open question or a supporting
   claim, never the proof of a negative.
 - compiler_protected, runtime_protected, perimeter_protected,
   mitigating_control_protected: a verified quote of the control from
   a first-party or non-vendor, non-test file, plus a verified
   occurrence or symbol_present bound to the advisory, or a transitive_import
-  plus the first-party occurrence of that dependency.
+  plus the first-party occurrence of that dependency. A first-party function
+  that builds the reaching call's argument and applies what the advisory says
+  is missing (a minimum protocol version, a sanitizer, a size limit, an
+  explicit validation) is a control: quote the construction. A field tag
+  alone, recommended mTLS, or a control on only one branch does not establish
+  the category. The runtime annotates whether the quoted line lies on the
+  measured reaching path as control_on_path; that location fact never judges
+  whether the control blocks this vulnerability.
 - false_positive: verified quote of the mapping mismatch from a
   first-party .go file or another non-test file in the snapshot root.
 - uncertain: no positive claim; use when the snapshot cannot settle it.
@@ -461,14 +499,7 @@ func BuildUserPrompt(cfg *Config, adv *Advisory, g *ModuleGraph, seed []Observat
 	writeDependencySources(&b, cfg, adv, g)
 	b.WriteString("\n")
 
-	var readMeta map[reachingReadKey]reachingReadMeta
-	for _, o := range seed {
-		if o.Kind == KindRead {
-			readMeta = reachingReadMetaForPrompt(cfg, adv, g)
-			break
-		}
-	}
-	writePreMeasuredObservations(&b, seed, readMeta)
+	writePreMeasuredObservations(&b, seed, controlHits(adv, seed))
 
 	b.WriteString("## Advisory (JSON)\n")
 	writeAdvisoryJSON(&b, adv)
@@ -482,6 +513,7 @@ func BuildUserPrompt(cfg *Config, adv *Advisory, g *ModuleGraph, seed []Observat
 	b.WriteString("- search {\"subject\":\"literal text\",\"scope\":\"first_party|all_go|vendor|repo|module:<module path>\"} — literal occurrences, one hit per line.\n")
 	b.WriteString("- symbols {\"subject\":\"Identifier\",\"scope\":\"first_party|all_go|vendor|repo|module:<module path>\"} — Go declarations of the identifier.\n")
 	b.WriteString("- modules {\"path\":\"example.com/dep\"} or {} — installed versions and advisory-affected status.\n")
+	b.WriteString("- toolchain {} — the snapshot go.mod's go and toolchain directives; the version fact for a stdlib advisory entry.\n")
 	b.WriteString("- fixcheck {\"module\":\"example.com/dep\"} — advisory symbols compared between the installed version and the first fixed release; status identical|differs|unknown.\n")
 	b.WriteString("- releasecheck {\"module\":\"example.com/dep\"} — every advisory package compared between the vendor tree and the published release at the installed version; status identical|differs|unknown. A replacement or an unvendored snapshot never verifies.\n")
 	b.WriteString("- generated {\"dependency\":\"example.com/gen/wrapper\"} — a vendored wrapper the product imports that imports a non-importable plugin/ or internal/ advisory package; reports generator binaries, header-matched artifacts, installed-only and fixed-only emitted lines, and status pre_fix|fixed|unknown. Positive evidence only; never an absence.\n")
@@ -498,6 +530,10 @@ func writeRelevantModules(b *strings.Builder, adv *Advisory, g *ModuleGraph) {
 	}
 	for _, p := range adv.GoPackages() {
 		pkg := strings.TrimSpace(p.Package)
+		if pkg == stdlibPackage {
+			b.WriteString("- stdlib: the standard library; its version is the measured toolchain, not a selected module\n")
+			continue
+		}
 		if pkg == "" {
 			pkg = "(unnamed package)"
 		}
@@ -532,6 +568,10 @@ func writeDependencySources(b *strings.Builder, cfg *Config, adv *Advisory, g *M
 	for _, p := range pkgs {
 		pkg := strings.TrimSpace(p.Package)
 		if pkg == "" {
+			continue
+		}
+		if pkg == stdlibPackage {
+			b.WriteString("- stdlib: the standard library ships with the toolchain; no module source is materialized\n")
 			continue
 		}
 		mod, resolved := sourceModuleForPackage(s, pkg)
@@ -604,68 +644,211 @@ func longestPrefixKey[V any](m map[string]V, pkg string, keep func(V) bool) stri
 // facts. A seeded read is a reaching-site read and belongs to its own group,
 // which comes first and has its own result and section budgets; the other
 // pre-measured facts keep theirs. Each observation and its id appear once.
-type reachingReadKey struct {
-	path  string
-	start int
-	end   int
-}
-
+// The reaching group ends with the measured control candidates, even when it
+// holds no read.
+//
+// reachingReadMeta is the presentation context of one seeded reaching read.
+// callLine moves the result window toward the call; context labels a name-only
+// caller frame; args are the traced argument headers; built marks a builder
+// declaration read that names the argument it builds. It is display context
+// only: canonical read bytes, Args and Hash are unaffected.
 type reachingReadMeta struct {
 	callLine int
 	context  bool
+	args     []reachingArg
+	built    bool
 }
 
-// reachingReadMetaForPrompt maps a seeded reaching read to its first reaching
-// call line and to whether it is a name-only caller frame. The map lets the
-// prompt move its 4 KiB window toward the call and label heuristic frames as
-// context; it is computed once per prompt, never cached globally.
-func reachingReadMetaForPrompt(cfg *Config, adv *Advisory, g *ModuleGraph) map[reachingReadKey]reachingReadMeta {
-	if cfg == nil || adv == nil || strings.TrimSpace(cfg.Case.RepoPath) == "" {
+// controlHit is one measured control candidate: the first sorted first-party
+// witness of a control token extracted from the advisory prose.
+type controlHit struct {
+	token string
+	path  string
+	line  int
+}
+
+// controlHits joins the extracted control tokens with the successful
+// pre-measured first-party searches. A failed search, a zero-hit result, another
+// scope and a session observation are not evidence; the first sorted
+// path:line witness per token wins.
+func controlHits(adv *Advisory, seed []Observation) []controlHit {
+	tokens := advisoryControlTokens(adv)
+	if len(tokens) == 0 {
 		return nil
 	}
-	env := Env{Repo: cfg.Case.RepoPath, Sources: cfg.Sources, Advisory: adv, Graph: g}
-	sites, err := reachingSites(context.Background(), env, adv)
-	if err != nil {
-		return nil
+	wanted := make(map[string]bool, len(tokens))
+	for _, token := range tokens {
+		wanted[token] = true
 	}
-	meta := map[reachingReadKey]reachingReadMeta{}
-	for _, site := range sites {
-		spec, ok := reachingReadSpec(site)
-		if !ok || spec.kind != KindRead {
+	searches := map[string]Observation{}
+	for _, o := range seed {
+		if o.Kind != KindSearch || o.Error != "" {
 			continue
 		}
-		path, _ := obsArgString(spec.args, "path")
-		start, startOK := obsArgInt(spec.args, "start")
-		end, endOK := obsArgInt(spec.args, "end")
-		if path == "" || !startOK || !endOK {
+		// Session and runtime observations are interactive measurements, not
+		// the seed plan; they never nominate a control candidate.
+		if strings.HasPrefix(o.ID, "obs-") || strings.HasPrefix(o.ID, "rt-") {
 			continue
 		}
-		key := reachingReadKey{path: normalizeGatePath(path), start: start, end: end}
-		if _, exists := meta[key]; exists {
+		subject, _ := obsArgString(o.Args, "subject")
+		scope, _ := obsArgString(o.Args, "scope")
+		if !wanted[subject] || scope != string(ScopeFirstParty) {
 			continue
 		}
-		meta[key] = reachingReadMeta{
-			callLine: reachingFirstCall(site),
-			context:  site.depth > 0 && !site.proven,
+		if _, seen := searches[subject]; seen {
+			continue
 		}
+		searches[subject] = o
 	}
-	return meta
+	var hits []controlHit
+	for _, token := range tokens {
+		o, ok := searches[token]
+		if !ok {
+			continue
+		}
+		path, line, ok := firstSearchWitness(o.Result)
+		if !ok {
+			continue
+		}
+		hits = append(hits, controlHit{token: token, path: path, line: line})
+	}
+	return hits
 }
 
-func reachingReadMetaForObservation(o Observation, meta map[reachingReadKey]reachingReadMeta) reachingReadMeta {
-	if len(meta) == 0 || o.Kind != KindRead {
-		return reachingReadMeta{}
+// firstSearchWitness returns the first hit line of a search result:
+// "path:N: text". The header line and anything that is not a hit are skipped.
+func firstSearchWitness(result string) (string, int, bool) {
+	lines := strings.Split(result, "\n")
+	for _, line := range lines[1:] {
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 || parts[0] == "" {
+			continue
+		}
+		lineNumber, err := strconv.Atoi(parts[1])
+		if err != nil || lineNumber < 1 {
+			continue
+		}
+		return parts[0], lineNumber, true
 	}
-	path, _ := obsArgString(o.Args, "path")
-	start, startOK := obsArgInt(o.Args, "start")
-	end, endOK := obsArgInt(o.Args, "end")
-	if path == "" || !startOK || !endOK {
-		return reachingReadMeta{}
-	}
-	return meta[reachingReadKey{path: normalizeGatePath(path), start: start, end: end}]
+	return "", 0, false
 }
 
-func writePreMeasuredObservations(b *strings.Builder, seed []Observation, meta map[reachingReadKey]reachingReadMeta) {
+// controlCheckInstruction is the one continuation turn sent when an accepted
+// vulnerable answer has measured control signals. The four substitutions name
+// the advisory tokens, the measured hit locations, the reaching-call arguments
+// and the sources those arguments come from.
+const controlCheckInstruction = "The advisory names %s; first-party code sets or reads them at %s, " +
+	"and the reaching call receives %s from %s. Before answering vulnerable, decide whether a control " +
+	"the product applies at that site, or the origin of that input, makes the vulnerability not " +
+	"exploitable; if so answer the matching requires_* or *_protected category and quote the " +
+	"construction or the configuration load. Reply with the complete final answer."
+
+// controlCheckFeedback is the user turn that challenges an accepted positive.
+// Hits and Args are the measured signals; Instruction states the rule. The
+// unexported locations are the ordered token and source locations the open
+// question repeats; they never travel in the JSON turn.
+type controlCheckFeedback struct {
+	Hits        []string `json:"hits"`
+	Args        []string `json:"args"`
+	Instruction string   `json:"instruction"`
+
+	locations []string
+}
+
+// controlCheckEnvelope encloses the one control-check turn.
+type controlCheckEnvelope struct {
+	ControlCheck controlCheckFeedback `json:"control_check"`
+}
+
+// question states the unresolved control candidates in the decision's open
+// questions.
+func (f controlCheckFeedback) question() string {
+	if len(f.locations) == 0 {
+		return ""
+	}
+	return "control candidates were not addressed: " + strings.Join(f.locations, ", ")
+}
+
+// controlCheckFeedbackFor builds the challenge from the successful pre-measured
+// seeds, never from a new repository search or the rendered prompt. Hits are
+// the first-party control-search witnesses; Args are the traced arguments the
+// reaching call receives from a proven first-party builder or a measured
+// configuration field. A plain parameter, an untagged field, an unknown, a
+// literal or a zero-hit search is not a signal, and no signal means no turn.
+func controlCheckFeedbackFor(adv *Advisory, seed []Observation) (controlCheckFeedback, bool) {
+	feedback := controlCheckFeedback{Hits: []string{}, Args: []string{}}
+	var tokens, hitLocations, arguments, sources []string
+	locations := map[string]bool{}
+	addLocation := func(location string) {
+		if location == "" || locations[location] {
+			return
+		}
+		locations[location] = true
+		feedback.locations = append(feedback.locations, location)
+	}
+	for _, hit := range controlHits(adv, seed) {
+		witness := fmt.Sprintf("%s at %s:%d", hit.token, hit.path, hit.line)
+		feedback.Hits = append(feedback.Hits, witness)
+		tokens = append(tokens, hit.token)
+		hitLocations = append(hitLocations, fmt.Sprintf("%s:%d", hit.path, hit.line))
+		addLocation(witness)
+	}
+	// A builder declaration read repeats the argument that the reaching
+	// function's read already carries; only that read owns the call location.
+	seenFacts := map[string]bool{}
+	for _, o := range seed {
+		if o.Kind != KindRead || o.Error != "" || o.readMeta == nil ||
+			o.readMeta.built || o.readMeta.context {
+			continue
+		}
+		if strings.HasPrefix(o.ID, "obs-") || strings.HasPrefix(o.ID, "rt-") {
+			continue
+		}
+		path, _ := obsArgString(o.Args, "path")
+		for _, arg := range o.readMeta.args {
+			var builder bool
+			switch {
+			case arg.kind == reachingArgCall && arg.builder != nil:
+				builder = true
+			case arg.kind == reachingArgField && arg.config:
+			default:
+				continue
+			}
+			fact := fmt.Sprintf("arg %d: %s <- %s %s", arg.pos, arg.text, arg.kind, arg.description)
+			source := arg.description
+			location := fmt.Sprintf("%s:%d", path, arg.callLine)
+			if builder {
+				fact += fmt.Sprintf(" at %s:%d", arg.builder.path, arg.builder.declLine)
+				source = fmt.Sprintf("first-party call %s at %s:%d",
+					arg.builder.name, arg.builder.path, arg.builder.declLine)
+				location = fmt.Sprintf("%s:%d", arg.builder.path, arg.builder.declLine)
+			}
+			if arg.callLine > 0 && path != "" {
+				fact += fmt.Sprintf(" (reaching call %s:%d)", path, arg.callLine)
+				source += fmt.Sprintf(" (reaching call %s:%d)", path, arg.callLine)
+			}
+			if seenFacts[fact] {
+				continue
+			}
+			seenFacts[fact] = true
+			feedback.Args = append(feedback.Args, fact)
+			arguments = append(arguments, fmt.Sprintf("arg %d: %s", arg.pos, arg.text))
+			sources = append(sources, source)
+			addLocation(fmt.Sprintf("arg %d at %s", arg.pos, location))
+		}
+	}
+	if len(feedback.Hits) == 0 && len(feedback.Args) == 0 {
+		return controlCheckFeedback{}, false
+	}
+	feedback.Instruction = fmt.Sprintf(controlCheckInstruction,
+		nonEmpty(strings.Join(tokens, ", "), "none"),
+		nonEmpty(strings.Join(hitLocations, ", "), "none"),
+		nonEmpty(strings.Join(arguments, ", "), "none"),
+		nonEmpty(strings.Join(sources, ", "), "none"))
+	return feedback, true
+}
+
+func writePreMeasuredObservations(b *strings.Builder, seed []Observation, hits []controlHit) {
 	if len(seed) == 0 {
 		return
 	}
@@ -678,28 +861,33 @@ func writePreMeasuredObservations(b *strings.Builder, seed []Observation, meta m
 		}
 		ordinary = append(ordinary, o)
 	}
+	var footer strings.Builder
+	for _, hit := range hits {
+		fmt.Fprintf(&footer, "control candidate: %s at %s:%d\n", hit.token, hit.path, hit.line)
+	}
 	writeObservationGroup(b,
 		"## Reaching sites\n",
 		"First-party functions that call an advisory import, and their caller frames,\n"+
 			"read from the snapshot. They are ordinary citable observations: cite them\n"+
 			"by id exactly like any pre-measured fact. A caller frame marked as context\n"+
 			"is not a proven call edge.\n\n",
-		reachingSectionPromptLimit, "reaching-site reads", reaching, meta)
+		reachingSectionPromptLimit, "reaching-site reads", reaching, footer.String())
 	writeObservationGroup(b,
 		"## Pre-measured observations\n",
 		"The runtime already measured these facts; they are ordinary citable\n"+
 			"observations. Cite them by id, for example \"observations\":[\"pre-7\"].\n"+
 			"Re-running one of them is allowed but not required.\n\n",
-		preMeasureSectionPromptLimit, "pre-measured observations", ordinary, nil)
+		preMeasureSectionPromptLimit, "pre-measured observations", ordinary, "")
 }
 
 // writeObservationGroup renders one group of seeded observations under its own
-// byte cap. The heading, the introduction and the omission notice are inside
-// the cap, and truncation is presentation-only: the canonical observation text
-// is never bounded here. A truncated group names every omitted observation by
-// id, kind and arguments so the model can re-run it.
-func writeObservationGroup(b *strings.Builder, heading, intro string, cap int, noun string, obs []Observation, meta map[reachingReadKey]reachingReadMeta) {
-	if len(obs) == 0 {
+// byte cap. The heading, the introduction, the omission notice and the footer
+// are inside the cap, and truncation is presentation-only: the canonical
+// observation text is never bounded here. A truncated group names every
+// omitted observation by id, kind and arguments so the model can re-run it.
+// The footer is reserved before the read windows are allocated and stays last.
+func writeObservationGroup(b *strings.Builder, heading, intro string, cap int, noun string, obs []Observation, footer string) {
+	if len(obs) == 0 && footer == "" {
 		return
 	}
 	var section strings.Builder
@@ -707,9 +895,9 @@ func writeObservationGroup(b *strings.Builder, heading, intro string, cap int, n
 	section.WriteString(intro)
 	written := 0
 	for i, o := range obs {
-		block := preMeasurePromptBlock(o, reachingReadMetaForObservation(o, meta))
+		block := preMeasurePromptBlock(o)
 		notice := gateOmissionNotice(obs[i+1:], noun)
-		if section.Len()+len(block)+len(notice) > cap {
+		if section.Len()+len(block)+len(notice)+len(footer) > cap {
 			break
 		}
 		section.WriteString(block)
@@ -717,11 +905,17 @@ func writeObservationGroup(b *strings.Builder, heading, intro string, cap int, n
 	}
 	if written < len(obs) {
 		notice := gateOmissionNotice(obs[written:], noun)
-		if section.Len()+len(notice) > cap {
-			notice = truncateForPrompt(notice, cap-section.Len())
+		// Keep one byte for the newline that separates a truncated notice from
+		// the footer.
+		if available := cap - section.Len() - len(footer) - 1; available > 0 {
+			notice = truncateForPrompt(notice, available)
+			section.WriteString(notice)
+			if !strings.HasSuffix(notice, "\n") {
+				section.WriteString("\n")
+			}
 		}
-		section.WriteString(notice)
 	}
+	section.WriteString(footer)
 	section.WriteString("\n")
 	b.WriteString(section.String())
 }
@@ -748,9 +942,13 @@ func gateOmissionNotice(obs []Observation, noun string) string {
 // The govulncheck block is the authoritative call graph and may use a larger
 // budget than an ordinary scan, whose facts are short. A seeded read is a
 // reaching-site read and uses its own budget; when the byte cut would hide
-// the reaching call, its window moves toward the call.
+// the reaching call, its window moves toward the call. Argument and builder
+// headers are display context and share that byte budget with the body.
 func preMeasurePromptBlock(o Observation, optional ...reachingReadMeta) string {
 	meta := reachingReadMeta{}
+	if o.readMeta != nil {
+		meta = *o.readMeta
+	}
 	if len(optional) > 0 {
 		meta = optional[0]
 	}
@@ -765,20 +963,61 @@ func preMeasurePromptBlock(o Observation, optional ...reachingReadMeta) string {
 	case KindRead:
 		limit = reachingResultPromptLimit
 	}
+	header := ""
+	if o.Kind == KindRead && o.Error == "" {
+		header = reachingArgHeader(meta)
+	}
+	if half := limit / 2; half > 0 && len(header) > half {
+		header = truncateForPrompt(header, half)
+	}
+	bodyLimit := limit - len(header)
+	if bodyLimit < 1 {
+		bodyLimit = 1
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s | %s | %s\n", o.ID, o.Kind, args)
 	if o.Kind == KindRead && meta.context {
 		b.WriteString("note: caller frame is context; the call edge to the reaching function is not proven\n")
 	}
+	b.WriteString(header)
 	if o.Error != "" {
 		b.WriteString("error: ")
-		b.WriteString(truncateForPrompt(o.Error, limit))
+		b.WriteString(truncateForPrompt(o.Error, bodyLimit))
 	} else if o.Kind == KindRead && meta.callLine > 0 {
-		b.WriteString(reachingPromptResult(o.Result, meta.callLine, limit))
+		b.WriteString(reachingPromptResult(o.Result, meta.callLine, bodyLimit))
 	} else {
-		b.WriteString(truncateForPrompt(o.Result, limit))
+		b.WriteString(truncateForPrompt(o.Result, bodyLimit))
 	}
 	b.WriteString("\n\n")
+	return b.String()
+}
+
+// reachingArgHeader renders the display-only lines that precede one reaching
+// read: one arg line per traced argument, grouped by the call that took them,
+// or the built-by line of a builder declaration read.
+func reachingArgHeader(meta reachingReadMeta) string {
+	if len(meta.args) == 0 {
+		return ""
+	}
+	if meta.built {
+		arg := meta.args[0]
+		if arg.builder == nil {
+			return ""
+		}
+		return fmt.Sprintf("arg %d built by %s at %s:%d\n",
+			arg.pos, arg.builder.name, arg.builder.path, arg.builder.declLine)
+	}
+	var b strings.Builder
+	lastPos := token.NoPos
+	for _, arg := range meta.args {
+		if arg.callPos != lastPos {
+			if arg.callLine > 0 {
+				fmt.Fprintf(&b, "call at line %d:\n", arg.callLine)
+			}
+			lastPos = arg.callPos
+		}
+		fmt.Fprintf(&b, "arg %d: %s <- %s %s\n", arg.pos, arg.text, arg.kind, arg.description)
+	}
 	return b.String()
 }
 

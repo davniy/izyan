@@ -28,7 +28,8 @@ classification after a primary abstention.
 
 There is no per-CVE, per-CWE or per-product code. The whole measurement surface
 is a handful of primitives (read, literal search, Go declaration lookup,
-module-version lookup, allowlisted reference fetch, fix comparison) over two
+module-version lookup, a measured `go.mod` toolchain fact, allowlisted
+reference fetch, fix comparison) over two
 source sets (the snapshot and the pinned source of the affected dependency
 modules), at most one call-graph scan (pre-measured in `always`, applied after
 the session in `lazy`, absent in `off`), and the claim predicates below.
@@ -39,7 +40,9 @@ the session in `lazy`, absent in `off`), and the claim predicates below.
 |---|---|
 | `internal/triage/types.go` | the shared contract: categories, verdicts, observations, claims, advisory, module graph, config, bench |
 | `internal/triage/advisory.go` | resolve CVE/GHSA/GO to a normalized `Advisory` (OSV API, alias merge, disk cache) |
-| `internal/triage/modules.go` | `LoadModuleGraph`: `vendor/modules.txt` or `go.mod`, no toolchain |
+| `internal/triage/modules.go` | `LoadModuleGraph`: `vendor/modules.txt` or `go.mod`, plus the root `go`/`toolchain` directives; no toolchain invocation |
+| `internal/triage/entries.go` | stable advisory-entry indices and the measured ownership helpers every claim uses |
+| `internal/triage/toolchain.go` | `measureToolchain`: the snapshot `go.mod` fact for a `stdlib` entry |
 | `internal/triage/modsrc.go` | where a dependency's source can be read: vendor tree, module cache, or `go mod download` into the run cache |
 | `internal/triage/observe.go` | execute and replay the observation kinds, with scan coverage |
 | `internal/triage/generated.go` | the `generated` measurement: generator binaries, header-matched artifacts, installed-only and fixed-only emissions |
@@ -83,7 +86,8 @@ published release, and the selected path and version stay in `Modules`.
 | `read` | `path`, `start`, `end`, optional `module` | `read <loc>:<start>-<end>` then numbered lines; max 240 lines; lines cut at 512 bytes; path must stay inside its source root |
 | `search` | `subject`, `scope` | `search <subject> scope=<scope> hits=<n> files=<n> skipped=<m>` then `path:line: text` sorted; max 200 hits |
 | `symbols` | `subject`, `scope` | `symbols <subject> scope=<scope> decls=<n> files=<n> skipped=<m>` then `path:line: text` |
-| `modules` | `path` (optional) | `modules <path\|all>` then `path version status` lines |
+| `modules` | `path` (optional) | `modules <path\|all>` then `path version status` lines; `stdlib` is never listed as an absent dependency |
+| `toolchain` | none | `toolchain minimum=<go directive> toolchain=<directive\|none> status=measured\|minimum\|unknown`, then for a minimum `limitation the go directive is a lower bound; the build toolchain is not pinned in the snapshot`, and for an unusable measurement `limitation no usable Go toolchain version is recorded in go.mod`. Reads the root snapshot `go.mod` on execution and replay; invokes no toolchain |
 | `fetch` | `url` | `fetch <url> bytes=<n> sha256=<h>` then body text; only advisory reference URLs; cached |
 | `fixcheck` | `module` | `fixcheck <module> installed=<v> fixed=<F> status=identical\|differs\|unknown` then one line per vulnerable package: `identical (N files)` or `differs (<changed files>)` |
 | `releasecheck` | `module` | `releasecheck <module> installed=<v> status=identical\|differs\|unknown` then one line per advisory package: `identical (N files)`, `differs (<changed files>)` or the unknown reason. Compares `vendor/<module>` with the published release at the installed version; a missing published copy, an unreadable file or an unvendored snapshot is `unknown` |
@@ -108,7 +112,7 @@ type `T`. A bare name never matches a qualified subject.
 |---|---|---|
 | `symbol_present` / `symbol_absent` | ≥1 / 0 declarations of `subject` in `scope` | the opposite |
 | `occurrence` / `absence` | ≥1 / 0 literal occurrences in `scope`; for an advisory symbol in `first_party` only files importing an advisory import path count (the package path and its children only when the advisory lists no import paths). For an import-path subject (contains `/`, no whitespace) only the complete quoted literal — `"<path>"` or the backtick spelling — counts, on a complete scan | the opposite |
-| `module_version` | `want == "absent"` and the module is absent, or the selected version equals `want`; a verified claim also carries `version_status` (`affected`, `not_affected` or `unknown`, from the advisory ranges) and `replaced_by` (empty when there is no replacement), and its reason ends with both | otherwise |
+| `module_version` | `want == "absent"` and the module is absent, or the selected version equals `want`; a verified claim also carries `version_status` (`affected`, `not_affected` or `unknown`, from the selected advisory entry's ranges) and `replaced_by` (empty when there is no replacement). For the advisory `stdlib` entry the subject is `stdlib`: the fact is the `toolchain` observation (no arguments), a concrete pin is compared with that entry's intervals, `want` may name the Go release (`go1.26.6`) or the classification (`affected`/`not_affected`), and a `go` directive alone verifies only `not_affected` when it is at or above every fixed release; otherwise the claim is UNVERIFIED with the limitation. `stdlib` is never an absent module | otherwise |
 | `fixed_code_present` | every non-test Go file of each advisory package of `subject` (a module) is byte-identical in the installed and the fixed release — the comparison unit is the package because a fix lands in a callee, not in the listed entry point | any file differs; unknown when nothing could be compared |
 | `release_code_matches` | `subject` is a module; every non-test Go file of each advisory package of that module is byte-identical between `vendor/<module>` and the published release at the installed version. The comparison is complete only when every advisory package was compared on both sides; a missing published copy, an unreadable file or an unvendored snapshot is unknown | any file differs |
 | `generated_code` | `subject` is a vendored wrapper package `D`; the re-executed `generated` measurement is `pre_fix`, the `transitive_import` of `D` verifies, and the first-party `occurrence` of `D` verifies. The verified claim records the module that owns the matched generator package | `fixed` refutes; `unknown`, a missing source or an absent first-party use is UNVERIFIED. It never supports a negative category |
@@ -176,6 +180,21 @@ backticks (and trims), so a subject claimed in its quoted import spelling binds
 the same path; a precise entry still admits only its exact package and import
 paths, so a quoted child path is rejected.
 
+Every normalized Go affected entry has a stable, zero-based index in advisory
+order. The verifier records the entry a claim's package, import path or symbol
+matched (`Claim.Entry`, runtime-only; `-1` when none or ambiguous); the model
+never supplies an index. A `vulnerable` form must pair the chosen present
+`module_version` with every verified reachability claim offered as evidence on
+one and the same entry; a mixed set is rejected with
+`vulnerable needs the module version and the reachability from one advisory entry; mixed: <entries>`.
+`code_not_present` and `code_not_reachable` must close **every** Go entry by its
+own claims; when some close and another stays open the reason is exactly
+`<category> closes entry <i> (<package>) but not entry <j> (<package>)`. A
+shared CVE id, a shared symbol name or a package-level govulncheck finding is
+never coverage of another entry. Runtime-synthesized requirements carry their
+entry and are re-verified against it; a shared observation may support several
+entry-specific claims, but each claim needs its own obligation and id.
+
 The CVE's OSV record can list `related` advisories; their Go affected entries are
 merged into the advisory (each entry keeps its `Source`), because a CVE often
 covers more Go modules than the primary record names.
@@ -196,12 +215,16 @@ A form met only through verified supporting claims is accepted, and every basis
 entry it supplies records the literal suffix ` (supporting claims)`; a failed
 supporting claim neither counts nor vetoes. Claims are never relabelled and the
 decisive counters count only decisive claims.
-The *release not affected* form is a complete-coverage rule: every advisory Go
-module must be an unreplaced selected module whose installed release
-`ClassifyVersion` reports `not_affected`, with `module_version` at the installed
+The *release not affected* form is a complete-coverage rule per advisory
+entry: each entry's module must be an unreplaced selected module whose installed
+release that entry's own ranges exclude, with `module_version` at the installed
 version, a `release_code_matches` when vendored, and — unless that release match
 verifies — first-party absence of every listed symbol (or of every listed import
-path, using the package when an entry lists none). A verified release match on a
+path, using the package when an entry lists none). A `stdlib` entry is closed by
+the measured toolchain: a concrete pin outside its intervals, or a `go` directive
+at or above every fixed release; it needs the first-party code evidence but
+never a `release_code_matches` (`stdlib` is not in `vendor/`, and a search for
+the pseudo-module name is not code evidence). A verified release match on a
 vendored snapshot is the code proof and waives the first-party absence; on an
 unvendored snapshot, or without a verified match, the absence stays required. A
 single affected, unknown, unresolved or replaced module leaves the set
@@ -217,8 +240,8 @@ entry with ` (supporting claims)` when the form rests on supporting evidence.
 No basis is ever prepended to a verdict another form carried, and a
 model-authored complete release proof keeps exactly its original claims. A
 partial proof publishes nothing and adds one open question naming the uncovered
-modules or paths; when no module qualified, the open question names the first
-unmet requirement per module (`module_version`, `release_code_matches`,
+entries or paths; when no entry qualified, the open question names the first
+unmet requirement per entry (`module_version`, `release_code_matches`,
 `symbol_absent` or `absence`). An advisory path that resolves to no selected
 module stays an uncovered obligation even when a sibling path in the same entry
 resolves.
@@ -318,6 +341,25 @@ before answering `vulnerable`, and to quote a control the product applies at a
 reaching site with the matching `*_protected` category; it does not advertise
 that those categories accept an arbitrary quote.
 
+### Control quotes and `control_on_path`
+
+Every verified `quote` claim of a `*_protected` or `requires_*` answer carries
+`ControlOnPath` (`control_on_path`, always present in the claim JSON, including
+`false`). The runtime builds the reaching analysis once per verification,
+independently of prompt truncation, and re-measures the annotation on every
+replay: a decoded value never survives. The annotation is true only when the
+quote's matched span lies inside the cited first-party read **and** inside the
+declaration extent of a reaching function, a `proven` caller frame, or a
+first-party function that builds one of the reaching call's arguments. A
+name-only caller frame (context), an unrelated declaration in the same file, a
+matched occurrence outside the read window, a vendor or test file, a non-Go
+file and a missing source are `false`; the whole file, a search hit and the
+first textual occurrence in the file are never enough. The annotation is
+location evidence, not a verdict: the policy never reads it, quote admission is
+unchanged, and whether the quoted control blocks this vulnerability stays the
+investigator's judgment. `decision.md`'s Measurement section lists each
+verified control quote as `<claim id> (<subject>) = true|false`.
+
 ## Pre-measured observations
 
 Before the session the runtime runs the first pass an analyst would run and
@@ -325,7 +367,10 @@ hands the results to the model as ordinary citable observations (`pre-N`):
 the installed version of each advisory module, the first-party and
 whole-snapshot occurrences of each advisory import path, and for each advisory
 symbol its declarations, its call sites inside the dependency, and its
-first-party occurrences. An affected advisory module also gets a `fixcheck`;
+first-party occurrences. An advisory with a `stdlib` entry seeds one
+`toolchain {}` observation at the head of lexical work (after the eager
+govulncheck observation, when one exists); it does not seed `modules stdlib`,
+fetch standard-library source or treat `stdlib` as an absent dependency. An affected advisory module also gets a `fixcheck`;
 a module installed at a `not_affected` release gets a `releasecheck`, even
 when the published copy is unavailable, so the model sees why the code half of
 the release-not-affected form cannot close. The lexical pass runs in every
@@ -350,6 +395,28 @@ emitted immediately after the first `modules` observation, before its
 open the lexical work. They are ordinary observations and replay exactly like
 a session search.
 
+**Control searches.** From the same `summary` and `details`, outside backtick
+spans, the pass extracts the Go-looking identifiers the prose names: tokens of
+letters, digits, `_` and internal dots that either contain a dot between
+identifier characters (`tls.Config`, `tls.VersionTLS12`) or have two uppercase
+humps (`MinVersion`, `GetBool`; the initial capital counts as a hump, and a
+lowercase-leading `getBoolValue` has two later capitals). Advisory ids
+(`CVE-`, `GHSA-`, `GO-`), the advisory's package and import paths, its symbols
+and the already-searched symbol spellings are excluded, as are backtick spans.
+An id or a slash-containing path spelling is consumed whole before tokenizing,
+so the domain of an excluded path and the prefix of an id never leak a
+fragment; a decimal version is never an identifier. Duplicates are dropped, the
+order of appearance is kept and at most six tokens are searched. Each token
+becomes one ordinary `search <token> first_party`, emitted after the
+prerequisite pairs and before the comparisons and bulk seeds, deduplicated
+against any identical subject and scope. When at least one control search has
+first-party hits, the `## Reaching sites` group ends with one
+`control candidate: <token> at <path>:<line>` line per hit token, using the
+first sorted witness; a zero-hit or vendor-only token produces no line. The
+citable search block itself stays in `## Pre-measured observations` exactly
+once. A control candidate nominates a question; it never establishes a
+mitigation.
+
 **Reaching sites.** The runtime parses first-party non-test source once and
 finds every function whose body calls a package the advisory names: a selector
 on the file's binding for an exact advisory import path, or for a package
@@ -358,12 +425,40 @@ resolved from the imported package clause, not guessed from the path; a
 dot/blank import or a shadowed base is skipped. The reads are seeded in a
 separate `## Reaching sites` group before `## Pre-measured observations`: at
 most three reaching functions ordered by file and first call, emitted first,
-then their caller frames breadth-first to depth two, at most six distinct
-reads. A read starts at `max(declaration line, first qualifying call line -
-25)` and ends at `min(function end, start + 79)`, inclusive, so one read is at
-most 80 lines. A caller frame found only by the invoked name (`name(`) is
-labelled context, never a bound call edge. No reaching function means no
-read.
+then the unique one-hop builders of their arguments in root/call/argument
+order, then their caller frames breadth-first to depth two, at most six
+distinct reads and at most four builder reads, deduplicated by declaration.
+A read starts at `max(declaration line, first qualifying call line - 25)` and
+ends at `min(function end, start + 79)`, inclusive, so one read is at most 80
+lines; a builder read starts at its declaration and follows the same 80-line
+bound. A caller frame found only by the invoked name (`name(`) is labelled
+context, never a bound call edge. No reaching function means no read.
+
+Each selected reaching read carries the arguments of its reaching calls, one
+header line per argument: `arg <position>: <text> <- <call|field|literal|
+unknown> <description>`, grouped under `call at line <N>:` when the function
+makes more than one qualifying call. The trace is syntactic and local to the
+function: a plain identifier resolves to its most recent assignment in the
+same lexical scope, with the right-hand side resolved before the write and
+parallel assignments paired positionally; block shadowing is respected. A
+range value inherits the origin of a known range expression, an index is not
+its value, and a bare parameter is unknown. A selector on a parameter or a
+typed local is a field; it is marked `config` only when the resolved final
+field of a first-party struct carries a `yaml`, `json` or `mapstructure` tag,
+and the tag is never taken as proof of who writes the value. Direct, assigned
+and composite literals are literal; a direct or assigned first-party
+invocation is a call. A value written on only one branch, in a loop, through a
+selector, or after its address escaped is unknown, never the convenient last
+textual write; unresolved selectors and calls are unknown too. For an
+argument built by a unique proven first-party function or method, the plan
+also emits the ordinary numbered read of that declaration, with the header
+`arg <position> built by <function> at <path>:<line>`. The builder is resolved
+by declaration and call-site receiver: a name-only match, a same-spelled
+method on another receiver, a shadowed local or a dependency call seeds
+nothing, and a builder that calls a second builder is not followed. An
+argument still has its origin when its builder read did not fit the budget.
+The argument headers and the control footer are display context: they never
+change the canonical read bytes, its `args` or its hash.
 
 **Generated code.** When the advisory names a non-importable `plugin/` or
 `internal/` path, a vendored package `D` directly imports that path, and
@@ -384,8 +479,12 @@ and a decisive `generated_code` is refused in every negative category.
 
 The two groups have independent presentation budgets: one reaching read may
 use 4 KiB and the whole group 16 KiB, while an ordinary pre-measured result
-keeps 1536 bytes and the whole ordinary section 28 KiB. Headings, separators
-and the omission notice are inside each cap, and an overflow in one group does
+keeps 1536 bytes and the whole ordinary section 28 KiB. A reaching read's
+argument or builder headers share its 4 KiB with the body. In the reaching
+group the heading, the introduction, every header and body, the control footer,
+the separators and the omission notice share the 16 KiB; the footer is
+reserved before the read windows are allocated and stays the last content of
+the group, even when the group holds no read. An overflow in one group does
 not consume the other's allowance. Truncation is presentation-only: canonical
 observation text and its hash are never bounded.
 
@@ -578,7 +677,8 @@ when the group kill was delivered.
 Timing: `timing.scan_ms` is the eager pre-measurement in `always`, the one
 lazy `RunGovulncheck` call in `lazy`, and zero when no scan ran. The primary
 session's `timing.model_ms` ends before the lazy scan: the scan and its
-continuation are not charged to the model session.
+continuation are not charged to the model session. The control-check turn is a
+model call, not a scan, and its time is added to `timing.model_ms`.
 
 ## Continuations and the second investigator
 
@@ -596,16 +696,50 @@ line is not reachability evidence. There is no second call-graph turn. A
 failed continuation keeps the previous answer and is recorded as a warning,
 shown on the report card; a non-`ok` lazy scan records its status there too.
 
+A control-check turn challenges an accepted `vulnerable` answer when the
+pre-measured seeds carry a measured signal: a first-party hit of a control
+identifier extracted from the advisory prose, or a reaching-call argument
+traced to a proven first-party builder or a config-tagged configuration field.
+The turn is
+`{"control_check":{"hits":["<token> at <path>:<line>"],"args":["arg <position>: … <- …"],"instruction":"…"}}`;
+`hits` and `args` are ordered and encode a missing side as `[]`, and the
+instruction names the tokens, locations, arguments and sources and asks for a
+complete final answer with the matching `requires_*` or `*_protected` category
+and a quote of the construction or the configuration load. It runs after the
+lazy scan and any call-graph turn have settled which primary answer survived,
+and before the release closure judges the replacement. Exactly one completion
+is attempted: a tool request, malformed or invalid reply, provider failure,
+exhausted budget or interrupted verification keeps the previous verified
+answer and records `control-check continuation failed: <reason>` as a warning.
+A valid replacement is verified like any final answer and may publish a
+mitigation or a rejected (`UNKNOWN`) answer with its failed decisive claim. When
+an accepted `vulnerable` answer still stands after the release closure, the
+decision records `control candidates were not addressed: <tokens/locations>`
+as an open question. A case without a signal gets no turn, and the second
+investigators never run this challenge.
+
 The case deadline publishes `UNKNOWN` only when no accepted answer exists. An
 answer the policy accepted is complete once its claims are verified; when the
 deadline passes during that last verification pass the verdict stands and the
 overrun is recorded as a warning. Runs 14 and 15 lost an accepted, correct
 answer on rancher CVE-2025-58181 to the earlier rule that discarded it.
 
-When the result is still `UNKNOWN` and a fallback model is configured, a second
-investigator runs the same session from scratch under the same policy. Its
-verified answer decides; the report keeps both outcomes. The fallback is a
-generic second opinion — no model-specific code.
+When the result is still `UNKNOWN` and fallback models are configured, every
+second investigator runs the same session from scratch under the same policy
+and in parallel. The result stays `UNKNOWN` when none of them is accepted. When
+exactly one distinct verdict is accepted — even from investigators with
+different negative categories — the first accepted answer in configuration
+order is published, as before; the report keeps every investigator's outcome,
+model, summary and claims. When two accepted investigators disagree on the
+verdict (`EXPLOITABLE` against `NOT_AFFECTED`), no answer is published: the
+decision keeps the primary's unaccepted evidence and model, stays `UNKNOWN`,
+and records
+`accepted fallback investigators disagree: <index>:<model> (<category>), <index>:<model> (<category>)`
+in its open questions, in configuration order with zero-based indices. Each
+accepted investigator's verified claims and their observation citations are
+kept under that investigator in `fallbacks` and shown under its own heading on
+the card. Reordering the investigators cannot change the conflict outcome; the
+fallback mechanism stays a generic second opinion — no model-specific code.
 
 ## Session protocol
 
@@ -631,7 +765,11 @@ with `error` set, never a negative.
 `decision.json` (schema `lean-triage/v1`): case, verdict, category, summary,
 claims with per-claim status and reason, policy result, model, usage, advisory;
 `warning` for non-fatal problems, `timing` for the case time split between the
-scan, the model session and the second investigators. `runtime_observations`
+scan, the model session and the second investigators. `fallbacks` records every
+second investigator's model, category, accepted flag, verdict, reasons, error,
+summary, verified claims and the `rt-*` observations those claims cite, in
+configuration order; a conflicting investigator's evidence never joins
+`claims`. `runtime_observations`
 (omitted when empty) carries the full id, kind, args, result and hash of every
 runtime-synthesized `rt-*` observation cited by the claims, so the published
 proof is reproducible from the artifacts rather than only from the transcript.

@@ -171,14 +171,16 @@ there. The measured binding is role-specific: a bound identifier can only be a
 symbol, a bound path can only be an import. An unbound supporting claim is
 ignored; an unbound decisive claim is a rejection with its reason.
 An import path with an `internal` or `plugin` segment cannot be imported by a
-product, so its absence proves nothing; importability is checked before any
-binding. A relative sub-package name is accepted for an absence only: when the
-shorter string never occurs, the full path cannot occur either. A dotted name
-without a slash is a symbol and never stands in for an import path. Every
-advisory-name comparison strips one pair of surrounding double quotes or
-backticks (and trims), so a subject claimed in its quoted import spelling binds
-the same path; a precise entry still admits only its exact package and import
-paths, so a quoted child path is rejected.
+product, so a first-party absence of it proves nothing; a closure-wide absence
+(`all_go`, `vendor` or `repo`) does, because no file of the snapshot — the
+dependency's own vendored source included — imports it. Importability is
+checked before any binding. A relative sub-package name is accepted for an
+absence only: when the shorter string never occurs, the full path cannot occur
+either. A dotted name without a slash is a symbol and never stands in for an
+import path. Every advisory-name comparison strips one pair of surrounding
+double quotes or backticks (and trims), so a subject claimed in its quoted
+import spelling binds the same path; a precise entry still admits only its
+exact package and import paths, so a quoted child path is rejected.
 
 Every normalized Go affected entry has a stable, zero-based index in advisory
 order. Assembly folds entries that name the same package path into one entry at
@@ -255,7 +257,25 @@ partial or missing-path rejection; and when some present entry closes through
 its own claims, the per-entry basis and the
 `<category> closes entry <i> (<package>) but not entry <j> (<package>)` reason
 stand unchanged. A refuted or unverified decisive claim still vetoes the whole
-answer, wide form included.
+answer, wide form included. A rejected `code_not_present` or
+`code_not_reachable` answer also reports its unmeasured obligations as
+`policy.obligations`: for every present entry left open after the per-entry
+loop and the advisory-wide fallback, the paths no verified `absence` of that
+exact subject covers (with the symbols the record attributes to each path, or
+the entry's symbols when the record predates `path_symbols`) and the entry's
+symbols no verified `symbol_absent`, `absence` or `symbol_not_live` covers. An
+absence claim (`absence` or `symbol_absent`) matches an advisory symbol by its
+last dot segment as well as its full name — an identifier absent everywhere
+implies the receiver-qualified symbol absent — and an `all_go` absence
+satisfies the first-party half of the entry forms; presence, occurrence and
+`symbol_live` keep the `isSymbolSubject` rule. When every listed path is
+already verified absent, the rendered instruction asks only for
+`symbol_absent` over `first_party` or `all_go`: the package has no declaration
+in the closure, so `symbol_not_live` can only return UNVERIFIED. An accepted
+answer and an absent (`module_not_in_build`) entry report none. The
+continuation turn carries the rendered lines from
+`PolicyResult.ObligationInstructions` to the model, so the next answer measures
+the named paths and symbols instead of abstaining.
 Runtime-synthesized requirements carry
 their entry and are re-verified against it; a shared observation may support
 several entry-specific claims, but each claim needs its own obligation and id.
@@ -277,8 +297,8 @@ record only when all of them agree.
 | Category | Required verified claims (any role) |
 |---|---|
 | `vulnerable` | `module_version` of an advisory module when the advisory names Go packages, with no verified `fixed_code_present` for that module, **and** one of: an `occurrence`/`symbol_present` of an advisory symbol in `first_party` (counted only in files importing an advisory import path); `symbol_live` inside the dependency plus an `occurrence` in `first_party` of an importable advisory import path; `transitive_import` plus the `occurrence` in `first_party` of that same dependency; or `generated_code(D)` plus `transitive_import(D)`, the `occurrence` in `first_party` of `D`, and an affected `module_version` of the module that owns the matched generator package — when a decisive `generated_code` is offered, an incomplete or mismatched quartet is rejected instead of falling back to the transitive form. A verified `govulncheck_reachable` corroborates and is listed in `Basis`; a verified `govulncheck_unreachable` (with no reachable) rejects. Rejected with `the installed release of <modules> is outside the advisory's affected ranges` when every verified `module_version` claim for an advisory module has `version_status=not_affected` and an empty `replaced_by`; an unknown, affected or replaced applicable claim prevents only that veto and does not prove vulnerable |
-| `code_not_present` | either a measured `absence` of **every** advisory import/package path over `all_go`/`vendor`/`repo` plus an absent `module_version` or a `symbol_absent` over the same broad scope (the absent module is a companion fact only, never a substitute for a path's measurement; a `stdlib` entry never uses it); or `fixed_code_present` plus `module_version` for that module — the installed pseudo-version already carries the fix; or the *release not affected* form: a verified present `module_version` for an advisory module with `version_status=not_affected` and empty `replaced_by`, plus a verified `release_code_matches` for that same module when the snapshot is vendored, plus, unless that release match verifies, a verified `symbol_absent` over `first_party` for every symbol the advisory lists for the module's packages, or — when it lists none — a verified `absence` over `first_party` of every advisory import path of that module (the package path when an entry lists none). A verified release match on a vendored snapshot is the code proof and waives the first-party absence. Basis `module_version:not_affected`. Each listed symbol or path needs its own claim; a parent, sibling or empty set never satisfies the form |
-| `code_not_reachable` | `govulncheck_unreachable` **or** one of: on any measured module graph, `absence` of every advisory package path and import path over `all_go` (nothing in the scanned closure imports any of them; a subset, parent or shorthand is rejected with the missing paths named; on an unvendored checkout the scan covers the checkout only and the basis records ` (checkout only)`); `absence` of an importable advisory import path over `first_party`/`all_go` plus `absence`/`symbol_absent` of an advisory symbol over `first_party`; `symbol_not_live` over `all_go` plus `absence`/`symbol_absent` of that symbol over `first_party`. Rejected when a verified `govulncheck_reachable` exists and the advisory names the vulnerable symbols: a package-level record makes govulncheck count every function of the module, so its trace says nothing about the bug and does not veto |
+| `code_not_present` | either a measured `absence` of **every** advisory import/package path over `all_go`/`vendor`/`repo` plus an absent `module_version` or a `symbol_absent` over `first_party` or the same broad scope (the absent module is a companion fact only, never a substitute for a path's measurement; a `stdlib` entry never uses it); or `fixed_code_present` plus `module_version` for that module — the installed pseudo-version already carries the fix; or the *release not affected* form: a verified present `module_version` for an advisory module with `version_status=not_affected` and empty `replaced_by`, plus a verified `release_code_matches` for that same module when the snapshot is vendored, plus, unless that release match verifies, a verified `symbol_absent` over `first_party` for every symbol the advisory lists for the module's packages, or — when it lists none — a verified `absence` over `first_party` of every advisory import path of that module (the package path when an entry lists none). A verified release match on a vendored snapshot is the code proof and waives the first-party absence. Basis `module_version:not_affected`. Each listed symbol or path needs its own claim; a parent, sibling or empty set never satisfies the form |
+| `code_not_reachable` | `govulncheck_unreachable` **or** one of: on any measured module graph, `absence` of every advisory package path and import path over `all_go` (nothing in the scanned closure imports any of them; a subset, parent or shorthand is rejected with the missing paths named; on an unvendored checkout the scan covers the checkout only and the basis records ` (checkout only)`); `absence` of an advisory import path over `first_party`/`all_go` (a non-importable `internal/`/`plugin/` path only over `all_go`) plus `absence`/`symbol_absent` of an advisory symbol over `first_party` or `all_go`; `symbol_not_live` over `all_go` plus `absence`/`symbol_absent` of that symbol over `first_party` or `all_go`. Rejected when a verified `govulncheck_reachable` exists and the advisory names the vulnerable symbols: a package-level record makes govulncheck count every function of the module, so its trace says nothing about the bug and does not veto |
 | `requires_configuration`, `requires_dependency`, `requires_environment` | a verified decisive quote of the blocking condition or control from a first-party or non-vendor, non-test file plus `occurrence`/`symbol_present` of advisory-named code, or `transitive_import` plus the first-party use of that dependency. When any `govulncheck_reachable` claim is verified, the decisive quote must carry `control_on_path=true`: an off-path control is rejected with `govulncheck finds a reachable vulnerable symbol (<finding ids>) and no quoted control is measured on that path; answer vulnerable and name the control as an open question`. The model judges whether the quoted condition actually blocks the exploit. The runtime annotates whether it matches the narrow opt-in flag gate (literal `Bool`/`BoolP` false-default registration or `GetBool` of the same literal key in a depth-zero reaching `if`) as `gate_verified`; the annotation is reported and never read by the policy. |
 | `compiler_protected`, `runtime_protected`, `perimeter_protected`, `mitigating_control_protected` | a verified `quote` of the control from a first-party or non-vendor, non-test file plus `occurrence`/`symbol_present` of advisory-named code, or `transitive_import` plus the first-party use of that dependency. The same `control_on_path` rule applies when a `govulncheck_reachable` claim is verified. |
 | `false_positive` | `quote` from a first-party file |
@@ -802,15 +822,22 @@ model call, not a scan, and its time is added to `timing.model_ms`.
 
 After verification the runtime may continue the session once per kind: an
 evidence repair when a decisive claim failed (the turn names each claim, the
-runtime's reason, and an existing observation that already measured it), a
-commit turn when the answer is `uncertain` or rejected with nothing to repair,
-and — in lazy mode, for a deciding scan — one call-graph turn when the answer
-is still not accepted. A best-effort scan never triggers this turn. The
+runtime's reason, and an existing observation that already measured it; it
+also carries the answer's unmeasured obligations and, for a generator veto,
+the generator limit), a commit turn when the answer is `uncertain` or rejected
+with nothing to repair (it carries the answer's unmeasured obligations when
+the policy listed any), and — in lazy mode, for a deciding scan — one
+call-graph turn when the answer is still not accepted. A best-effort scan
+never triggers this turn. The
 call-graph turn carries the full `gov-1` observation
 and states the rules: a verified `govulncheck_unreachable` alone decides
 `code_not_reachable`; a verified `govulncheck_reachable` only corroborates
 `vulnerable` and never replaces lexical evidence; a `record=package-level`
-line is not reachability evidence. There is no second call-graph turn. A
+line is not reachability evidence. The system prompt's govulncheck description
+states the generator limit: a generator's output is invisible to
+govulncheck, so `govulncheck_unreachable` returns UNVERIFIED on generated
+vulnerable code and cannot carry a negative; the lexical forms decide.
+There is no second call-graph turn. A
 failed continuation keeps the previous answer and is recorded as a warning,
 shown on the report card; a non-`ok` lazy scan records its status there too.
 
@@ -1249,6 +1276,18 @@ release-form ticket the human closed by upgrading, as before. The seven false
 positives are five symbol-occurrence positives (the bench labels them on data
 flow) and two transitive-form positives whose first-party use is a fuzz
 harness.
+
+After the final runs two continuation changes were measured on the twenty
+tickets the previous round had decided: a rejected negative reports its
+unmeasured paths and symbols (`policy.obligations`, with the symbols OSV
+attributes to each path) and the commit and repair turns carry them; a
+decisive `govulncheck` claim that fails on a generator is named as such. A
+closure-wide absence now covers an `internal/` advisory path, and symbol
+absence matches by last segment and over `all_go`. Four of six tickets of
+that shape decided correctly (`lexical:import_absence+symbol_absence`, 0
+false-safe); the grpc xDS tickets stay UNKNOWN because the vulnerable symbol
+is live in the vendored dependency and the true argument — the advisory's
+stated precondition (`xds.NewGRPCServer`) is not used — has no form yet.
 
 A corporate set of 99 tickets on two Go components (33 the human triage
 marked exploitable, 66 not) was run against those decisions before and after

@@ -100,7 +100,10 @@ Tools (all measurements are over the pinned snapshot):
            call trace, entry=first_party|vendor|test|none. Cite that
            observation; do not re-run the scan. When no block exists the call
            graph was not measured: decide lexically, do not cite
-           govulncheck_* claims; the runtime may show it later.
+           govulncheck_* claims; the runtime may show it later. A generator's
+           output is invisible to govulncheck: for an advisory whose vulnerable
+           code is generated, govulncheck_unreachable returns UNVERIFIED
+           (generator) and cannot carry a negative; use the lexical forms.
 - fetch    {"url":"https://..."} one advisory reference URL, verbatim text.
 Scopes:
 - first_party = non-test .go outside vendor/ and testdata/
@@ -309,7 +312,10 @@ vulnerable form must pair the module version and the reachability of one and
 the same entry; code_not_present and code_not_reachable must close every entry
 by its own claims. The runtime stamps the entry on each verified claim; you do
 not write an entry index. When two entries share a name or a CVE id, measure
-each entry's own package, import path or symbol.
+each entry's own package, import path or symbol. When the runtime lists
+unmeasured paths and symbols, measure them with the tools before answering; an
+answer that leaves a listed path of a present advisory entry unmeasured is
+rejected.
 
 - vulnerable: a verified occurrence or symbol_present of an advisory
   symbol (or its last dot segment) over first_party; OR a verified
@@ -517,7 +523,7 @@ func BuildUserPrompt(cfg *Config, adv *Advisory, g *ModuleGraph, seed []Observat
 	b.WriteString("- fixcheck {\"module\":\"example.com/dep\"} — advisory symbols compared between the installed version and the first fixed release; status identical|differs|unknown.\n")
 	b.WriteString("- releasecheck {\"module\":\"example.com/dep\"} — every advisory package compared between the vendor tree and the published release at the installed version; status identical|differs|unknown. A replacement or an unvendored snapshot never verifies.\n")
 	b.WriteString("- generated {\"dependency\":\"example.com/gen/wrapper\"} — a vendored wrapper the product imports that imports a non-importable plugin/ or internal/ advisory package; reports generator binaries, header-matched artifacts, installed-only and fixed-only emitted lines, and status pre_fix|fixed|unknown. Positive evidence only; never an absence.\n")
-	b.WriteString("- govulncheck {\"modules\":[\"example.com/dep\"]} — call-graph reachability scan; when the case carries a measured block, cite it rather than re-running. When it carries none, the call graph was not measured: decide from the lexical forms, do not cite govulncheck_* claims; the runtime may show it later.\n")
+	b.WriteString("- govulncheck {\"modules\":[\"example.com/dep\"]} — call-graph reachability scan; when the case carries a measured block, cite it rather than re-running. When it carries none, the call graph was not measured: decide from the lexical forms, do not cite govulncheck_* claims; the runtime may show it later. A generator's output is invisible to govulncheck: for an advisory whose vulnerable code is generated, govulncheck_unreachable returns UNVERIFIED (generator) and cannot carry a negative; use the lexical forms.\n")
 	b.WriteString("- fetch {\"url\":\"<advisory reference URL>\"} — verbatim reference text, allowlisted by the advisory.\n")
 	b.WriteString("Cite observation ids exactly as the runtime returns them (obs-1, obs-2, ...).\n")
 	return b.String()

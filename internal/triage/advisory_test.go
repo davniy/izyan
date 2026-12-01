@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -335,6 +336,46 @@ func TestLoadAdvisoryCache(t *testing.T) {
 		p := adv.GoPackages()[0]
 		if len(p.Intervals) != 2 || strings.Join(p.Symbols, ",") != "Alpha,Beta" || p.Source != "GO-2020-0002" {
 			t.Fatalf("merged cached entry = %+v, want both ranges and symbols with the shared source", p)
+		}
+	})
+
+	t.Run("cache without path symbols leaves attribution empty", func(t *testing.T) {
+		dir := t.TempDir()
+		cachePath := filepath.Join(dir, "advisory", "GO-2020-0003.v3.json")
+		if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// A v3 cache written before per-path attribution held only the
+		// entry-level symbol union; reading it must not invent path facts.
+		body, err := json.Marshal(Advisory{
+			SchemaVersion: AdvisorySchemaVersion,
+			ID:            "GO-2020-0003",
+			Affected: []AffectedPackage{{
+				Ecosystem:   "Go",
+				Package:     "example.com/lib",
+				ImportPaths: []string{"example.com/lib/a"},
+				Symbols:     []string{"Alpha"},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cachePath, body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		client := &http.Client{Transport: coreFactsRoundTripper(func(*http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("network disabled")
+		})}
+		adv, err := LoadAdvisory(context.Background(), client, "GO-2020-0003", dir)
+		if err != nil {
+			t.Fatalf("LoadAdvisory: %v", err)
+		}
+		p := adv.GoPackages()[0]
+		if len(p.PathSymbols) != 0 {
+			t.Fatalf("path symbols = %+v, want no attribution from a legacy cache", p.PathSymbols)
+		}
+		if strings.Join(p.Symbols, ",") != "Alpha" {
+			t.Fatalf("symbols = %v, want the entry-level union kept", p.Symbols)
 		}
 	})
 
@@ -694,6 +735,71 @@ func TestAdvisorySamePackageEntriesMerge(t *testing.T) {
 		})
 		if len(merged) != 2 {
 			t.Fatalf("package-less entries merged: %+v", merged)
+		}
+	})
+}
+
+// TestAdvisoryPathSymbols pins per-path symbol attribution: one OSV record
+// that lists two import paths with different symbols keeps them apart through
+// assembly, and the same-package fold unions each path's list in record order.
+func TestAdvisoryPathSymbols(t *testing.T) {
+	vulnlib := func(introduced, fixed string, imports ...osvImport) osvAffected {
+		return osvAffected{
+			Package:           osvPackage{Ecosystem: "Go", Name: "example.com/vulnlib"},
+			Ranges:            []osvRange{{Type: "SEMVER", Events: []osvEvent{{Introduced: introduced}, {Fixed: fixed}}}},
+			EcosystemSpecific: osvEcosystemSpecific{Imports: imports},
+		}
+	}
+	record := func(id string, entries ...osvAffected) advisoryDocument {
+		return advisoryDocument{source: id, doc: &osvDocument{ID: id, Affected: entries}}
+	}
+
+	t.Run("assembly keeps symbols per import path", func(t *testing.T) {
+		adv := mergeAdvisories("CVE-2024-7101",
+			[]advisoryDocument{record("CVE-2024-7101",
+				vulnlib("0", "1.2.0",
+					osvImport{Path: "example.com/vulnlib/alpha", Symbols: []string{"Alpha", "Shared"}},
+					osvImport{Path: "example.com/vulnlib/beta", Symbols: []string{"Beta"}},
+				))}, nil)
+		pkgs := adv.GoPackages()
+		if len(pkgs) != 1 {
+			t.Fatalf("entries = %+v, want one entry", pkgs)
+		}
+		want := []PathSymbols{
+			{Path: "example.com/vulnlib/alpha", Symbols: []string{"Alpha", "Shared"}},
+			{Path: "example.com/vulnlib/beta", Symbols: []string{"Beta"}},
+		}
+		if !reflect.DeepEqual(pkgs[0].PathSymbols, want) {
+			t.Fatalf("path symbols = %+v, want %+v", pkgs[0].PathSymbols, want)
+		}
+		if got := strings.Join(pkgs[0].Symbols, ","); got != "Alpha,Shared,Beta" {
+			t.Fatalf("entry symbols = %q, want the record-order union", got)
+		}
+	})
+
+	t.Run("same-package fold unions each path in record order", func(t *testing.T) {
+		adv := mergeAdvisories("CVE-2024-7102",
+			[]advisoryDocument{record("CVE-2024-7102",
+				vulnlib("0", "1.2.0",
+					osvImport{Path: "example.com/vulnlib/alpha", Symbols: []string{"Alpha"}},
+					osvImport{Path: "example.com/vulnlib/beta", Symbols: []string{"Beta"}},
+				))},
+			[]advisoryDocument{record("GO-2024-7102",
+				vulnlib("2.0.0", "2.1.0",
+					osvImport{Path: "example.com/vulnlib/beta", Symbols: []string{"Beta", "Beta2"}},
+					osvImport{Path: "example.com/vulnlib/alpha", Symbols: []string{"Alpha2", "Alpha"}},
+				))},
+		)
+		pkgs := adv.GoPackages()
+		if len(pkgs) != 1 {
+			t.Fatalf("entries = %+v, want the same package folded", pkgs)
+		}
+		want := []PathSymbols{
+			{Path: "example.com/vulnlib/alpha", Symbols: []string{"Alpha", "Alpha2"}},
+			{Path: "example.com/vulnlib/beta", Symbols: []string{"Beta", "Beta2"}},
+		}
+		if !reflect.DeepEqual(pkgs[0].PathSymbols, want) {
+			t.Fatalf("path symbols = %+v, want %+v", pkgs[0].PathSymbols, want)
 		}
 	})
 }

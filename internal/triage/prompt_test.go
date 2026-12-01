@@ -353,6 +353,25 @@ func TestPromptUnmeasuredGovulncheck(t *testing.T) {
 	}
 }
 
+func TestPromptUnmeasuredObligationsAndGeneratorLimit(t *testing.T) {
+	const (
+		generatorLimit = "A generator's output is invisible to govulncheck: for an advisory whose vulnerable code is generated, " +
+			"govulncheck_unreachable returns UNVERIFIED (generator) and cannot carry a negative; use the lexical forms."
+		obligationRule = "When the runtime lists unmeasured paths and symbols, measure them with the tools before answering; " +
+			"an answer that leaves a listed path of a present advisory entry unmeasured is rejected."
+	)
+	flat := strings.Join(strings.Fields(BuildSystemPrompt()), " ")
+	for _, want := range []string{generatorLimit, obligationRule} {
+		if !strings.Contains(flat, want) {
+			t.Fatalf("system prompt lacks %q", want)
+		}
+	}
+	user := strings.Join(strings.Fields(BuildUserPrompt(nil, nil, nil, nil)), " ")
+	if !strings.Contains(user, generatorLimit) {
+		t.Fatalf("tool reference lacks the generator limit:\n%s", user)
+	}
+}
+
 func TestPromptReachingSites(t *testing.T) {
 	cfg := &Config{Case: Case{CVE: "CVE-2024-0001", RepoPath: "/repo"}}
 	readObservation := func(i int, result string) Observation {

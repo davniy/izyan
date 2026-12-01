@@ -482,9 +482,19 @@ type AffectedPackage struct {
 	Versions    []string          `json:"versions,omitempty"`
 	Symbols     []string          `json:"symbols,omitempty"`
 	ImportPaths []string          `json:"import_paths,omitempty"`
+	// PathSymbols keeps which symbols the record attributes to which listed
+	// import path. An advisory written before per-path attribution existed
+	// has none; a consumer then reads Symbols as the symbols of every path.
+	PathSymbols []PathSymbols `json:"path_symbols,omitempty"`
 	// Source names the advisory id that contributed this entry (the requested
 	// id, an alias, or a related advisory).
 	Source string `json:"source,omitempty"`
+}
+
+// PathSymbols is the symbols one advisory import path names.
+type PathSymbols struct {
+	Path    string   `json:"path"`
+	Symbols []string `json:"symbols,omitempty"`
 }
 
 // AdvisoryReference is one reference URL.
@@ -666,6 +676,33 @@ type PolicyResult struct {
 	// "govulncheck_reachable", "lexical:symbol_live+import",
 	// "govulncheck_unreachable"), so a reader sees what carried the verdict.
 	Basis []string `json:"basis,omitempty"`
+	// Obligations names, for a rejected negative answer, the present entries
+	// whose advisory obligations the answer left unmeasured. The continuation
+	// turn turns them into measurement instructions; an accepted answer and
+	// an absent entry publish none.
+	Obligations []Obligation `json:"obligations,omitempty"`
+}
+
+// Obligation is one open advisory entry's unmeasured obligations: the closure
+// paths no verified absence covers (with the symbols the record attributes to
+// each) and the entry-level symbols no verified absence or not-live fact
+// covers.
+type Obligation struct {
+	Entry   int              `json:"entry"`
+	Package string           `json:"package"`
+	Paths   []PathObligation `json:"paths"`
+	// Missing lists the entry's symbols no verified symbol_absent, absence or
+	// symbol_not_live claim covers, in record order.
+	Missing []string `json:"missing,omitempty"`
+}
+
+// PathObligation is one unmeasured advisory path and the symbols the record
+// attributes to it.
+type PathObligation struct {
+	Path string `json:"path"`
+	// Symbols is the path's attributed symbols, or the entry's Symbols when
+	// the advisory carries no per-path attribution.
+	Symbols []string `json:"symbols,omitempty"`
 }
 
 // ModelInfo records the provider identity of the run.

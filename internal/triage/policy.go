@@ -731,6 +731,9 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 			default:
 				res.Reasons = append(res.Reasons, codeNotPresentMissingReason())
 			}
+			if len(open) > 0 {
+				res.Obligations = entryObligations(claims, adv, graph, open)
+			}
 		}
 
 	case CategoryCodeNotReachable:
@@ -830,6 +833,9 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 			default:
 				res.Reasons = append(res.Reasons,
 					codeNotReachableMissingReason(allGoAttempted, graph, packagePaths, allGoMissing))
+			}
+			if len(open) > 0 {
+				res.Obligations = entryObligations(claims, adv, graph, open)
 			}
 		}
 
@@ -1493,6 +1499,41 @@ func isSymbolSubject(c Claim, adv *Advisory) bool {
 	return boundToNames(c.Subject, advisorySymbols(adv))
 }
 
+// symbolAbsenceScope reports whether a symbol-absence claim was measured over a
+// file set the absence halves accept. A closure-wide absence (all_go, vendor or
+// repo) implies the first-party absence, so it satisfies the same half; the
+// first-party set is the narrowest scope the negative forms need.
+func symbolAbsenceScope(scope Scope) bool {
+	return scope == ScopeFirstParty || broadClaimScope(scope)
+}
+
+// symbolAbsenceSubject reports whether an absence claim subject names an
+// advisory symbol. The last dot segment of an advisory symbol is accepted
+// because an identifier absent everywhere implies the receiver-qualified
+// symbol absent; presence, occurrence and symbol_live claims keep the
+// isSymbolSubject rule and never take this absence-only leniency. A claim the
+// verifier bound by measurement passes as in isSymbolSubject, and with nothing
+// to bind to (nil advisory, or a Go advisory that lists no symbol) the absence
+// rule matches isSymbolSubject's convention.
+func symbolAbsenceSubject(c Claim, adv *Advisory) bool {
+	switch c.Check {
+	case CheckAbsence, CheckSymbolAbsent, CheckSymbolNotLive:
+	default:
+		return false
+	}
+	subject := normalizeSubject(c.Subject)
+	if c.Bound && !strings.Contains(subject, "/") {
+		return true
+	}
+	symbols := advisorySymbols(adv)
+	if len(symbols) == 0 {
+		// A Go advisory that lists no symbol has no lexical symbol
+		// obligation: an empty name set must not bind an arbitrary identifier.
+		return adv == nil || len(adv.GoPackages()) == 0
+	}
+	return symbols[subject]
+}
+
 // isImportSubject reports whether the claim subject names an importable
 // advisory import path or package path: exactly, by its last slash segment,
 // as a child package of an advisory package, as a parent package of an
@@ -1867,7 +1908,15 @@ func entryPathAbsence(claims []Claim, entry int, adv *Advisory, graph *ModuleGra
 			!claimCoversEntry(c, entry, adv, graph) {
 			continue
 		}
-		if normalizeSubject(c.Subject) != path || !importable(path) {
+		if normalizeSubject(c.Subject) != path {
+			continue
+		}
+		// A path under internal/ or plugin/ cannot be imported by the product,
+		// so a first-party absence says nothing about it. A closure-wide
+		// absence (all_go, vendor or repo) does: no file of the snapshot, the
+		// dependency's own vendored source included, imports the path, so no
+		// build compiles the package.
+		if !importable(path) && !broadClaimScope(c.Scope) {
 			continue
 		}
 		any = true
@@ -2022,7 +2071,8 @@ func codeNotPresentEntryForms(requirements map[releaseKey][]Claim, entry int, cl
 	pathsAbsent, pathsAbsentDec := entryPathsAbsent(claims, entry, adv, graph, broadClaimScope)
 	moduleGone, moduleGoneDec := entryModuleAbsent(claims, entry, adv, graph)
 	symbolGoneAny, symbolGoneDec := verifiedEntryPred(claims, entry, adv, graph, func(c Claim) bool {
-		return c.Check == CheckSymbolAbsent && broadClaimScope(c.Scope) && entryNamesSymbol(adv, entry, c)
+		return c.Check == CheckSymbolAbsent && symbolAbsenceScope(c.Scope) &&
+			symbolAbsenceSubject(c, adv) && entryNamesSymbol(adv, entry, c)
 	})
 	fixedAny, fixedDec := fixedCodeFormForEntry(claims, entry, adv, graph)
 	releaseAny := releaseFormForEntry(requirements, entry, claims, adv, graph)
@@ -2114,7 +2164,7 @@ func codeNotReachableEntryForms(entry int, claims []Claim, adv *Advisory, graph 
 	importAbsent, importAbsentDec := entryPathsAbsent(claims, entry, adv, graph, reachableClaimScope)
 	symbolAbsent, symbolAbsentDec := verifiedEntryPred(claims, entry, adv, graph, func(c Claim) bool {
 		return (c.Check == CheckAbsence || c.Check == CheckSymbolAbsent) &&
-			c.Scope == ScopeFirstParty && isSymbolSubject(c, adv) &&
+			reachableClaimScope(c.Scope) && symbolAbsenceSubject(c, adv) &&
 			entryNamesSymbol(adv, entry, c)
 	})
 	notLive, notLiveDec := verifiedEntryPred(claims, entry, adv, graph, func(c Claim) bool {
@@ -2163,6 +2213,210 @@ func entryReachPaths(adv *Advisory, entry int) []string {
 		paths = append(paths, key)
 	}
 	return paths
+}
+
+// entryObligations names what a rejected negative left unmeasured for the
+// entries that stayed open after the per-entry loop and the advisory-wide
+// fallback: every closure path no verified absence of the exact subject
+// measured, with the symbols the record attributes to that path, and every
+// entry symbol no verified symbol absence or not-live fact covers. Only
+// present entries are obligations; an absent entry closes as
+// module_not_in_build and needs no measurement.
+func entryObligations(claims []Claim, adv *Advisory, graph *ModuleGraph, open []int) []Obligation {
+	var out []Obligation
+	for _, entry := range open {
+		p, ok := advisoryEntryAt(adv, entry)
+		if !ok || !entryPresentInProduct(adv, graph, entry) {
+			continue
+		}
+		ob := Obligation{Entry: entry, Package: entryPackageLabel(p)}
+		for _, path := range entryReachPaths(adv, entry) {
+			if verifiedPathAbsence(claims, path) {
+				continue
+			}
+			ob.Paths = append(ob.Paths, PathObligation{Path: path, Symbols: entryPathSymbols(p, path)})
+		}
+		for _, symbol := range p.Symbols {
+			if verifiedSymbolAbsence(claims, adv, symbol) {
+				continue
+			}
+			ob.Missing = appendUniqueString(ob.Missing, symbol)
+		}
+		out = append(out, ob)
+	}
+	return out
+}
+
+// verifiedPathAbsence reports whether a verified absence measured the exact
+// path over a scope the reachability forms accept. The claim's entry stamp is
+// deliberately not required: the path is measured whether or not the policy
+// could attribute the measurement to the open entry.
+func verifiedPathAbsence(claims []Claim, path string) bool {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return false
+	}
+	for _, c := range claims {
+		if c.Status != StatusVerified || c.Check != CheckAbsence {
+			continue
+		}
+		if !reachableClaimScope(c.Scope) {
+			continue
+		}
+		if normalizeSubject(c.Subject) == path {
+			return true
+		}
+	}
+	return false
+}
+
+// verifiedSymbolAbsence reports whether a verified symbol_absent, absence or
+// symbol_not_live claim covers one entry symbol, exactly or by last dot
+// segment (the advisory's own naming rule). The subject must name an advisory
+// symbol under the same absence rule the forms use; a presence or occurrence
+// claim never covers a symbol absence.
+func verifiedSymbolAbsence(claims []Claim, adv *Advisory, symbol string) bool {
+	symbol = strings.TrimSpace(symbol)
+	if symbol == "" {
+		return true
+	}
+	for _, c := range claims {
+		if c.Status != StatusVerified {
+			continue
+		}
+		subject := normalizeSubject(c.Subject)
+		if strings.Contains(subject, "/") {
+			// A path absence is not a symbol fact even when its last slash
+			// segment spells the symbol's identifier.
+			continue
+		}
+		if !symbolAbsenceSubject(c, adv) {
+			continue
+		}
+		if symbolMatchesSubject(symbol, subject) {
+			return true
+		}
+	}
+	return false
+}
+
+// symbolMatchesSubject applies the advisory symbol naming convention: a claim
+// subject covers a symbol when it is the symbol or shares its last dot
+// segment (the qualified declaration and the bare identifier are the same
+// fact).
+func symbolMatchesSubject(symbol, subject string) bool {
+	symbol = strings.TrimSpace(symbol)
+	subject = normalizeSubject(subject)
+	if symbol == "" || subject == "" {
+		return false
+	}
+	if symbol == subject {
+		return true
+	}
+	return lastSegment(symbol, ".") == lastSegment(subject, ".")
+}
+
+// entryPathSymbols resolves one path's attributed symbols. An advisory with
+// per-path attribution answers with that path's list, including an empty one;
+// an advisory without attribution (or without an entry for this path) falls
+// back to the entry's Symbols, which then describe every path.
+func entryPathSymbols(p AffectedPackage, path string) []string {
+	path = strings.TrimSpace(path)
+	for _, ps := range p.PathSymbols {
+		if strings.TrimSpace(ps.Path) == path {
+			return uniqueStrings(ps.Symbols)
+		}
+	}
+	return uniqueStrings(p.Symbols)
+}
+
+// ObligationInstructions renders a rejected negative's unmeasured obligations
+// as one instruction line per open entry. It returns "" when the policy
+// accepted the answer or names no obligation. The lists are capped so one
+// continuation turn stays bounded.
+func (r PolicyResult) ObligationInstructions() string {
+	if len(r.Obligations) == 0 {
+		return ""
+	}
+	const (
+		maxEntries = 8
+		maxPaths   = 6
+		maxSymbols = 12
+	)
+	var b strings.Builder
+	for i, ob := range r.Obligations {
+		if i == maxEntries {
+			fmt.Fprintf(&b, "\n(+%d more)", len(r.Obligations)-maxEntries)
+			break
+		}
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("- ")
+		b.WriteString(ob.Package)
+		b.WriteString(":")
+		shownSymbols := 0
+		var parts []string
+		for j, po := range ob.Paths {
+			if j == maxPaths {
+				parts = append(parts, fmt.Sprintf("(+%d more)", len(ob.Paths)-maxPaths))
+				break
+			}
+			var shown []string
+			remaining := 0
+			for k, symbol := range po.Symbols {
+				if shownSymbols >= maxSymbols {
+					remaining = len(po.Symbols) - k
+					break
+				}
+				shown = append(shown, symbol)
+				shownSymbols++
+			}
+			if remaining > 0 {
+				shown = append(shown, fmt.Sprintf("(+%d more)", remaining))
+			}
+			part := "unmeasured path " + po.Path
+			if len(shown) > 0 {
+				part += " (symbols " + strings.Join(shown, ", ") + ")"
+			}
+			part += " — measure absence of the path over all_go"
+			if len(po.Symbols) > 0 {
+				part += ", or that each listed symbol is absent from first_party and not live in all_go"
+			}
+			parts = append(parts, part)
+		}
+		if len(ob.Missing) > 0 {
+			var shown []string
+			remaining := 0
+			for k, symbol := range ob.Missing {
+				if shownSymbols >= maxSymbols {
+					remaining = len(ob.Missing) - k
+					break
+				}
+				shown = append(shown, symbol)
+				shownSymbols++
+			}
+			if remaining > 0 {
+				shown = append(shown, fmt.Sprintf("(+%d more)", remaining))
+			}
+			advice := "measure symbol_absent in first_party and symbol_not_live in all_go"
+			if len(ob.Paths) == 0 {
+				// Every listed path is already measured absent, so the package
+				// has no declaration in the build closure and symbol_not_live
+				// can only return UNVERIFIED; the symbol absence is the
+				// measurable fact.
+				advice = "measure symbol_absent in first_party or all_go"
+			}
+			parts = append(parts, "unmeasured symbols: "+strings.Join(shown, ", ")+" — "+advice)
+		}
+		if len(parts) == 0 {
+			parts = append(parts, "no listed path or symbol remains unmeasured; the entry is open on its measured attribution")
+		}
+		b.WriteString(" ")
+		b.WriteString(strings.Join(parts, "; "))
+		b.WriteString(".")
+	}
+	return b.String()
 }
 
 // presentEntryCount is how many advisory entries the product contains.

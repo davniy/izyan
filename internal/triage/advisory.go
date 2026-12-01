@@ -426,10 +426,27 @@ func affectedFromOSV(a osvAffected) (AffectedPackage, bool) {
 		Versions:  uniqueStrings(a.Versions),
 	}
 	for _, imp := range a.EcosystemSpecific.Imports {
-		p.ImportPaths = appendUniqueString(p.ImportPaths, strings.TrimSpace(imp.Path))
+		path := strings.TrimSpace(imp.Path)
+		p.ImportPaths = appendUniqueString(p.ImportPaths, path)
+		symbols := appendUniqueString(nil, imp.Symbols...)
 		for _, sym := range imp.Symbols {
 			p.Symbols = appendUniqueString(p.Symbols, sym)
 		}
+		if path == "" {
+			continue
+		}
+		index := -1
+		for i := range p.PathSymbols {
+			if p.PathSymbols[i].Path == path {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			p.PathSymbols = append(p.PathSymbols, PathSymbols{Path: path, Symbols: symbols})
+			continue
+		}
+		p.PathSymbols[index].Symbols = appendUniqueString(p.PathSymbols[index].Symbols, symbols...)
 	}
 	seenInterval := map[string]bool{}
 	for _, r := range a.Ranges {
@@ -523,11 +540,45 @@ func mergeAffectedPackages(entries []AffectedPackage) []AffectedPackage {
 		dst.Versions = appendUniqueString(dst.Versions, p.Versions...)
 		dst.Symbols = appendUniqueString(dst.Symbols, p.Symbols...)
 		dst.ImportPaths = appendUniqueString(dst.ImportPaths, p.ImportPaths...)
+		dst.PathSymbols = mergePathSymbols(dst.PathSymbols, p.PathSymbols)
 		if dst.Source != p.Source {
 			dst.Source = ""
 		}
 	}
 	return merged
+}
+
+// mergePathSymbols unions per-path symbol lists in record order. It never
+// invents attribution: an entry loaded from a cache written before
+// path_symbols existed contributes none and stays empty.
+func mergePathSymbols(dst, src []PathSymbols) []PathSymbols {
+	if len(src) == 0 {
+		return dst
+	}
+	index := make(map[string]int, len(dst))
+	for i := range dst {
+		path := strings.TrimSpace(dst[i].Path)
+		if path == "" {
+			continue
+		}
+		if _, ok := index[path]; !ok {
+			index[path] = i
+		}
+	}
+	for _, ps := range src {
+		path := strings.TrimSpace(ps.Path)
+		if path == "" {
+			continue
+		}
+		symbols := appendUniqueString(nil, ps.Symbols...)
+		if i, ok := index[path]; ok {
+			dst[i].Symbols = appendUniqueString(dst[i].Symbols, symbols...)
+			continue
+		}
+		index[path] = len(dst)
+		dst = append(dst, PathSymbols{Path: path, Symbols: symbols})
+	}
+	return dst
 }
 
 func appendUniqueIntervals(dst []VersionInterval, values ...VersionInterval) []VersionInterval {

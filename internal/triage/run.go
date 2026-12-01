@@ -26,6 +26,13 @@ const evidenceRepairInstruction = "The runtime re-ran your decisive claims. For 
 	"the runtime measured the opposite of the statement; correct the claim, and change the category only " +
 	"if that correction changes your conclusion. Then reply with the complete corrected final answer."
 
+// evidenceRepairGeneratorInstruction is appended to the evidence repair when a
+// failed decisive claim is a govulncheck_unreachable vetoed by a generator
+// package: the claim cannot be repaired, so the model must switch evidence.
+const evidenceRepairGeneratorInstruction = "govulncheck cannot see a generator's output, so that claim cannot verify here: " +
+	"role it supporting or drop it, and decide with the lexical forms (for a negative: absence of every " +
+	"advisory path over all_go, or the symbol_absent / symbol_not_live pair)."
+
 // evidenceFeedbackItem is one decisive claim the verifier left REFUTED or
 // UNVERIFIED. It restates the check verbatim so the model can re-run exactly
 // that measurement instead of guessing which fact failed.
@@ -44,7 +51,10 @@ type evidenceFeedbackItem struct {
 // evidenceFeedbackEnvelope is the user turn that starts an evidence repair.
 type evidenceFeedbackEnvelope struct {
 	EvidenceFeedback []evidenceFeedbackItem `json:"evidence_feedback"`
-	Instruction      string                 `json:"instruction"`
+	// Unmeasured restates the rejected answer's unmeasured obligations so the
+	// repair turn can measure them alongside the failed claims.
+	Unmeasured  string `json:"unmeasured,omitempty"`
+	Instruction string `json:"instruction"`
 }
 
 // commitInstruction asks for a decisive answer when the model's summary states
@@ -66,6 +76,14 @@ const commitInstruction = "Your summary states a conclusion but no decisive clai
 	"Every vulnerable form must pair the module_version and the reachability of one advisory entry; code_not_present and code_not_reachable must close every advisory Go entry by its own claims. " +
 	"For a stdlib entry use subject stdlib and the toolchain observation; a go directive alone supports want not_affected only when it is at or above every fixed release. " +
 	"Otherwise keep uncertain. Reply with the complete final answer."
+
+// commitObligationInstruction precedes commitInstruction when the policy
+// listed unmeasured obligations: the model must measure the named paths and
+// symbols before committing, not restate the same incomplete negative.
+const commitObligationInstruction = "The runtime lists what your claims left unmeasured. " +
+	"Measure each listed path (absence of the path over all_go) or its symbols " +
+	"(symbol_absent in first_party, symbol_not_live in all_go) with the tools, " +
+	"then reply with the complete final answer."
 
 // fallbackMinTime is how much of the case deadline must remain before the
 // second investigator runs.
@@ -541,11 +559,13 @@ func writeTranscript(cfg Config, res *sessionResult) {
 }
 
 // evidenceRepairFeedback renders the continuation request for every decisive
-// claim the verifier left REFUTED or UNVERIFIED. It reports false when nothing
-// needs repair, so a clean answer never spends a turn.
-func evidenceRepairFeedback(claims []Claim, obs map[string]Observation) (string, bool) {
+// claim the verifier left REFUTED or UNVERIFIED, together with the rejected
+// answer's unmeasured obligations and the generator limit when they apply. It
+// reports false when nothing needs repair, so a clean answer never spends a
+// turn.
+func evidenceRepairFeedback(answer verifiedAnswer, obs map[string]Observation) (string, bool) {
 	var items []evidenceFeedbackItem
-	for i, c := range claims {
+	for i, c := range answer.Claims {
 		if !isDecisive(c) || (c.Status != StatusRefuted && c.Status != StatusUnverified) {
 			continue
 		}
@@ -562,16 +582,35 @@ func evidenceRepairFeedback(claims []Claim, obs map[string]Observation) (string,
 	if len(items) == 0 {
 		return "", false
 	}
+	instruction := evidenceRepairInstruction
+	if generatorDecisiveFailed(answer.Claims) {
+		instruction += " " + evidenceRepairGeneratorInstruction
+	}
 	raw, err := json.Marshal(evidenceFeedbackEnvelope{
 		EvidenceFeedback: items,
-		Instruction:      evidenceRepairInstruction,
+		Unmeasured:       answer.Policy.ObligationInstructions(),
+		Instruction:      instruction,
 	})
 	if err != nil {
-		// The envelope holds only strings and a string enum; encoding cannot
-		// fail, and a broken request must not turn into a fabricated answer.
+		// The envelope holds only strings, a string enum and the rendered
+		// obligations; encoding cannot fail, and a broken request must not
+		// turn into a fabricated answer.
 		return "", false
 	}
 	return string(raw), true
+}
+
+// generatorDecisiveFailed reports whether a failed decisive claim was vetoed
+// because the vulnerable code is a generator: govulncheck cannot measure the
+// generator's output, so the repair must switch to the lexical forms.
+func generatorDecisiveFailed(claims []Claim) bool {
+	for _, c := range claims {
+		if isDecisive(c) && (c.Status == StatusRefuted || c.Status == StatusUnverified) &&
+			strings.Contains(c.Reason, govulncheckGeneratorReason) {
+			return true
+		}
+	}
+	return false
 }
 
 // verifyAnswer replays one final answer's claims and applies the policy. The
@@ -1157,7 +1196,7 @@ func govulncheckObservationID(obs map[string]Observation) string {
 // decision's error field and never discard the previous answer.
 func refineAnswer(ctx context.Context, cfg Config, env Env, adv *Advisory, res *sessionResult, answer *verifiedAnswer) string {
 	var problems []string
-	if feedback, ok := evidenceRepairFeedback(answer.Claims, res.Observations); ok {
+	if feedback, ok := evidenceRepairFeedback(*answer, res.Observations); ok {
 		firstCategory := answer.Category
 		if cerr := res.Continue(ctx, feedback); cerr != nil {
 			problems = append(problems, "evidence repair failed: "+cerr.Error())
@@ -1176,7 +1215,7 @@ func refineAnswer(ctx context.Context, cfg Config, env Env, adv *Advisory, res *
 	if answer.Category != CategoryUncertain && answer.Policy.Accepted {
 		return strings.Join(problems, "; ")
 	}
-	if cerr := res.Continue(ctx, commitFeedback()); cerr != nil {
+	if cerr := res.Continue(ctx, commitFeedback(*answer)); cerr != nil {
 		problems = append(problems, "commit continuation failed: "+cerr.Error())
 		logf(cfg, "triage: commit continuation failed, keeping the previous answer: %v", cerr)
 	} else if res.Final == nil {
@@ -1188,10 +1227,18 @@ func refineAnswer(ctx context.Context, cfg Config, env Env, adv *Advisory, res *
 }
 
 // commitFeedback renders the one continuation turn that asks a model whose
-// summary states a conclusion to restate it as decisive claims.
-func commitFeedback() string {
+// summary states a conclusion to restate it as decisive claims. When the
+// rejected answer left obligations unmeasured, the turn lists them and puts
+// the measurement instruction first, so the model measures instead of
+// restating the same incomplete negative.
+func commitFeedback(answer verifiedAnswer) string {
+	commit := map[string]string{"instruction": commitInstruction}
+	if unmeasured := answer.Policy.ObligationInstructions(); unmeasured != "" {
+		commit["unmeasured"] = unmeasured
+		commit["instruction"] = commitObligationInstruction + " " + commitInstruction
+	}
 	raw, err := json.Marshal(map[string]any{
-		"commit": map[string]string{"instruction": commitInstruction},
+		"commit": commit,
 	})
 	if err != nil {
 		return `{"commit":{"instruction":"Your summary states a conclusion but no decisive claim. Reply with the complete final answer."}}`

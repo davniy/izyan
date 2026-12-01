@@ -1,6 +1,8 @@
 package triage
 
 import (
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -1336,6 +1338,257 @@ func TestDecideWideNegativeFallback(t *testing.T) {
 		}
 		if !strings.Contains(strings.Join(got.Reasons, " "), "decisive claims refuted: bad") {
 			t.Fatalf("reasons = %v, want the global veto", got.Reasons)
+		}
+	})
+}
+
+// TestDecideObligations pins the named obligations of a rejected negative:
+// the paths no exact absence measured (with their per-path symbols), the
+// entry symbols no verified symbol fact covers, and the empty result for an
+// accepted negative or an absent entry.
+func TestDecideObligations(t *testing.T) {
+	grpcAdvisory := func() *Advisory {
+		return &Advisory{ID: "GO-2023-2153", Affected: []AffectedPackage{{
+			Ecosystem: "Go",
+			Package:   "google.golang.org/grpc",
+			ImportPaths: []string{
+				"google.golang.org/grpc/internal/xds/server",
+				"google.golang.org/grpc/internal/transport",
+			},
+			Symbols: []string{"RouteAndProcess", "http2Server.HandleStreams", "http2Server.operateHeaders"},
+			PathSymbols: []PathSymbols{
+				{Path: "google.golang.org/grpc/internal/xds/server", Symbols: []string{"RouteAndProcess"}},
+				{Path: "google.golang.org/grpc/internal/transport", Symbols: []string{"http2Server.HandleStreams", "http2Server.operateHeaders"}},
+			},
+		}}}
+	}
+	grpcGraph := func() *ModuleGraph {
+		return &ModuleGraph{
+			MainPath: "example.com/product",
+			Vendored: true,
+			Modules:  []Module{{Path: "google.golang.org/grpc", Version: "v1.58.0"}},
+		}
+	}
+
+	t.Run("grpc shape names the unmeasured path and its symbols", func(t *testing.T) {
+		claims := []Claim{
+			claimOn("xds-absent", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo,
+				"google.golang.org/grpc/internal/xds/server"),
+			claimOn("route-absent", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, "RouteAndProcess"),
+		}
+		got := decide(CategoryCodeNotReachable, claims, grpcAdvisory(), grpcGraph())
+		if got.Accepted {
+			t.Fatalf("the grpc negative was accepted: %+v", got)
+		}
+		if len(got.Obligations) != 1 {
+			t.Fatalf("obligations = %+v, want the one open entry", got.Obligations)
+		}
+		ob := got.Obligations[0]
+		if ob.Entry != 0 || ob.Package != "google.golang.org/grpc" {
+			t.Fatalf("obligation entry = %+v, want entry 0 and the grpc package", ob)
+		}
+		wantPaths := []PathObligation{{
+			Path:    "google.golang.org/grpc/internal/transport",
+			Symbols: []string{"http2Server.HandleStreams", "http2Server.operateHeaders"},
+		}}
+		if !reflect.DeepEqual(ob.Paths, wantPaths) {
+			t.Fatalf("obligation paths = %+v, want only the unmeasured transport path", ob.Paths)
+		}
+		if want := []string{"http2Server.HandleStreams", "http2Server.operateHeaders"}; !reflect.DeepEqual(ob.Missing, want) {
+			t.Fatalf("missing symbols = %v, want the unclaimed path symbols", ob.Missing)
+		}
+		instructions := got.ObligationInstructions()
+		wantLine := "- google.golang.org/grpc: unmeasured path google.golang.org/grpc/internal/transport " +
+			"(symbols http2Server.HandleStreams, http2Server.operateHeaders) — measure absence of the path over all_go, " +
+			"or that each listed symbol is absent from first_party and not live in all_go"
+		if !strings.Contains(instructions, wantLine) {
+			t.Fatalf("instructions = %q, want the transport obligation line", instructions)
+		}
+		if strings.Contains(instructions, "RouteAndProcess") {
+			t.Fatalf("instructions = %q, name RouteAndProcess although a verified symbol absence covers it", instructions)
+		}
+	})
+
+	t.Run("an accepted negative has no obligations", func(t *testing.T) {
+		adv := &Advisory{Affected: []AffectedPackage{{
+			Ecosystem:   "Go",
+			Package:     "example.com/vulnlib",
+			ImportPaths: []string{"example.com/vulnlib/agent"},
+		}}}
+		graph := &ModuleGraph{
+			MainPath: "example.com/product",
+			Vendored: true,
+			Modules:  []Module{{Path: "example.com/vulnlib", Version: "v1.0.0"}},
+		}
+		claims := []Claim{claimOn("absent", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib/agent")}
+		got := decide(CategoryCodeNotReachable, claims, adv, graph)
+		if !got.Accepted {
+			t.Fatalf("the complete exact absence was rejected: %+v", got)
+		}
+		if len(got.Obligations) != 0 {
+			t.Fatalf("accepted negative obligations = %+v, want none", got.Obligations)
+		}
+		if got := got.ObligationInstructions(); got != "" {
+			t.Fatalf("accepted negative instructions = %q, want empty", got)
+		}
+	})
+
+	t.Run("an absent entry produces no obligation", func(t *testing.T) {
+		adv := &Advisory{Affected: []AffectedPackage{
+			{Ecosystem: "Go", Package: "example.com/absentlib"},
+			{Ecosystem: "Go", Package: "example.com/presentlib",
+				ImportPaths: []string{"example.com/presentlib/agent"}, Symbols: []string{"Present"}},
+		}}
+		graph := &ModuleGraph{
+			MainPath: "example.com/product",
+			Modules:  []Module{{Path: "example.com/presentlib", Version: "v1.0.0"}},
+		}
+		got := decide(CategoryCodeNotReachable, nil, adv, graph)
+		if got.Accepted {
+			t.Fatalf("an open present entry was accepted: %+v", got)
+		}
+		if len(got.Obligations) != 1 {
+			t.Fatalf("obligations = %+v, want only the present open entry", got.Obligations)
+		}
+		ob := got.Obligations[0]
+		if ob.Entry != 1 || ob.Package != "example.com/presentlib" {
+			t.Fatalf("obligation = %+v, want entry 1 (the absent entry names no obligation)", ob)
+		}
+		want := []PathObligation{{Path: "example.com/presentlib/agent", Symbols: []string{"Present"}}}
+		if !reflect.DeepEqual(ob.Paths, want) {
+			t.Fatalf("obligation paths = %+v, want the entry-level symbols as the no-attribution fallback", ob.Paths)
+		}
+	})
+
+	t.Run("instructions cap paths, symbols and entries", func(t *testing.T) {
+		paths := make([]PathObligation, 0, 7)
+		for i := range 7 {
+			paths = append(paths, PathObligation{
+				Path:    fmt.Sprintf("example.com/vulnlib/p%d", i),
+				Symbols: []string{"A", "B"},
+			})
+		}
+		res := PolicyResult{Obligations: []Obligation{{
+			Entry: 0, Package: "example.com/vulnlib", Paths: paths,
+		}}}
+		got := res.ObligationInstructions()
+		if strings.Count(got, "unmeasured path") != 6 {
+			t.Fatalf("instructions = %q, want at most six paths", got)
+		}
+		if !strings.Contains(got, "(+1 more)") {
+			t.Fatalf("instructions = %q, want the path cap marker", got)
+		}
+	})
+}
+
+// TestSymbolAbsenceMatching pins the negative-form matching rules measured on
+// a ticket (GO-2026-6441, grpc xDS RBAC filter): a bare
+// last dot segment covers a receiver-qualified advisory symbol, an all_go
+// absence satisfies the first-party half, and a non-importable advisory path
+// absent from the whole closure closes the entry instead of demanding a
+// declaration-level not-live fact the closure cannot have.
+func TestSymbolAbsenceMatching(t *testing.T) {
+	stsAdvisory := func() *Advisory {
+		return &Advisory{ID: "GO-2026-6441", Affected: []AffectedPackage{{
+			Ecosystem:   "Go",
+			Package:     "google.golang.org/grpc",
+			ImportPaths: []string{"google.golang.org/grpc/internal/xds/httpfilter/rbac"},
+			Symbols:     []string{"builder.ParseFilterConfig", "builder.ParseFilterConfigOverride", "parseConfig"},
+		}}}
+	}
+	stsGraph := func() *ModuleGraph {
+		return &ModuleGraph{
+			MainPath: "example.com/product",
+			Vendored: true,
+			Modules:  []Module{{Path: "google.golang.org/grpc", Version: "v1.58.3"}},
+		}
+	}
+	stsClaims := func() []Claim {
+		return []Claim{
+			claimOn("c1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo,
+				"google.golang.org/grpc/internal/xds/httpfilter/rbac"),
+			claimOn("c2", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeAllGo, "ParseFilterConfig"),
+			claimOn("c3", RoleSupporting, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, "ParseFilterConfigOverride"),
+			claimOn("c4", RoleSupporting, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, "parseConfig"),
+		}
+	}
+
+	t.Run("xds-rbac-filter code_not_present closes on import and symbol absence", func(t *testing.T) {
+		got := decide(CategoryCodeNotPresent, stsClaims(), stsAdvisory(), stsGraph())
+		if !got.Accepted {
+			t.Fatalf("the complete rbac-filter negative was rejected: %+v", got)
+		}
+		if !basisContains(got.Basis, "lexical:import_absence+symbol_absence") {
+			t.Fatalf("basis = %v, want lexical:import_absence+symbol_absence", got.Basis)
+		}
+		if len(got.Obligations) != 0 {
+			t.Fatalf("accepted negative obligations = %+v, want none", got.Obligations)
+		}
+	})
+
+	t.Run("absence leniency stays out of positives", func(t *testing.T) {
+		adv := &Advisory{Affected: []AffectedPackage{{
+			Ecosystem: "Go", Package: "google.golang.org/grpc",
+			Symbols: []string{"builder.ParseFilterConfigOverride"},
+		}}}
+		absent := claimOn("a", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeAllGo, "ParseFilterConfigOverride")
+		if !symbolAbsenceSubject(absent, adv) {
+			t.Fatal("the bare last segment must satisfy the symbol-absence rule")
+		}
+		for _, check := range []CheckKind{CheckSymbolPresent, CheckOccurrence, CheckSymbolLive} {
+			positive := claimOn("p", RoleDecisive, StatusVerified, check, ScopeFirstParty, "ParseFilterConfigOverride")
+			if symbolAbsenceSubject(positive, adv) {
+				t.Fatalf("%s took the absence-only last-segment rule", check)
+			}
+			if !isSymbolSubject(positive, adv) {
+				t.Fatalf("%s must keep the isSymbolSubject binding", check)
+			}
+		}
+	})
+
+	t.Run("all_go symbol_absent satisfies the first-party half", func(t *testing.T) {
+		pathAbsent := claimOn("p1", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty,
+			"example.com/vulnlib/agent")
+		symbolAllGo := claimOn("s1", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeAllGo, "ServeAgent")
+		got := decide(CategoryCodeNotReachable, []Claim{pathAbsent, symbolAllGo}, policyAdvisory(), nil)
+		if !got.Accepted {
+			t.Fatalf("an all_go symbol absence did not satisfy the first-party half: %+v", got)
+		}
+		if !basisContains(got.Basis, "lexical:import_absence+symbol_absence") {
+			t.Fatalf("basis = %v, want lexical:import_absence+symbol_absence", got.Basis)
+		}
+	})
+
+	t.Run("obligations for an absent path demand no not-live fact", func(t *testing.T) {
+		adv := &Advisory{Affected: []AffectedPackage{{
+			Ecosystem:   "Go",
+			Package:     "example.com/vulnlib",
+			ImportPaths: []string{"example.com/vulnlib/agent"},
+			Symbols:     []string{"vulnlib.ServeAgent"},
+		}}}
+		graph := &ModuleGraph{
+			MainPath: "example.com/product",
+			Vendored: true,
+			Modules:  []Module{{Path: "example.com/vulnlib", Version: "v1.0.0"}},
+		}
+		pathAbsent := claimOn("p1", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo,
+			"example.com/vulnlib/agent")
+		got := decide(CategoryCodeNotPresent, []Claim{pathAbsent}, adv, graph)
+		if got.Accepted {
+			t.Fatalf("a path-only negative was accepted: %+v", got)
+		}
+		if len(got.Obligations) != 1 || len(got.Obligations[0].Paths) != 0 {
+			t.Fatalf("obligations = %+v, want the entry open only on its symbols", got.Obligations)
+		}
+		if want := []string{"vulnlib.ServeAgent"}; !reflect.DeepEqual(got.Obligations[0].Missing, want) {
+			t.Fatalf("missing symbols = %v, want %v", got.Obligations[0].Missing, want)
+		}
+		instructions := got.ObligationInstructions()
+		if strings.Contains(instructions, "symbol_not_live") {
+			t.Fatalf("instructions = %q, demand symbol_not_live for an absent path", instructions)
+		}
+		if !strings.Contains(instructions, "measure symbol_absent in first_party or all_go") {
+			t.Fatalf("instructions = %q, want the symbol-absence instruction", instructions)
 		}
 	})
 }

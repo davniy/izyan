@@ -900,6 +900,153 @@ func commitTurns(call triageScriptCall) []string {
 	return out
 }
 
+// continuationObligations is a rejected negative's one unmeasured entry: a
+// path and the symbol the record attributes to it.
+func continuationObligations() PolicyResult {
+	return PolicyResult{Obligations: []Obligation{{
+		Entry:   0,
+		Package: "example.com/dep",
+		Paths: []PathObligation{{
+			Path:    "example.com/dep/sub",
+			Symbols: []string{"Run"},
+		}},
+	}}}
+}
+
+// commitContinuation is the decoded commit turn.
+type commitContinuation struct {
+	Commit struct {
+		Unmeasured  string `json:"unmeasured"`
+		Instruction string `json:"instruction"`
+	} `json:"commit"`
+}
+
+func decodeCommitContinuation(t *testing.T, rendered string) commitContinuation {
+	t.Helper()
+	var envelope commitContinuation
+	if err := json.Unmarshal([]byte(rendered), &envelope); err != nil {
+		t.Fatalf("commit turn is not JSON: %v\n%s", err, rendered)
+	}
+	return envelope
+}
+
+func TestCommitFeedbackCarriesUnmeasuredObligations(t *testing.T) {
+	const wantInstruction = "The runtime lists what your claims left unmeasured. " +
+		"Measure each listed path (absence of the path over all_go) or its symbols " +
+		"(symbol_absent in first_party, symbol_not_live in all_go) with the tools, " +
+		"then reply with the complete final answer."
+
+	rendered := commitFeedback(verifiedAnswer{Policy: continuationObligations()})
+	envelope := decodeCommitContinuation(t, rendered)
+	for _, want := range []string{
+		"- example.com/dep: unmeasured path example.com/dep/sub (symbols Run)",
+		"measure absence of the path over all_go",
+	} {
+		if !strings.Contains(envelope.Commit.Unmeasured, want) {
+			t.Fatalf("commit unmeasured = %q, want %q", envelope.Commit.Unmeasured, want)
+		}
+	}
+	if got, want := envelope.Commit.Instruction, wantInstruction+" "+commitInstruction; got != want {
+		t.Fatalf("commit instruction with obligations = %q, want %q", got, want)
+	}
+
+	plain := commitFeedback(verifiedAnswer{})
+	envelope = decodeCommitContinuation(t, plain)
+	if envelope.Commit.Unmeasured != "" {
+		t.Fatalf("an answer without obligations carried unmeasured = %q", envelope.Commit.Unmeasured)
+	}
+	if strings.Contains(plain, `"unmeasured"`) {
+		t.Fatalf("an answer without obligations rendered an unmeasured field: %s", plain)
+	}
+	if envelope.Commit.Instruction != commitInstruction {
+		t.Fatalf("commit instruction without obligations = %q, want the previous text", envelope.Commit.Instruction)
+	}
+}
+
+func TestEvidenceRepairFeedbackCarriesObligationsAndGeneratorLimit(t *testing.T) {
+	const generatorSentence = "govulncheck cannot see a generator's output, so that claim cannot verify here: " +
+		"role it supporting or drop it, and decide with the lexical forms (for a negative: absence of every " +
+		"advisory path over all_go, or the symbol_absent / symbol_not_live pair)."
+	failed := func(role ClaimRole, reason string) Claim {
+		return Claim{
+			ID:      "c1",
+			Role:    role,
+			Status:  StatusUnverified,
+			Reason:  reason,
+			Check:   CheckGovulncheckUnreachable,
+			Subject: "CVE-2024-0001",
+			Scope:   ScopeAllGo,
+		}
+	}
+	decode := func(t *testing.T, answer verifiedAnswer) (evidenceFeedbackEnvelope, string) {
+		t.Helper()
+		rendered, ok := evidenceRepairFeedback(answer, map[string]Observation{})
+		if !ok {
+			t.Fatal("evidenceRepairFeedback reported nothing to repair")
+		}
+		var envelope evidenceFeedbackEnvelope
+		if err := json.Unmarshal([]byte(rendered), &envelope); err != nil {
+			t.Fatalf("evidence feedback is not JSON: %v\n%s", err, rendered)
+		}
+		return envelope, rendered
+	}
+
+	t.Run("generator veto", func(t *testing.T) {
+		envelope, rendered := decode(t, verifiedAnswer{
+			Claims: []Claim{failed(RoleDecisive, govulncheckGeneratorReason)},
+		})
+		if !strings.HasPrefix(envelope.Instruction, evidenceRepairInstruction+" ") ||
+			!strings.Contains(envelope.Instruction, generatorSentence) {
+			t.Fatalf("generator repair instruction = %q", envelope.Instruction)
+		}
+		if envelope.Unmeasured != "" || strings.Contains(rendered, `"unmeasured"`) {
+			t.Fatalf("a generator repair without obligations carried unmeasured: %s", rendered)
+		}
+	})
+
+	t.Run("obligations", func(t *testing.T) {
+		envelope, _ := decode(t, verifiedAnswer{
+			Claims: []Claim{failed(RoleDecisive, "the runtime measured the opposite")},
+			Policy: continuationObligations(),
+		})
+		for _, want := range []string{
+			"- example.com/dep: unmeasured path example.com/dep/sub (symbols Run)",
+			"measure absence of the path over all_go",
+		} {
+			if !strings.Contains(envelope.Unmeasured, want) {
+				t.Fatalf("repair unmeasured = %q, want %q", envelope.Unmeasured, want)
+			}
+		}
+		if envelope.Instruction != evidenceRepairInstruction {
+			t.Fatalf("repair with obligations extended the instruction: %q", envelope.Instruction)
+		}
+	})
+
+	t.Run("neither", func(t *testing.T) {
+		envelope, rendered := decode(t, verifiedAnswer{
+			Claims: []Claim{failed(RoleDecisive, "the runtime measured the opposite")},
+		})
+		if envelope.Unmeasured != "" || strings.Contains(rendered, `"unmeasured"`) {
+			t.Fatalf("a plain repair carried unmeasured: %s", rendered)
+		}
+		if envelope.Instruction != evidenceRepairInstruction {
+			t.Fatalf("plain repair instruction = %q, want the previous text", envelope.Instruction)
+		}
+	})
+
+	t.Run("supporting generator reason does not extend", func(t *testing.T) {
+		envelope, _ := decode(t, verifiedAnswer{
+			Claims: []Claim{
+				failed(RoleDecisive, "the runtime measured the opposite"),
+				failed(RoleSupporting, govulncheckGeneratorReason),
+			},
+		})
+		if strings.Contains(envelope.Instruction, "cannot see a generator's output") {
+			t.Fatalf("a supporting generator reason extended the repair: %q", envelope.Instruction)
+		}
+	})
+}
+
 func TestRunFallbackDecides(t *testing.T) {
 	repo := leanTriageFixtureRepo(t)
 	_, client := leanAdvisoryServer(t)

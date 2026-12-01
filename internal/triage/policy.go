@@ -844,20 +844,60 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 		quoteHereDecisive := verifiedDecisiveBound(quoteOK)
 		presenceOK := verifiedBound(presence)
 		presenceDecisive := verifiedDecisiveBound(presence)
-		if !quoteHere {
-			res.Reasons = append(res.Reasons, fmt.Sprintf(
-				"%s requires a verified decisive quote of the gate from a first-party or non-vendor, non-test file", category))
+		// precondition_not_used is a second, entry-bound basis of
+		// requires_configuration: the advisory names the callable the
+		// vulnerable behavior needs, the product never uses it, and the
+		// runtime measured that the callable is declared in the affected
+		// module and has no call site anywhere in the build closure. It is a
+		// different proof from a quoted product gate, so it neither needs nor
+		// obeys the control-on-path veto.
+		preconditionOffered := false
+		var preconditions []Claim
+		if category == CategoryRequiresConfiguration {
+			for _, c := range claims {
+				if c.Check != CheckPreconditionNotUsed || !isDecisive(c) {
+					continue
+				}
+				preconditionOffered = true
+				if c.Status == StatusVerified {
+					preconditions = append(preconditions, c)
+				}
+			}
 		}
-		if !presenceOK && !transitiveForm {
-			res.Reasons = append(res.Reasons, fmt.Sprintf(
-				"%s requires a verified occurrence or symbol_present of the vulnerable code", category))
+		legacyRequiresForm := func() {
+			if !quoteHere {
+				res.Reasons = append(res.Reasons, fmt.Sprintf(
+					"%s requires a verified decisive quote of the gate from a first-party or non-vendor, non-test file", category))
+			}
+			if !presenceOK && !transitiveForm {
+				res.Reasons = append(res.Reasons, fmt.Sprintf(
+					"%s requires a verified occurrence or symbol_present of the vulnerable code", category))
+			}
+			if controlGapReason != "" {
+				res.Reasons = append(res.Reasons, controlGapReason)
+			}
+			if quoteHere && (presenceOK || transitiveForm) {
+				addBasis("lexical:quote+presence", true,
+					quoteHereDecisive && (presenceDecisive || transitiveFormDecisive))
+			}
 		}
-		if controlGapReason != "" {
-			res.Reasons = append(res.Reasons, controlGapReason)
-		}
-		if quoteHere && (presenceOK || transitiveForm) {
-			addBasis("lexical:quote+presence", true,
-				quoteHereDecisive && (presenceDecisive || transitiveFormDecisive))
+		if preconditionOffered {
+			_, open, forms, presentClosed, firstClosed := preconditionClosures(preconditions, claims, adv, graph)
+			switch {
+			case presentClosed > 0 && len(open) == 0:
+				addEntryFormsBasis(&basis, forms, addBasisWith, "")
+			case presentClosed > 0:
+				res.Reasons = append(res.Reasons,
+					partialEntryReason(CategoryRequiresConfiguration, adv, firstClosed, open[0]))
+				res.Obligations = entryObligations(claims, adv, graph, open)
+			default:
+				// The composite claim is verified but no present entry has
+				// its vulnerable-code presence half: the new basis closes
+				// nothing, and the ordinary gate form judges the answer.
+				legacyRequiresForm()
+			}
+		} else {
+			legacyRequiresForm()
 		}
 
 	case CategoryCompilerProtected, CategoryRuntimeProtected, CategoryPerimeterProtected, CategoryMitigatingControlProtected:
@@ -1368,7 +1408,14 @@ func boundToNames(subject string, names map[string]bool) bool {
 	if len(names) == 0 {
 		return true
 	}
-	return names[normalizeSubject(subject)]
+	subject = normalizeSubject(subject)
+	if names[subject] {
+		return true
+	}
+	// A qualified spelling binds to the advisory name its last dot segment
+	// is: the precondition form refuses xds.NewGRPCServer when the advisory
+	// itself lists NewGRPCServer as a vulnerable symbol.
+	return strings.Contains(subject, ".") && names[lastSegment(subject, ".")]
 }
 
 // moduleVersionBound reports whether a module_version subject is an advisory
@@ -2769,4 +2816,69 @@ func partialEntryReason(category Category, adv *Advisory, closed, open int) stri
 	openPkg, _ := advisoryEntryAt(adv, open)
 	return fmt.Sprintf("%s closes entry %d (%s) but not entry %d (%s)",
 		category, closed, entryPackageLabel(closedPkg), open, entryPackageLabel(openPkg))
+}
+
+// preconditionPresenceScope is the dependency source set the vulnerable-code
+// presence half of the precondition form must be measured in: the affected
+// module's own source or the vendor tree, never first_party or the whole
+// closure.
+func preconditionPresenceScope(scope Scope) bool {
+	if scope == ScopeVendor {
+		return true
+	}
+	_, ok := moduleScopePath(scope)
+	return ok
+}
+
+// preconditionClosesEntry reports whether one present entry has the complete
+// precondition_not_used form: a verified decisive composite claim stamped to
+// that entry plus a verified decisive vulnerable-code presence claim bound to
+// the same entry in a dependency source.
+func preconditionClosesEntry(preconditions, claims []Claim, entry int, adv *Advisory, graph *ModuleGraph) bool {
+	for _, c := range preconditions {
+		if c.Status != StatusVerified || !isDecisive(c) || !claimCoversEntry(c, entry, adv, graph) {
+			continue
+		}
+		for _, p := range claims {
+			if p.Status != StatusVerified || !isDecisive(p) {
+				continue
+			}
+			if p.Check != CheckOccurrence && p.Check != CheckSymbolPresent {
+				continue
+			}
+			if !preconditionPresenceScope(p.Scope) || !claimCoversEntry(p, entry, adv, graph) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// preconditionClosures partitions the advisory entries for the precondition
+// basis. An entry the product does not contain closes as module_not_in_build;
+// a present entry closes only through its own complete precondition form.
+// presentClosed and firstClosed name the present entry forms, so a partial
+// answer reports the entry it actually closed.
+func preconditionClosures(preconditions, claims []Claim, adv *Advisory, graph *ModuleGraph) (closed, open []int, forms map[int]entryForm, presentClosed, firstClosed int) {
+	forms = map[int]entryForm{}
+	firstClosed = noAdvisoryEntry
+	for entry := range advisoryEntries(adv) {
+		if !entryPresentInProduct(adv, graph, entry) {
+			closed = append(closed, entry)
+			forms[entry] = entryForm{name: "module_not_in_build", decisive: true}
+			continue
+		}
+		if preconditionClosesEntry(preconditions, claims, entry, adv, graph) {
+			closed = append(closed, entry)
+			forms[entry] = entryForm{name: "precondition_not_used", decisive: true}
+			presentClosed++
+			if firstClosed == noAdvisoryEntry {
+				firstClosed = entry
+			}
+			continue
+		}
+		open = append(open, entry)
+	}
+	return closed, open, forms, presentClosed, firstClosed
 }

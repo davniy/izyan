@@ -12,10 +12,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/mod/semver"
 )
@@ -166,6 +168,9 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 
 	case CheckQuote:
 		return checkQuote(env, c, subject)
+
+	case CheckPreconditionNotUsed:
+		return checkPreconditionNotUsed(ctx, env, c, subject)
 
 	case CheckOther:
 		return StatusUnverified, `check "other" is supporting only`
@@ -2335,6 +2340,477 @@ func moduleVersionStatus(adv *Advisory, g *ModuleGraph, module, installed string
 	default:
 		return VersionNotAffected
 	}
+}
+
+// checkPreconditionNotUsed verifies the one composite claim of the
+// requires_configuration precondition_not_used basis. The advisory text is
+// trusted runtime input: the claim must quote it verbatim, and the check then
+// measures the token's unique declaration inside the affected module source,
+// the exact token's absence from first-party code and the callable's
+// references over the whole build closure. The citation only proves the model
+// measured the token; the quote itself is never model-authored evidence.
+func checkPreconditionNotUsed(ctx context.Context, env Env, c *Claim, subject string) (VerifyStatus, string) {
+	token := strings.TrimSpace(subject)
+	if token == "" {
+		return StatusUnverified, "subject is empty"
+	}
+	if !validPreconditionToken(token) {
+		return StatusUnverified, preconditionTokenReason(token)
+	}
+	if env.Advisory == nil {
+		return StatusUnverified, "precondition_not_used needs the resolved advisory text"
+	}
+	if strings.TrimSpace(c.Quote) == "" {
+		return StatusUnverified, "requires_configuration precondition form requires a verified advisory quote naming the precondition token"
+	}
+	field, status, reason := advisoryPreconditionQuote(env.Advisory, token, c.Want, c.Quote)
+	if status != StatusVerified {
+		return status, reason
+	}
+	// The advisory's own names are the code the record already identifies:
+	// a vulnerable symbol, package name or import-path segment is not the
+	// callable the advisory says is required to reach them, however it reads
+	// in prose.
+	if names := advisoryNames(env.Advisory); len(names) > 0 && boundToNames(token, names) {
+		return StatusRefuted, preconditionTokenReason(token)
+	}
+	name := lastSegment(token, ".")
+	graph := moduleGraphForEnv(env)
+	modules := map[string][]int{}
+	var order []string
+	for entry := range advisoryEntries(env.Advisory) {
+		if !entryPresentInProduct(env.Advisory, graph, entry) {
+			continue
+		}
+		module, ok := advisoryEntryModule(env, graph, entry)
+		if !ok {
+			return StatusUnverified, preconditionCoverageReason(token)
+		}
+		if _, seen := modules[module]; !seen {
+			order = append(order, module)
+		}
+		modules[module] = append(modules[module], entry)
+	}
+	if len(order) == 0 {
+		return StatusRefuted, preconditionTokenReason(token)
+	}
+	sort.Strings(order)
+	type moduleHit struct {
+		module string
+		hit    Hit
+	}
+	var located []moduleHit
+	// A vendored product keeps only the packages it imports: a callable the
+	// product never imports is declared only in the published copy of the
+	// installed version. Without that copy the binding is unmeasured, not
+	// refuted.
+	unmeasured := false
+	for _, module := range order {
+		if env.Sources == nil {
+			return StatusUnverified, preconditionCoverageReason(token)
+		}
+		_, version, ok := env.Sources.Resolve(module)
+		if !ok {
+			return StatusUnverified, preconditionCoverageReason(token)
+		}
+		hits, cov, err := DeclarationHits(ctx, env, Scope(moduleScopePrefix+module), name)
+		if err != nil {
+			return StatusUnverified, "precondition declaration: " + err.Error()
+		}
+		if cov.Skipped > 0 {
+			return StatusUnverified, fmt.Sprintf("scan incomplete: %d files skipped", cov.Skipped)
+		}
+		if len(hits) == 0 && env.Graph != nil && env.Graph.Vendored {
+			dir, ok := env.Sources.ReleaseDir(module, version)
+			if !ok {
+				unmeasured = true
+				continue
+			}
+			hits, cov, err = releaseDeclarationHits(ctx, dir, module, version, name)
+			if err != nil {
+				return StatusUnverified, "precondition declaration: " + err.Error()
+			}
+			if cov.Skipped > 0 {
+				return StatusUnverified, fmt.Sprintf("scan incomplete: %d files skipped", cov.Skipped)
+			}
+		}
+		for _, hit := range hits {
+			located = append(located, moduleHit{module: module, hit: hit})
+		}
+	}
+	// A token must name exactly one callable in the affected module source;
+	// anything else is prose, a package or an unrelated symbol, and guessing
+	// which declaration the advisory meant is what this form refuses to do.
+	if len(located) == 0 && unmeasured {
+		return StatusUnverified, preconditionCoverageReason(token)
+	}
+	if len(located) != 1 || !strings.HasPrefix(strings.TrimSpace(located[0].hit.Text), "func ") {
+		return StatusRefuted, preconditionTokenReason(token)
+	}
+	declaring := located[0]
+	pkgDir := preconditionHitPackageDir(declaring.hit.Path)
+	if qualifier, _, qualified := preconditionTokenParts(token); qualified {
+		pkgName := preconditionDeclarationPackage(env, declaring.module, declaring.hit.Path)
+		if pkgName == "" {
+			pkgName = pkgDir
+			if pkgName == "" {
+				pkgName = lastSegment(declaring.module, "/")
+			}
+		}
+		if pkgName != qualifier {
+			return StatusRefuted, preconditionTokenReason(token)
+		}
+	}
+	owners := modules[declaring.module]
+	if len(owners) != 1 {
+		return StatusRefuted, preconditionTokenReason(token)
+	}
+	entry, ok := chooseEntry(env, []int{owners[0]})
+	if !ok {
+		return StatusUnverified, entryVerificationReason(env)
+	}
+	c.Entry = entry
+	c.entryOwners = []int{owners[0]}
+
+	hits, cov, err := SearchHits(ctx, env, ScopeFirstParty, token)
+	if err != nil {
+		return StatusUnverified, "precondition absence: " + err.Error()
+	}
+	if len(hits) > 0 {
+		return StatusRefuted, fmt.Sprintf("advisory precondition token %s occurs in first_party", token)
+	}
+	if cov.Skipped > 0 {
+		return StatusUnverified, fmt.Sprintf("scan incomplete: %d files skipped", cov.Skipped)
+	}
+
+	// Any reference in the build closure can use the callable: a call, a
+	// wrapper, an alias or a function value. Only the callable's own
+	// declaration line and comments name it without using it.
+	refs, refCov, err := SearchHits(ctx, env, ScopeAllGo, name)
+	if err != nil {
+		return StatusUnverified, preconditionCoverageReason(token)
+	}
+	if refCov.Skipped > 0 {
+		return StatusUnverified, preconditionCoverageReason(token)
+	}
+	if ref, ok := preconditionClosureReference(refs, name); ok {
+		return StatusRefuted, fmt.Sprintf(
+			"advisory precondition token %s is referenced in the build closure (%s:%d); a wrapper, alias or function value may use it",
+			token, ref.Path, ref.Line)
+	}
+	declaredAt := declaring.module
+	if pkgDir != "" {
+		declaredAt += "/" + pkgDir
+	}
+	return StatusVerified, fmt.Sprintf(
+		"advisory precondition %s: quoted in %s; declared in %s; absent from first_party; %s not live in all_go",
+		token, field, declaredAt, name)
+}
+
+// preconditionClosureReference reports the first build-closure hit that
+// references name as a whole identifier. The callable's own func declaration
+// line and comment lines name it without using it; every other hit, including
+// a wrapper, alias or function value, is a reference.
+func preconditionClosureReference(hits []Hit, name string) (Hit, bool) {
+	for _, h := range hits {
+		trimmed := strings.TrimSpace(h.Text)
+		if strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "func ") && wholeIdentifier(h.Text, name) {
+			continue
+		}
+		if wholeIdentifier(h.Text, name) {
+			return h, true
+		}
+	}
+	return Hit{}, false
+}
+
+// wholeIdentifier reports whether line contains name bounded by non-identifier
+// characters: NewGRPCServerWithOptions does not reference NewGRPCServer.
+func wholeIdentifier(line, name string) bool {
+	for from := 0; from < len(line); {
+		i := strings.Index(line[from:], name)
+		if i < 0 {
+			return false
+		}
+		i += from
+		before := i == 0 || !identifierRune(lastRune(line[:i]))
+		after := i+len(name) == len(line) || !identifierRune(firstRune(line[i+len(name):]))
+		if before && after {
+			return true
+		}
+		from = i + 1
+	}
+	return false
+}
+
+func identifierRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func firstRune(s string) rune {
+	r, _ := utf8.DecodeRuneInString(s)
+	return r
+}
+
+func lastRune(s string) rune {
+	r, _ := utf8.DecodeLastRuneInString(s)
+	return r
+}
+
+// advisoryPreconditionQuote reports which advisory field verbatim contains
+// the claim's quote and whether the quote names the token. Whitespace is
+// normalised so a wrapped advisory sentence is one contiguous span.
+func advisoryPreconditionQuote(adv *Advisory, token, want, quote string) (string, VerifyStatus, string) {
+	type field struct {
+		name string
+		text string
+	}
+	fields := []field{{"summary", adv.Summary}, {"details", adv.Details}}
+	switch strings.ToLower(strings.TrimSpace(want)) {
+	case "":
+	case "summary":
+		fields = fields[:1]
+	case "details":
+		fields = fields[1:]
+	default:
+		return "", StatusUnverified, `precondition_not_used want must be "summary", "details" or empty`
+	}
+	normalized := collapseSpaces(quote)
+	for _, f := range fields {
+		if !strings.Contains(collapseSpaces(f.text), normalized) {
+			continue
+		}
+		if !strings.Contains(normalized, token) || nonCausalPreconditionQuote(normalized) {
+			return f.name, StatusRefuted, fmt.Sprintf(
+				"advisory quote for %s does not state a supported causal precondition", token)
+		}
+		return f.name, StatusVerified, ""
+	}
+	return "", StatusRefuted, fmt.Sprintf("advisory quote for %s is not a verbatim span of the advisory", token)
+}
+
+// preconditionNonCausalPhrases are the advisory statements that point away
+// from a callable precondition: the callable is unaffected, safe, mitigated,
+// replaced, deprecated or the recommended migration target. Its absence from
+// the product then proves nothing.
+var preconditionNonCausalPhrases = []string{
+	"unaffected", "not affected", "not vulnerable", "not impacted", "no impact",
+	"are safe", "is safe", "mitigat", "migrate", "instead of", "upgrade to",
+	"switch to", "replaced by", "deprecated",
+}
+
+// nonCausalPreconditionQuote reports whether the whitespace-normalised quote
+// states the opposite of a precondition. The match is case-insensitive.
+func nonCausalPreconditionQuote(quote string) bool {
+	lower := strings.ToLower(quote)
+	for _, phrase := range preconditionNonCausalPhrases {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// collapseSpaces folds every whitespace run to one space so a quote copied
+// across line breaks is still a verbatim span of the advisory text.
+func collapseSpaces(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// advisoryPreconditionSentence returns the whitespace-normalised advisory
+// sentence naming the token: a contiguous span of the normalized field, which
+// is exactly what advisoryPreconditionQuote verifies. A sentence break is a
+// terminator followed by whitespace and an uppercase letter, digit or opening
+// bracket, so version numbers, file names and selectors stay inside the
+// sentence. A sentence longer than 600 characters is narrowed to the window
+// around the token.
+func advisoryPreconditionSentence(adv *Advisory, token string) (string, bool) {
+	for _, text := range []string{adv.Summary, adv.Details} {
+		normalized := collapseSpaces(text)
+		i := strings.Index(normalized, token)
+		if i < 0 {
+			continue
+		}
+		start, end := 0, len(normalized)
+		for _, br := range sentenceBreak.FindAllStringIndex(normalized, -1) {
+			// The break spans the terminator, the whitespace and the first
+			// character of the next sentence.
+			if br[0] < i {
+				start = br[1] - 1
+				continue
+			}
+			end = br[0] + 1
+			break
+		}
+		if end-start > 600 {
+			if s := strings.LastIndex(normalized[max(start, i-220):i], " "); s > 0 {
+				start = max(start, i-220) + s + 1
+			}
+			if e := strings.Index(normalized[i+len(token):min(end, i+len(token)+220)], " "); e >= 0 {
+				end = i + len(token) + e
+			}
+		}
+		return strings.TrimSpace(normalized[start:end]), true
+	}
+	return "", false
+}
+
+var sentenceBreak = regexp.MustCompile(`[.!?]\s+[A-Z0-9"(\[*]`)
+
+var (
+	advisoryCallSpelling  = regexp.MustCompile(`(?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*\(`)
+	advisoryQualifiedSpel = regexp.MustCompile(`\b(?:[A-Za-z_]\w*\.)+[A-Z]\w*\b`)
+)
+
+// preconditionCandidates runs the precondition check on every callable the
+// advisory text names, without waiting for the model to propose one: the
+// continuation hint when the model reached for a symbol-level negative while
+// the advisory's precondition sits unused. Only VERIFIED candidates return,
+// at most three; whether the sentence makes the callable a precondition stays
+// the model's judgement, the runtime verifies the measurable parts.
+func preconditionCandidates(ctx context.Context, env Env) []Claim {
+	if env.Advisory == nil {
+		return nil
+	}
+	text := collapseSpaces(env.Advisory.Summary + " " + env.Advisory.Details)
+	var tokens []string
+	seen := map[string]bool{}
+	for _, re := range []*regexp.Regexp{advisoryCallSpelling, advisoryQualifiedSpel} {
+		for _, m := range re.FindAllString(text, -1) {
+			t := strings.TrimSuffix(m, "(")
+			if !seen[t] {
+				seen[t] = true
+				tokens = append(tokens, t)
+			}
+		}
+	}
+	if len(tokens) > 24 {
+		tokens = tokens[:24]
+	}
+	var out []Claim
+	for _, token := range tokens {
+		c := Claim{Check: CheckPreconditionNotUsed, Subject: token, Role: RoleDecisive}
+		c.Quote, _ = advisoryPreconditionSentence(env.Advisory, token)
+		if st, reason := checkPreconditionNotUsed(ctx, env, &c, token); st == StatusVerified {
+			c.Status, c.Reason = st, reason
+			out = append(out, c)
+			if len(out) == 3 {
+				break
+			}
+		}
+	}
+	return out
+}
+
+// validPreconditionToken reports whether spelling is a Go identifier or a
+// pkg.Ident selector: the only spellings the precondition form can resolve to
+// one declaration.
+func validPreconditionToken(spelling string) bool {
+	spelling = strings.TrimSpace(spelling)
+	if token.IsIdentifier(spelling) {
+		return true
+	}
+	_, _, qualified := preconditionTokenParts(spelling)
+	return qualified
+}
+
+// preconditionTokenParts splits a pkg.Ident selector. A plain identifier has
+// no qualifier.
+func preconditionTokenParts(spelling string) (qualifier, name string, qualified bool) {
+	parts := strings.Split(strings.TrimSpace(spelling), ".")
+	if len(parts) == 2 && token.IsIdentifier(parts[0]) && token.IsIdentifier(parts[1]) {
+		return parts[0], parts[1], true
+	}
+	return "", strings.TrimSpace(spelling), false
+}
+
+// preconditionTokenReason is the E8 refusal for a token that cannot be bound
+// to one callable in an advisory-named dependency.
+func preconditionTokenReason(token string) string {
+	return fmt.Sprintf("precondition token %s is not a uniquely resolved callable in an advisory-named dependency", token)
+}
+
+// preconditionCoverageReason is the E8 refusal when the dependency source or
+// the call graph cannot prove the precondition unused. Incompleteness is never
+// treated as absence.
+func preconditionCoverageReason(token string) string {
+	return fmt.Sprintf("cannot prove advisory precondition %s unused: call-graph/source coverage is incomplete", token)
+}
+
+// advisoryEntryModule resolves the selected module that provides one advisory
+// entry: the graph's longest provider first, then the recorded source key.
+func advisoryEntryModule(env Env, graph *ModuleGraph, entry int) (string, bool) {
+	p, ok := advisoryEntryAt(env.Advisory, entry)
+	if !ok {
+		return "", false
+	}
+	keys := []string{strings.TrimSpace(p.Package)}
+	for _, ip := range p.ImportPaths {
+		keys = append(keys, strings.TrimSpace(ip))
+	}
+	for _, key := range keys {
+		if key == "" || key == stdlibPackage {
+			continue
+		}
+		if mod, ok := advisoryModuleFor(graph, key); ok && strings.TrimSpace(mod.Path) != "" {
+			return strings.TrimSpace(mod.Path), true
+		}
+		if mod := sourceModulePath(env.Sources, key); mod != "" {
+			return mod, true
+		}
+	}
+	return "", false
+}
+
+// preconditionHitPackageDir is the declaration's package directory relative to
+// a module scope display path ("mod:<module>@<version>/xds/server.go" -> "xds").
+func preconditionHitPackageDir(display string) string {
+	rel := preconditionModuleRel(display)
+	if rel == "" {
+		return ""
+	}
+	return lastSegment(hitDir(rel), "/")
+}
+
+// preconditionModuleRel strips a module scope display prefix down to the file
+// path relative to the module root.
+func preconditionModuleRel(display string) string {
+	rel := strings.TrimPrefix(display, "mod:")
+	i := strings.IndexByte(rel, '@')
+	if i < 0 {
+		return ""
+	}
+	rel = rel[i+1:]
+	j := strings.IndexByte(rel, '/')
+	if j < 0 || j+1 >= len(rel) {
+		return ""
+	}
+	return rel[j+1:]
+}
+
+// preconditionDeclarationPackage reads the declaring file's package clause.
+// The qualifier of a pkg.Ident token must equal this package name, not the
+// directory name: the module root package is not a directory below itself.
+func preconditionDeclarationPackage(env Env, module, display string) string {
+	if env.Sources == nil {
+		return ""
+	}
+	dir, _, ok := env.Sources.Resolve(module)
+	if !ok {
+		return ""
+	}
+	rel := preconditionModuleRel(display)
+	if rel == "" {
+		return ""
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), filepath.Join(dir, filepath.FromSlash(rel)), nil, parser.PackageClauseOnly)
+	if err != nil || file == nil || file.Name == nil {
+		return ""
+	}
+	return file.Name.Name
 }
 
 func checkQuote(env Env, c *Claim, subject string) (VerifyStatus, string) {

@@ -262,12 +262,14 @@ func MaterializeFixedVersions(ctx context.Context, repo, cacheDir string, g *Mod
 }
 
 // MaterializeInstalledReleases finds the published source of the installed
-// release of every advisory module the "release not affected" form needs: a
-// vendored product graph whose selected version the advisory classifies as
-// not affected. The published copy comes only from the hermetic cache, the
-// global module cache, or a download into <cacheDir>/gomod: never from the
-// vendor tree, the advisory module sources or a replacement. It never fails:
-// an unavailable release is logged and left unrecorded, and the observation
+// release of every advisory module of a vendored product graph. The "release
+// not affected" form compares it for a version the advisory classifies as not
+// affected; the precondition form binds an advisory-named callable to it for
+// any version, because `go mod vendor` keeps only the packages the product
+// imports. The published copy comes only from the hermetic cache, the global
+// module cache, or a download into <cacheDir>/gomod: never from the vendor
+// tree, the advisory module sources or a replacement. It never fails: an
+// unavailable release is logged and left unrecorded, and the observation
 // reports it as unknown.
 func MaterializeInstalledReleases(ctx context.Context, cacheDir string, g *ModuleGraph, adv *Advisory, src *ModuleSources, download bool, log func(format string, args ...any)) {
 	if g == nil || adv == nil || src == nil || !g.Vendored {
@@ -286,9 +288,6 @@ func MaterializeInstalledReleases(ctx context.Context, cacheDir string, g *Modul
 		}
 		m, ok := advisoryModuleFor(g, pkg)
 		if !ok || m.Path == "" || strings.TrimSpace(m.Version) == "" {
-			continue
-		}
-		if moduleVersionStatus(adv, g, m.Path, m.Version) != VersionNotAffected {
 			continue
 		}
 		targets[m.Path] = strings.TrimSpace(m.Version)

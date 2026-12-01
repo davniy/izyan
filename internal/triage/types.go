@@ -239,6 +239,14 @@ const (
 	// CheckQuote requires Quote to appear verbatim in the file named by
 	// Subject and in a cited read observation.
 	CheckQuote CheckKind = "quote"
+	// CheckPreconditionNotUsed requires the advisory's own Summary or Details
+	// to state, verbatim, a callable precondition token (Subject) and the
+	// token to be a uniquely declared callable in the affected module whose
+	// exact spelling is absent from first-party code and whose name has no
+	// call site in the whole build closure. It is the decisive claim of the
+	// precondition_not_used basis under requires_configuration. Want may name
+	// the field (summary or details); empty reads both.
+	CheckPreconditionNotUsed CheckKind = "precondition_not_used"
 
 	// CheckGovulncheckReachable requires a symbol-level govulncheck finding for
 	// the advisory OSV id named by Subject whose trace reaches a vulnerable
@@ -255,7 +263,7 @@ const (
 // Valid reports whether c is a recognized check.
 func (c CheckKind) Valid() bool {
 	switch c {
-	case CheckSymbolPresent, CheckSymbolAbsent, CheckOccurrence, CheckAbsence, CheckModuleVersion, CheckQuote, CheckSymbolLive, CheckSymbolNotLive, CheckTransitiveImport, CheckFixedCodePresent, CheckReleaseCodeMatches, CheckGeneratedCode, CheckGovulncheckReachable, CheckGovulncheckUnreachable, CheckOther:
+	case CheckSymbolPresent, CheckSymbolAbsent, CheckOccurrence, CheckAbsence, CheckModuleVersion, CheckQuote, CheckPreconditionNotUsed, CheckSymbolLive, CheckSymbolNotLive, CheckTransitiveImport, CheckFixedCodePresent, CheckReleaseCodeMatches, CheckGeneratedCode, CheckGovulncheckReachable, CheckGovulncheckUnreachable, CheckOther:
 		return true
 	}
 	return false

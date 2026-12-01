@@ -227,10 +227,12 @@ func TestMaterializeInstalledReleases(t *testing.T) {
 	if got := sources.ReleaseDirs[safeMod+"@"+safeVersion]; got != safeDir {
 		t.Fatalf("ReleaseDirs key = %q, want the exact module@version key", got)
 	}
-	// Only the not-affected module the form needs is materialized; an
-	// affected module keeps its fixed-release comparison instead.
-	if _, ok := sources.ReleaseDir(affectedMod, "v1.0.0"); ok {
-		t.Fatal("an affected module's installed release was materialized")
+	// The published copy of an affected version is recorded too: the
+	// precondition form binds an advisory-named callable the vendor tree
+	// pruned to it, while the release form still needs the not-affected
+	// version fact before it compares.
+	if dir, ok := sources.ReleaseDir(affectedMod, "v1.0.0"); !ok || dir != affectedDir {
+		t.Fatalf("ReleaseDir(affected) = (%q, %t), want (%q, true)", dir, ok, affectedDir)
 	}
 	if _, ok := sources.ReleaseDir(missingMod, "v1.0.0"); ok {
 		t.Fatal("a version the product does not select was recorded")

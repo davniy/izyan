@@ -97,6 +97,12 @@ func dropUnstructuredPrerequisiteClaims(claims []Claim, adv *Advisory) []Claim {
 	}
 	out := make([]Claim, 0, len(claims))
 	for _, c := range claims {
+		// The composite precondition claim may name a backticked advisory
+		// token; it is verdict evidence, never an R1 report fact.
+		if c.Check == CheckPreconditionNotUsed {
+			out = append(out, c)
+			continue
+		}
 		if facts[strings.TrimSpace(c.Subject)] {
 			continue
 		}
@@ -117,6 +123,12 @@ func verifyClaimsForCategory(ctx context.Context, env Env, category Category, cl
 	verified := VerifyClaims(ctx, env, claims, obs)
 	facts := unstructuredPrerequisiteTokenSet(env.Advisory)
 	for i := range verified {
+		// A backticked token may be the advisory's callable precondition: the
+		// composite claim measures the advisory itself, so the R1 prose-token
+		// demotion must not turn its decisive proof into a report fact.
+		if verified[i].Check == CheckPreconditionNotUsed {
+			continue
+		}
 		if facts[strings.TrimSpace(verified[i].Subject)] {
 			// The answer keeps the model's role; the runtime marks the claim
 			// as a report fact so its failure cannot veto or trigger repair.

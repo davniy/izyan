@@ -258,6 +258,41 @@ func DeclarationHits(ctx context.Context, env Env, scope Scope, subject string) 
 	return hits, cov, nil
 }
 
+// releaseDeclarationHits scans the published copy of module@version for
+// declarations of subject: the complete module a vendored product pruned.
+func releaseDeclarationHits(ctx context.Context, dir, module, version, subject string) ([]Hit, Coverage, error) {
+	if err := validateSymbolSubject(subject); err != nil {
+		return nil, Coverage{}, err
+	}
+	targets, err := dirTargets(ctx, dir, "rel:"+module+"@"+version+"/", func(rel string) bool {
+		return strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, "_test.go")
+	})
+	if err != nil {
+		return nil, Coverage{}, err
+	}
+	query := newSymbolQuery(subject)
+	var hits []Hit
+	cov := Coverage{Files: len(targets)}
+	for i, target := range targets {
+		if i%scanCtxCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, cov, err
+			}
+		}
+		fileHits, ok := symbolTarget(target, query)
+		if !ok {
+			cov.Skipped++
+			continue
+		}
+		hits = append(hits, fileHits...)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, cov, err
+	}
+	sortHits(hits)
+	return hits, cov, nil
+}
+
 // scanTarget is one file a scope expanded to: path is the filesystem
 // location, display is the canonical path printed in results.
 type scanTarget struct {
@@ -270,6 +305,22 @@ func scopeTargets(ctx context.Context, env Env, scope Scope, op string) ([]scanT
 	if err != nil {
 		return nil, err
 	}
+	targets, err := dirTargets(ctx, root, prefix, func(rel string) bool {
+		if isModule {
+			return strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, "_test.go")
+		}
+		return scopeAccepts(scope, rel)
+	})
+	if err != nil && ctx.Err() == nil {
+		return nil, fmt.Errorf("scope %s: %w", scope, err)
+	}
+	return targets, err
+}
+
+// dirTargets walks one directory tree and returns every regular file accept
+// lets through, with display paths prefixed by prefix. It is the walk behind
+// every scope and behind the direct scans of a published module copy.
+func dirTargets(ctx context.Context, root, prefix string, accept func(rel string) bool) ([]scanTarget, error) {
 	var targets []scanTarget
 	seen := 0
 	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
@@ -293,11 +344,7 @@ func scopeTargets(ctx context.Context, env Env, scope Scope, op string) ([]scanT
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		if isModule {
-			if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
-				return nil
-			}
-		} else if !scopeAccepts(scope, rel) {
+		if !accept(rel) {
 			return nil
 		}
 		targets = append(targets, scanTarget{path: path, display: prefix + rel})
@@ -307,7 +354,7 @@ func scopeTargets(ctx context.Context, env Env, scope Scope, op string) ([]scanT
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return nil, fmt.Errorf("scope %s: %w", scope, walkErr)
+		return nil, walkErr
 	}
 	sort.Slice(targets, func(i, j int) bool { return targets[i].display < targets[j].display })
 	return targets, nil

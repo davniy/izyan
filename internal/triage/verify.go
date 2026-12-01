@@ -137,6 +137,7 @@ func entryBoundCheck(check CheckKind) bool {
 	case CheckAbsence, CheckSymbolAbsent, CheckOccurrence, CheckSymbolPresent,
 		CheckSymbolLive, CheckSymbolNotLive, CheckModuleVersion, CheckTransitiveImport,
 		CheckFixedCodePresent, CheckReleaseCodeMatches, CheckGeneratedCode,
+		CheckPreconditionNotUsed,
 		CheckGovulncheckReachable, CheckGovulncheckUnreachable:
 		return true
 	}
@@ -315,6 +316,29 @@ func observationSupportsAdvisory(env Env, c Claim, o Observation) bool {
 			subject = module + "/" + path
 		}
 		return subject == c.Subject && strings.Contains(o.Result, c.Quote)
+	case CheckPreconditionNotUsed:
+		// The quote and the binding are runtime-owned; the model's citation
+		// proves it measured the token the advisory names. A literal search
+		// for the exact spelling or the callable name, or a declaration
+		// lookup of the callable in a dependency source, is that measurement.
+		subject := normalizeSubject(c.Subject)
+		name := lastSegment(subject, ".")
+		switch o.Kind {
+		case KindSearch:
+			got := normalizeSubject(obsStringArg(o.Args, "subject"))
+			if got == subject {
+				return true
+			}
+			return got == name || got == name+"("
+		case KindSymbols:
+			got := normalizeSubject(obsStringArg(o.Args, "subject"))
+			if got != subject && got != name {
+				return false
+			}
+			scope := Scope(obsStringArg(o.Args, "scope"))
+			return scope == ScopeVendor || scope == ScopeAllGo || dependencySourceScope(scope)
+		}
+		return false
 	default:
 		return false
 	}

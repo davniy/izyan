@@ -53,8 +53,12 @@ type evidenceFeedbackEnvelope struct {
 	EvidenceFeedback []evidenceFeedbackItem `json:"evidence_feedback"`
 	// Unmeasured restates the rejected answer's unmeasured obligations so the
 	// repair turn can measure them alongside the failed claims.
-	Unmeasured  string `json:"unmeasured,omitempty"`
-	Instruction string `json:"instruction"`
+	Unmeasured string `json:"unmeasured,omitempty"`
+	// PreconditionHint names the precondition form when the rejected answer
+	// already measured an advisory-named callable absent from first-party code:
+	// the symbol-level negative cannot verify, but the evidence is in hand.
+	PreconditionHint string `json:"precondition_hint,omitempty"`
+	Instruction      string `json:"instruction"`
 }
 
 // commitInstruction asks for a decisive answer when the model's summary states
@@ -72,6 +76,8 @@ const commitInstruction = "Your summary states a conclusion but no decisive clai
 	"(cite the govulncheck observation); " +
 	"requires_configuration / requires_dependency / requires_environment — a verified quote of the blocking condition or control from a first-party file " +
 	"plus an occurrence or symbol_present of advisory code (or a transitive_import with its first-party occurrence). " +
+	"requires_configuration also — precondition_not_used: the advisory sentence naming the callable token as the quote, the exact token as the subject, " +
+	"plus a symbol_present or occurrence of the vulnerable code in module:<path> or vendor. " +
 	"A refuted or unverified decisive claim vetoes the answer. " +
 	"Every vulnerable form must pair the module_version and the reachability of one advisory entry; code_not_present and code_not_reachable must close every advisory Go entry by its own claims. " +
 	"For a stdlib entry use subject stdlib and the toolchain observation; a go directive alone supports want not_affected only when it is at or above every fixed release. " +
@@ -563,7 +569,7 @@ func writeTranscript(cfg Config, res *sessionResult) {
 // answer's unmeasured obligations and the generator limit when they apply. It
 // reports false when nothing needs repair, so a clean answer never spends a
 // turn.
-func evidenceRepairFeedback(answer verifiedAnswer, obs map[string]Observation) (string, bool) {
+func evidenceRepairFeedback(answer verifiedAnswer, obs map[string]Observation, hint string) (string, bool) {
 	var items []evidenceFeedbackItem
 	for i, c := range answer.Claims {
 		if !isDecisive(c) || (c.Status != StatusRefuted && c.Status != StatusUnverified) {
@@ -586,9 +592,13 @@ func evidenceRepairFeedback(answer verifiedAnswer, obs map[string]Observation) (
 	if generatorDecisiveFailed(answer.Claims) {
 		instruction += " " + evidenceRepairGeneratorInstruction
 	}
+	if hint != "" {
+		instruction = "Read precondition_hint before answering. " + instruction
+	}
 	raw, err := json.Marshal(evidenceFeedbackEnvelope{
 		EvidenceFeedback: items,
 		Unmeasured:       answer.Policy.ObligationInstructions(),
+		PreconditionHint: hint,
 		Instruction:      instruction,
 	})
 	if err != nil {
@@ -1196,7 +1206,11 @@ func govulncheckObservationID(obs map[string]Observation) string {
 // decision's error field and never discard the previous answer.
 func refineAnswer(ctx context.Context, cfg Config, env Env, adv *Advisory, res *sessionResult, answer *verifiedAnswer) string {
 	var problems []string
-	if feedback, ok := evidenceRepairFeedback(*answer, res.Observations); ok {
+	hint := ""
+	if answer.Category != CategoryVulnerable && (!answer.Policy.Accepted || answer.Category == CategoryUncertain) {
+		hint = preconditionHint(preconditionCandidates(ctx, env), res.Observations)
+	}
+	if feedback, ok := evidenceRepairFeedback(*answer, res.Observations, hint); ok {
 		firstCategory := answer.Category
 		if cerr := res.Continue(ctx, feedback); cerr != nil {
 			problems = append(problems, "evidence repair failed: "+cerr.Error())
@@ -1215,7 +1229,7 @@ func refineAnswer(ctx context.Context, cfg Config, env Env, adv *Advisory, res *
 	if answer.Category != CategoryUncertain && answer.Policy.Accepted {
 		return strings.Join(problems, "; ")
 	}
-	if cerr := res.Continue(ctx, commitFeedback(*answer)); cerr != nil {
+	if cerr := res.Continue(ctx, commitFeedback(*answer, hint)); cerr != nil {
 		problems = append(problems, "commit continuation failed: "+cerr.Error())
 		logf(cfg, "triage: commit continuation failed, keeping the previous answer: %v", cerr)
 	} else if res.Final == nil {
@@ -1230,12 +1244,18 @@ func refineAnswer(ctx context.Context, cfg Config, env Env, adv *Advisory, res *
 // summary states a conclusion to restate it as decisive claims. When the
 // rejected answer left obligations unmeasured, the turn lists them and puts
 // the measurement instruction first, so the model measures instead of
-// restating the same incomplete negative.
-func commitFeedback(answer verifiedAnswer) string {
+// restating the same incomplete negative. When the runtime verified the
+// precondition form for an advisory-named callable, the turn names it: the
+// evidence is in hand, only the answer shape is wrong.
+func commitFeedback(answer verifiedAnswer, hint string) string {
 	commit := map[string]string{"instruction": commitInstruction}
 	if unmeasured := answer.Policy.ObligationInstructions(); unmeasured != "" {
 		commit["unmeasured"] = unmeasured
 		commit["instruction"] = commitObligationInstruction + " " + commitInstruction
+	}
+	if hint != "" {
+		commit["precondition_hint"] = hint
+		commit["instruction"] = "Read precondition_hint before answering. " + commit["instruction"]
 	}
 	raw, err := json.Marshal(map[string]any{
 		"commit": commit,
@@ -1244,6 +1264,53 @@ func commitFeedback(answer verifiedAnswer) string {
 		return `{"commit":{"instruction":"Your summary states a conclusion but no decisive claim. Reply with the complete final answer."}}`
 	}
 	return string(raw)
+}
+
+// preconditionHint renders the verified precondition claim for the first
+// runtime-verified candidate, citing the model's own measurement of the token
+// when it ran one, or "" when no candidate verified. Whether the advisory
+// sentence makes the callable a precondition stays the model's call.
+func preconditionHint(candidates []Claim, obs map[string]Observation) string {
+	if len(candidates) == 0 {
+		return ""
+	}
+	c := candidates[0]
+	token := normalizeSubject(strings.TrimSpace(c.Subject))
+	name := lastSegment(token, ".")
+	cites := []string{}
+	for id, o := range obs {
+		got := normalizeSubject(obsStringArg(o.Args, "subject"))
+		switch o.Kind {
+		case KindSearch:
+			if got == token || got == name || got == name+"(" {
+				cites = append(cites, id)
+			}
+		case KindSymbols:
+			scope := Scope(obsStringArg(o.Args, "scope"))
+			if (got == token || got == name) &&
+				(scope == ScopeVendor || scope == ScopeAllGo || dependencySourceScope(scope)) {
+				cites = append(cites, id)
+			}
+		}
+	}
+	sort.Strings(cites)
+	claim, err := json.Marshal(map[string]any{
+		"check": c.Check, "subject": token, "quote": c.Quote,
+		"role": "decisive", "observations": cites,
+	})
+	if err != nil {
+		return ""
+	}
+	cite := "Cite a search of the token over first_party (run it if you have not)."
+	if len(cites) > 0 {
+		cite = "Keep the cited observation."
+	}
+	return fmt.Sprintf("The runtime verified the advisory's precondition form for %s (%s). "+
+		"The advisory sentence naming it: %q. If that sentence makes %s a precondition the vulnerability "+
+		"requires (an API, server or constructor the product would have to use), answer requires_configuration "+
+		"with the decisive claim %s — %s — plus a decisive symbol_present or occurrence claim for the "+
+		"vulnerable code in module:<path>. The precondition form does not need the vulnerable code "+
+		"to be absent or not live; do not restate a symbol-level negative for it.", token, c.Reason, c.Quote, token, claim, cite)
 }
 
 // hasFailedDecisive reports whether any decisive claim is REFUTED or

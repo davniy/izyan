@@ -147,6 +147,411 @@ adopted. The typed condition catalog, the deployment projection, the release
 entrypoint inventory and the offline false-safe evaluation are control
 orchestration or heavy tooling, not measurement; they are not ported.
 
+## E8. Advisory precondition not used (architect, 2026-12-01)
+
+### E8.0 Delivery shape (podelu review of this design, binding)
+
+The semantics of E8.1–E8.10 stand; the mechanism is collapsed to one check:
+
+* **One composite check `precondition_not_used`.** The model authors one decisive claim — `subject` the token exactly as the advisory spells it, `quote` the advisory sentence that states it — plus the ordinary vulnerable-code presence claim. The check performs, internally and in order: the verbatim quote span of the resolved advisory's `Summary`/`Details` containing the token; the token's binding to exactly one declaration in the affected module (and, for a qualified token, to a package whose basename is the qualifier); the exact token's absence from `first_party`; `symbol_not_live` of the token's last segment over `all_go`; and the entry stamp. Each failed part refuses with the E8.6 reason naming it; the claim's reason records every passed part. The advisory text is trusted runtime input: no `advisory_quote` check, no synthesized public guard claim, no new observation kind.
+* **One basis under `requires_configuration`**: `precondition_not_used` plus the vulnerable-code presence bound to the same entry; entry-aware; the control-on-path veto is skipped only when this complete basis holds.
+* **Cut** (P3/P4): a separate public claim per subcondition, a precondition phrasing catalog, support for arbitrary configuration or dynamic feature use, a separate dependency-wrapper implementation.
+* **Fixtures.** P1: grpc acceptance, caddy counter-case, first-party wrapper through an alias, bad token, multiple entries. P2: unavailable dependency source.
+* **Proof.** Package tests, then a targeted run of the five tickets and the caddy case; no full run for this change.
+
+# E8 — Advisory precondition not used
+
+## E8.1 Decision
+
+**Disposition: ADAPT. Priority: P1.**
+
+The proposal addresses the current corporate gap: the vulnerable grpc implementation and its symbols are present and live, but the advisory says exploitation requires a product-created xDS server, and the product never invokes the constructor.
+
+The form is **sound only as a narrow, entry-bound basis under `requires_configuration`**. A first-party lexical absence by itself is not sufficient. The runtime must also prove that the callable precondition symbol has no call sites in the measured build closure. If that proof cannot be made, the result remains `UNKNOWN`.
+
+The form must not become a general “the model says this feature is unused” escape hatch.
+
+The three relevant choices are:
+
+1. **Keep the current forms** — safe, but leaves CASE-A and equivalent tickets unresolved.
+2. **Accept the proposal literally** — closes the tickets, but is unsound for aliases, wrappers, unavailable dependency source, and weak token attribution.
+3. **Use a narrow precondition form with a runtime anti-wrapper guard** — closes the grpc case while conservatively refusing indirect or unmeasurable use.
+
+Choose option 3.
+
+---
+
+## E8.2 Meaning and exact applicability
+
+The new basis is:
+
+```text
+requires_configuration:
+  precondition_not_used
+```
+
+It means:
+
+> The advisory explicitly states that the vulnerable behavior requires a particular callable API or constructor; the product does not use that callable precondition; the vulnerable implementation may nevertheless be present and reachable.
+
+It applies only when all of the following hold:
+
+1. The advisory contains a verbatim, causal statement connecting the vulnerable behavior to a named precondition token.
+2. The token is an exact Go callable symbol, such as `xds.NewGRPCServer`.
+3. The token resolves uniquely to a declaration in an advisory-named package or its affected module source.
+4. The product has no first-party occurrence of the token's exact advisory spelling.
+5. The canonical callable symbol has no call sites in the measured build closure.
+6. The vulnerable code is verified present and bound to the same advisory entry.
+7. Every decisive claim is verified. Any refuted or unverified decisive claim produces `UNKNOWN`.
+
+This form does **not** apply to:
+
+- a product-local runtime flag;
+- an arbitrary configuration value;
+- a condition inferred only from the product source;
+- a token that is merely mentioned in the advisory;
+- a non-callable or dynamically resolved mechanism that the existing measurements cannot prove unused;
+- an advisory whose relevant dependency source or call graph is incomplete.
+
+For those cases, the existing `requires_configuration`, `requires_environment`, control-protected forms, or `UNKNOWN` remain appropriate.
+
+---
+
+## E8.3 Minimal claims and runtime checks
+
+### Claims the model must supply
+
+The model must supply these decisive claims:
+
+| Claim | Required subject/scope | Purpose |
+|---|---|---|
+| `advisory_quote` | `subject=<exact token>`, `want=summary|details`, exact quote | Proves that the advisory, not the model, states the precondition |
+| `absence` | exact token spelling, `scope=first_party` | Proves the product does not contain the advisory's exact token |
+| `symbol_present` or `occurrence` | vulnerable symbol/code, dependency scope (`module:<path>` or `vendor`) | Proves the vulnerable implementation is present |
+
+The vulnerable-code claim must bind to the advisory entry being closed. A symbol in an unrelated package must not satisfy the form.
+
+A `module_version` claim is not required for this basis when the vulnerable code itself is verified in the affected dependency source. If the model supplies one as decisive, it must verify and bind to the same entry; otherwise it vetoes the answer like any other failed decisive claim.
+
+### Runtime-only anti-wrapper guard
+
+The runtime must add and verify one mandatory guard derived from the advisory token:
+
+```text
+symbol_not_live
+subject=<canonical callable symbol, normally the final identifier>
+scope=all_go
+```
+
+For `xds.NewGRPCServer`, the canonical symbol is `NewGRPCServer`.
+
+This guard uses the existing declaration, search, call-site, source-closure, and call-graph machinery. It must detect:
+
+- direct calls;
+- calls through an import alias;
+- calls from a first-party wrapper;
+- method values and selector calls handled by the existing symbol checker;
+- calls from vendored or materialized dependency source.
+
+The model need not author this guard separately. It is a runtime requirement of the `precondition_not_used` basis and should be recorded as a synthesized verified or failed claim in the decision evidence.
+
+The form is accepted only when the guard is `VERIFIED`. If it is `REFUTED` or `UNVERIFIED`, the negative answer is rejected.
+
+This is the critical correction to risk (b). For example:
+
+```go
+import grpcxds "google.golang.org/grpc/xds"
+
+func newXDSserver() *grpc.Server {
+	return grpcxds.NewGRPCServer()
+}
+```
+
+The exact advisory spelling `xds.NewGRPCServer` may be absent from first-party text, but the canonical symbol has a first-party call site. The runtime guard therefore refuses the form.
+
+If the dependency source needed to establish the call graph is unavailable, the runtime must not treat that as absence:
+
+```text
+cannot prove advisory precondition <token> unused: call-graph/source coverage is incomplete
+```
+
+It must return `UNKNOWN`.
+
+### Advisory quote verification
+
+`advisory_quote` is a deterministic check over the resolved advisory's `Summary` or `Details`. The quote must be a verbatim contiguous span of that field and must contain the exact token.
+
+It should be backed by the normal observation contract: the intake phase should expose a bounded advisory-text observation, and the claim must cite that observation. No network fetch or model-provided advisory text is trusted during verification.
+
+The check must also verify that the token is uniquely attributable:
+
+- it is a valid Go identifier or selector;
+- its declaration is found in an advisory-named package or affected module;
+- the declaration is unique enough for the runtime to identify the callable;
+- the token is not merely a package name, prose noun, file name, or vulnerable symbol unrelated to the precondition.
+
+A token that cannot be uniquely bound is rejected rather than guessed.
+
+---
+
+## E8.4 Supported advisory wording
+
+The prompt should direct the model to inspect the advisory before searching the product. It should look for causal precondition wording such as:
+
+- “servers created with `X` …”
+- “constructed using `X` …”
+- “applications that use `X` …”
+- “when `X` is enabled …”
+- “only when `X` …”
+- “the issue occurs for objects created through `X` …”
+
+The model must distinguish:
+
+- an advisory statement that identifies the API needed to enter the vulnerable state; from
+- a product-local branch such as `if h3ok {`, which is an ordinary runtime gate and must remain subject to the control-on-path rule.
+
+The model must copy the token exactly as written by the advisory. It must not replace `xds.NewGRPCServer` with `HandleStreams`, `RouteAndProcess`, “xDS”, or an inferred wrapper name.
+
+The initial implementation should support only direct callable preconditions. It should not attempt to classify arbitrary natural-language conditions or configuration schemas.
+
+---
+
+## E8.5 Worked example: CASE-A
+
+The advisory states:
+
+> “servers created with `xds.NewGRPCServer()` allow `internal/transport/http2_server.go` to accept an RPC … while `RouteAndProcess` … indexes the empty slice”
+
+The model should identify:
+
+```text
+precondition token: xds.NewGRPCServer
+vulnerable code: RouteAndProcess (or the advisory's bound vulnerable symbol)
+```
+
+It should propose:
+
+```json
+{
+  "category": "requires_configuration",
+  "claims": [
+    {
+      "check": "advisory_quote",
+      "subject": "xds.NewGRPCServer",
+      "want": "details",
+      "quote": "servers created with xds.NewGRPCServer() allow internal/transport/http2_server.go to accept an RPC … while RouteAndProcess … indexes the empty slice",
+      "role": "decisive"
+    },
+    {
+      "check": "absence",
+      "subject": "xds.NewGRPCServer",
+      "scope": "first_party",
+      "role": "decisive"
+    },
+    {
+      "check": "symbol_present",
+      "subject": "RouteAndProcess",
+      "scope": "module:google.golang.org/grpc",
+      "role": "decisive"
+    }
+  ]
+}
+```
+
+The runtime additionally verifies:
+
+```text
+symbol_not_live subject=NewGRPCServer scope=all_go
+```
+
+The expected result is:
+
+- `RouteAndProcess` or the vulnerable implementation: present;
+- grpc's internal vulnerable symbol: possibly live through grpc's own `server.go`;
+- exact constructor token: absent from first-party code;
+- canonical constructor symbol: not live anywhere in the measured closure;
+- advisory quote: verified;
+- result: `NOT_AFFECTED`, basis `precondition_not_used`.
+
+The existing `symbol_not_live` guard is deliberately stronger than “not called by first party”: any observed call in the closure causes refusal. That can produce `UNKNOWN` for dead or irrelevant dependency wrappers, but it does not produce a false-safe.
+
+---
+
+## E8.6 Refusal reasons
+
+The policy should use stable, actionable reasons.
+
+### Missing or invalid advisory evidence
+
+```text
+requires_configuration precondition form requires a verified advisory quote naming the precondition token
+```
+
+```text
+advisory quote for <token> is not a verbatim span of the advisory
+```
+
+```text
+advisory quote for <token> does not state a supported causal precondition
+```
+
+```text
+precondition token <token> is not a uniquely resolved callable in an advisory-named dependency
+```
+
+### Missing product/dependency evidence
+
+```text
+requires_configuration precondition form requires a verified absence of <token> in first_party
+```
+
+```text
+requires_configuration precondition form requires verified presence of the vulnerable code
+```
+
+```text
+cannot prove advisory precondition <token> unused: call-graph/source coverage is incomplete
+```
+
+### Direct or indirect use
+
+```text
+advisory precondition token <token> occurs in first_party
+```
+
+```text
+advisory precondition token <token> is live in the build closure; a wrapper or dependency call may use it
+```
+
+The second reason is used when the synthesized `symbol_not_live` guard is refuted. It should not attempt to distinguish “direct product use” from “dependency wrapper use” unless the existing graph has proved that distinction.
+
+### Entry coverage
+
+The basis is entry-sensitive. If it closes one entry but another present entry remains open, use the existing partial-coverage convention:
+
+```text
+requires_configuration closes entry <i> (<package>) but not entry <j> (<package>)
+```
+
+If the precondition claim itself is ambiguous across multiple advisory entries, refuse it rather than selecting one.
+
+---
+
+## E8.7 Composition with the control-on-path veto
+
+The existing control-on-path veto remains unchanged for ordinary controls.
+
+A `precondition_not_used` answer is a different proof:
+
+- the advisory says that use of a particular API is required;
+- the runtime proves that API is not called;
+- therefore a reachable vulnerable symbol does not, by itself, defeat the proof.
+
+Accordingly, a verified `govulncheck_reachable` claim does **not** trigger the normal control-gap refusal when the accepted basis is the complete `precondition_not_used` form.
+
+The exemption is narrow and structural. It applies only when all of these are verified:
+
+1. `advisory_quote`;
+2. first-party `absence`;
+3. runtime `symbol_not_live` anti-wrapper guard;
+4. vulnerable-code presence;
+5. the precondition token is uniquely bound to an advisory dependency.
+
+A model cannot evade the veto by calling an arbitrary product quote an advisory precondition.
+
+For the caddy counter-case, `if h3ok {` is a product runtime gate, not an advisory callable precondition. There is no valid `advisory_quote`/token binding, so the new exemption is unavailable. The existing control-on-path policy must continue to reject the false-safe `requires_configuration` answer.
+
+---
+
+## E8.8 Composition with per-entry obligations
+
+The precondition basis is an **entry-closing negative form**.
+
+When it verifies, it closes the present advisory entry associated with the vulnerable-code claim even though:
+
+- the vulnerable path is present;
+- the vulnerable symbol may be live;
+- `symbol_absent` and `symbol_not_live` claims for the vulnerable symbol would be false.
+
+This is necessary for the grpc case. The obligation is not “prove `HandleStreams` absent”; it is “prove the advisory's required constructor is not used.”
+
+For advisories with multiple present entries:
+
+- each entry needs its own complete precondition form, or another complete negative form;
+- one precondition form must not close the whole advisory;
+- open entries produce the existing `policy.obligations`;
+- an accepted form for one entry plus an uncovered entry produces `UNKNOWN`, with the open entry named in the reason;
+- the continuation prompt should ask for the open entry's paths and symbols, not repeat obligations for the entry already closed by `precondition_not_used`.
+
+Supporting claims do not complete the form. The quote, absence, presence, and synthesized anti-wrapper guard are decisive for this basis. Any failed decisive claim vetoes the category.
+
+---
+
+## E8.9 Regression fixtures
+
+The following fixtures are required.
+
+1. **CASE-A / grpc xDS positive**
+   - Advisory contains the `servers created with xds.NewGRPCServer()` sentence.
+   - Vulnerable grpc code is present.
+   - grpc's own vulnerable symbol is live.
+   - No first-party constructor use exists.
+   - `symbol_not_live(NewGRPCServer, all_go)` verifies.
+   - Expected: `requires_configuration`, `NOT_AFFECTED`, `precondition_not_used`.
+
+2. **Caddy CVE-2025-29785 counter-case**
+   - Vulnerable code is present.
+   - The product gate is `if h3ok {`.
+   - No valid advisory callable-precondition quote binds `h3ok`.
+   - Expected: the new basis does not apply; the existing control-on-path veto remains effective and the fixture does not become a false-safe `NOT_AFFECTED`.
+
+3. **First-party wrapper counter-case**
+   - The advisory names `xds.NewGRPCServer`.
+   - First-party code calls it through an alias or wrapper such as `newXDSserver`.
+   - Exact `xds.NewGRPCServer` text may be absent.
+   - Canonical `NewGRPCServer` has a first-party call site.
+   - Expected: synthesized `symbol_not_live` is `REFUTED`; result `UNKNOWN`, never `NOT_AFFECTED`.
+
+4. **Unavailable-source counter-case**
+   - The dependency is not vendored and its materialized source cannot be read.
+   - Expected: anti-wrapper guard `UNVERIFIED`; result `UNKNOWN`.
+
+5. **Bad-token attribution**
+   - Advisory mentions a package name, file name, or vulnerable symbol in prose but does not state it as a causal precondition.
+   - Expected: `advisory_quote` or unique declaration binding fails.
+
+6. **Multiple-entry coverage**
+   - One advisory entry is closed by `precondition_not_used`.
+   - A second present entry has no complete negative proof.
+   - Expected: partial-entry refusal naming the open entry and obligations only for that entry.
+
+7. **Indirect dependency wrapper**
+   - A vendored or materialized dependency calls the precondition constructor, while first-party code calls that dependency's wrapper.
+   - Expected: closure-wide anti-wrapper guard refuses the form.
+
+---
+
+## E8.10 What to cut
+
+Do not add the following:
+
+- a general natural-language precondition parser;
+- a typed catalog of advisory condition types;
+- a new verdict or category beyond `requires_configuration`;
+- a custom interprocedural analyzer when the existing symbol/call-graph measurement can conservatively detect calls;
+- a claim that `govulncheck_reachable` proves the precondition is used;
+- a broad “unused configuration token” rule for arbitrary flags, environment variables, or reflection;
+- a new scope that duplicates `first_party`, `all_go`, `vendor`, or `module:<path>`;
+- automatic acceptance when source or call-graph coverage is missing.
+
+The essential addition is only:
+
+1. one deterministic advisory-quote check;
+2. one narrow `precondition_not_used` basis under `requires_configuration`;
+3. one runtime-synthesized closure-wide `symbol_not_live` guard;
+4. entry-aware closure and obligations.
+
+Everything else should remain `UNKNOWN` until existing deterministic evidence can settle it.
 ## Acceptance
 
 * `gofmt -l`, `go vet ./...`, `go test ./internal/triage/ ./cmd/izyan/` pass.

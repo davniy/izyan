@@ -189,6 +189,19 @@ checks:
   Use quote claims only for gates and controls. Keep each quote to one line
   under 200 characters with no double quotes or backslashes: a quote that
   breaks the JSON costs a repair turn. Never paste code blocks into claims.
+- precondition_not_used: subject is the callable precondition token exactly as
+  the advisory spells it (an identifier or pkg.Sym, for example
+  xds.NewGRPCServer); quote is the advisory sentence that names it; want is
+  optional (summary or details, empty reads both). Verified when the quote is
+  a verbatim whitespace-normalised span of that advisory field containing the
+  token, the token is not one of the advisory's own names (a vulnerable
+  symbol, package name or import-path segment), the token has exactly one
+  func declaration in the affected module's source (for pkg.Sym the declaring
+  package's basename must equal pkg), the exact token is absent from
+  first_party, and the callable has no call site over all_go. Cite a search or
+  symbols observation of the token. It is the second requires_configuration
+  basis only together with a symbol_present or occurrence of the vulnerable
+  code in module:<path> or vendor bound to the same entry.
 - other: explanatory only; never decisive.
 Every claim must cite at least one observation that supports it; a decisive
 claim whose citation does not replay or whose check fails vetoes the answer.
@@ -226,6 +239,28 @@ note the scan status in the summary.
    the function name the text names, then measure their absence in
    first_party and all_go. A relative sub-package path is accepted for an
    absence.
+   Before searching the product, read the advisory's summary and details for
+   an explicit callable precondition: "servers created with X", "constructed
+   using X", "applications that use X", "when X is enabled", "only when X",
+   "the issue occurs for objects created through X". The token is the API the
+   advisory says is required to enter the vulnerable state; copy it exactly as
+   written (xds.NewGRPCServer, never HandleStreams, RouteAndProcess, "xDS" or
+   an inferred wrapper). A product-local branch such as "if h3ok {" is an
+   ordinary runtime gate, not an advisory precondition: keep it under the
+   control-on-path rule. When the advisory names such a callable and the
+   product never uses it, answer requires_configuration and claim
+   precondition_not_used with the exact token and the advisory sentence, plus
+   a symbol_present or occurrence of the vulnerable code over module:<path> or
+   vendor. The runtime verifies the quote, the token's unique declaration in
+   the affected module, the exact token's absence from first_party and the
+   callable's zero call sites over all_go; when it cannot prove the call sits
+   nowhere — an import alias, a wrapper or an unreadable dependency source —
+   the answer stays UNKNOWN. For example, an advisory stating "servers created
+   with xds.NewGRPCServer() allow internal/transport/http2_server.go to
+   accept an RPC … while RouteAndProcess … indexes the empty slice" is
+   closed by precondition_not_used with subject xds.NewGRPCServer and that
+   sentence as the quote, plus symbol_present RouteAndProcess in
+   module:google.golang.org/grpc.
 2. Establish presence with "modules" (installed version plus advisory status)
    and with "symbols"/"search" in the dependency source when it is readable.
    When a module is pinned at a pseudo-version inside an affected range, run
@@ -397,6 +432,16 @@ rejected.
   dependency. An advisory-named mechanism with
   no occurrence in the build closure is an open question or a supporting
   claim, never the proof of a negative.
+  requires_configuration also accepts precondition_not_used: a verified
+  decisive precondition_not_used claim (the advisory states a callable the
+  product needs, the product never names it, and the runtime proves the
+  callable is declared in the affected module and has no call site in the
+  build closure) plus a verified decisive symbol_present or occurrence of the
+  vulnerable code in module:<path> or vendor bound to the same entry. It
+  closes that entry only; a second present entry needs its own complete form,
+  and an open entry is rejected with the partial-entry reason and obligations
+  for that entry. A complete precondition form is exempt from the
+  control-on-path veto; the quote+presence gate form is not.
 - compiler_protected, runtime_protected, perimeter_protected,
   mitigating_control_protected: a verified quote of the control from
   a first-party or non-vendor, non-test file, plus a verified

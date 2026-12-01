@@ -916,8 +916,9 @@ func continuationObligations() PolicyResult {
 // commitContinuation is the decoded commit turn.
 type commitContinuation struct {
 	Commit struct {
-		Unmeasured  string `json:"unmeasured"`
-		Instruction string `json:"instruction"`
+		Unmeasured       string `json:"unmeasured"`
+		PreconditionHint string `json:"precondition_hint"`
+		Instruction      string `json:"instruction"`
 	} `json:"commit"`
 }
 
@@ -936,7 +937,7 @@ func TestCommitFeedbackCarriesUnmeasuredObligations(t *testing.T) {
 		"(symbol_absent in first_party, symbol_not_live in all_go) with the tools, " +
 		"then reply with the complete final answer."
 
-	rendered := commitFeedback(verifiedAnswer{Policy: continuationObligations()})
+	rendered := commitFeedback(verifiedAnswer{Policy: continuationObligations()}, "")
 	envelope := decodeCommitContinuation(t, rendered)
 	for _, want := range []string{
 		"- example.com/dep: unmeasured path example.com/dep/sub (symbols Run)",
@@ -950,7 +951,7 @@ func TestCommitFeedbackCarriesUnmeasuredObligations(t *testing.T) {
 		t.Fatalf("commit instruction with obligations = %q, want %q", got, want)
 	}
 
-	plain := commitFeedback(verifiedAnswer{})
+	plain := commitFeedback(verifiedAnswer{}, "")
 	envelope = decodeCommitContinuation(t, plain)
 	if envelope.Commit.Unmeasured != "" {
 		t.Fatalf("an answer without obligations carried unmeasured = %q", envelope.Commit.Unmeasured)
@@ -960,6 +961,78 @@ func TestCommitFeedbackCarriesUnmeasuredObligations(t *testing.T) {
 	}
 	if envelope.Commit.Instruction != commitInstruction {
 		t.Fatalf("commit instruction without obligations = %q, want the previous text", envelope.Commit.Instruction)
+	}
+}
+
+func verifiedPreconditionCandidate() Claim {
+	return Claim{Check: CheckPreconditionNotUsed, Subject: "xds.NewGRPCServer", Role: RoleDecisive,
+		Status: StatusVerified, Reason: "advisory precondition xds.NewGRPCServer: quoted in details",
+		Quote: "HTTP/2 servers created with xds.NewGRPCServer() to accept an RPC may allow authorization bypass."}
+}
+
+func TestPreconditionHintRendersTheVerifiedClaimAndTheModelsCitation(t *testing.T) {
+	obs := map[string]Observation{
+		"obs-7": {ID: "obs-7", Kind: KindSearch, Args: map[string]any{"subject": "NewGRPCServer(", "scope": "first_party"}},
+		"obs-2": {ID: "obs-2", Kind: KindSearch, Args: map[string]any{"subject": "xds.NewGRPCServer", "scope": "first_party"}},
+		"obs-9": {ID: "obs-9", Kind: KindSearch, Args: map[string]any{"subject": "RouteAndProcess", "scope": "all_go"}},
+	}
+	hint := preconditionHint([]Claim{verifiedPreconditionCandidate()}, obs)
+	for _, want := range []string{
+		"The runtime verified the advisory's precondition form for xds.NewGRPCServer " +
+			"(advisory precondition xds.NewGRPCServer: quoted in details).",
+		`"check":"precondition_not_used","observations":["obs-2","obs-7"],"quote":"HTTP/2 servers created with xds.NewGRPCServer() to accept an RPC may allow authorization bypass.","role":"decisive","subject":"xds.NewGRPCServer"`,
+		"Keep the cited observation.",
+		"answer requires_configuration",
+		"The precondition form does not need the vulnerable code to be absent or not live; " +
+			"do not restate a symbol-level negative for it.",
+	} {
+		if !strings.Contains(hint, want) {
+			t.Fatalf("precondition hint lacks %q:\n%s", want, hint)
+		}
+	}
+	uncited := preconditionHint([]Claim{verifiedPreconditionCandidate()}, nil)
+	if !strings.Contains(uncited, `"observations":[]`) ||
+		!strings.Contains(uncited, "Cite a search of the token over first_party") {
+		t.Fatalf("a hint without the model's measurement must ask for the citation: %s", uncited)
+	}
+	if preconditionHint(nil, obs) != "" {
+		t.Fatal("no verified candidate rendered a hint")
+	}
+
+	envelope := decodeCommitContinuation(t, commitFeedback(verifiedAnswer{}, hint))
+	if envelope.Commit.PreconditionHint != hint ||
+		!strings.HasPrefix(envelope.Commit.Instruction, "Read precondition_hint before answering. ") {
+		t.Fatalf("commit turn = %s, want the hint carried and read first", envelope.Commit.Instruction)
+	}
+}
+
+func TestEvidenceRepairFeedbackCarriesThePreconditionHint(t *testing.T) {
+	answer := verifiedAnswer{Claims: []Claim{{Role: RoleDecisive, Status: StatusRefuted, Check: CheckSymbolAbsent,
+		Subject: "RouteAndProcess", Scope: ScopeAllGo, Reason: "symbol is live"}}}
+	rendered, ok := evidenceRepairFeedback(answer, map[string]Observation{},
+		preconditionHint([]Claim{verifiedPreconditionCandidate()}, nil))
+	if !ok {
+		t.Fatal("evidenceRepairFeedback reported nothing to repair")
+	}
+	for _, want := range []string{
+		`"precondition_hint":"The runtime verified the advisory's precondition form for xds.NewGRPCServer`,
+		`"instruction":"Read precondition_hint before answering. `,
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("repair turn lacks %q:\n%s", want, rendered)
+		}
+	}
+}
+
+func TestAdvisoryPreconditionSentenceKeepsVersionsAndFileNamesInside(t *testing.T) {
+	adv := &Advisory{Details: "A flaw in google.golang.org/grpc v1.58.2. HTTP/2 servers created with " +
+		"xds.NewGRPCServer() allow internal/transport/http2_server.go to accept an RPC. Fixed in v1.82.2."}
+	sentence, ok := advisoryPreconditionSentence(adv, "xds.NewGRPCServer")
+	if !ok || sentence != "HTTP/2 servers created with xds.NewGRPCServer() allow internal/transport/http2_server.go to accept an RPC." {
+		t.Fatalf("sentence = %q (ok=%v)", sentence, ok)
+	}
+	if _, ok := advisoryPreconditionSentence(adv, "grpc.NewClient"); ok {
+		t.Fatal("a token the advisory does not name produced a sentence")
 	}
 }
 
@@ -980,7 +1053,7 @@ func TestEvidenceRepairFeedbackCarriesObligationsAndGeneratorLimit(t *testing.T)
 	}
 	decode := func(t *testing.T, answer verifiedAnswer) (evidenceFeedbackEnvelope, string) {
 		t.Helper()
-		rendered, ok := evidenceRepairFeedback(answer, map[string]Observation{})
+		rendered, ok := evidenceRepairFeedback(answer, map[string]Observation{}, "")
 		if !ok {
 			t.Fatal("evidenceRepairFeedback reported nothing to repair")
 		}

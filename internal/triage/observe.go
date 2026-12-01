@@ -17,6 +17,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -66,6 +67,9 @@ type Env struct {
 	// reads vendoring and module ownership from it; it is never reconstructed
 	// per policy call.
 	Graph *ModuleGraph
+	// Shipped is the measured first-party closure of the product's main
+	// packages. nil, incomplete or rootless leaves first_party unrestricted.
+	Shipped *Shipped
 	// entryScoped restricts a verification to one advisory entry: the target
 	// counts as a candidate but never as a stamp the caller can force. The
 	// fields are runtime-only; the zero value is unrestricted.
@@ -309,7 +313,15 @@ func scopeTargets(ctx context.Context, env Env, scope Scope, op string) ([]scanT
 		if isModule {
 			return strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, "_test.go")
 		}
-		return scopeAccepts(scope, rel)
+		if !scopeAccepts(scope, rel) {
+			return false
+		}
+		// The shipped closure narrows first_party to the directories that
+		// ship. Every other scope keeps the whole tree.
+		if scope == ScopeFirstParty && env.Shipped.Restricted() {
+			return env.Shipped.Dirs[path.Dir(rel)]
+		}
+		return true
 	})
 	if err != nil && ctx.Err() == nil {
 		return nil, fmt.Errorf("scope %s: %w", scope, err)

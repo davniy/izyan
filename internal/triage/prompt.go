@@ -27,8 +27,23 @@ const (
 // It describes the protocol, the measurement tools and the evidence rules;
 // it names no CVE, product or vulnerability class.
 func BuildSystemPrompt() string {
-	return systemPrompt
+	return BuildSystemPromptFor(nil)
 }
+
+// BuildSystemPromptFor returns the system message for a measured shipped
+// surface. A restricted closure states what first_party actually contains, so
+// the model does not cite a test or fuzz tree as product use.
+func BuildSystemPromptFor(shipped *Shipped) string {
+	if !shipped.Restricted() {
+		return systemPrompt
+	}
+	return strings.Replace(systemPrompt, firstPartyScopeRule, firstPartyShippedScopeRule, 1)
+}
+
+const (
+	firstPartyScopeRule        = "- first_party = non-test .go outside vendor/ and testdata/"
+	firstPartyShippedScopeRule = "- first_party — the import closure of the product's main packages (what ships); packages outside it (test, fuzz, tool trees) are not first-party and cannot carry a positive; negatives are measured over all_go."
+)
 
 const systemPrompt = `You are a vulnerability triage analyst for a Go product. You receive one
 public advisory and one pinned source snapshot of a Go repository. Decide

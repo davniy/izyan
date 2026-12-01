@@ -552,6 +552,170 @@ The essential addition is only:
 4. entry-aware closure and obligations.
 
 Everything else should remain `UNKNOWN` until existing deterministic evidence can settle it.
+## E9. The shipped surface (statement for review, 2026-12-01)
+
+### E9.1 Measured problem
+
+Two corporate false positives (`transitive_import`, x/text `unicode/norm`) come
+from `testtools/http2/transport.go`: a copy of grpc
+internals imported only by `*_test.go` fuzz harnesses (24 `func Fuzz` files, 65
+packages under `testtools/`, no build tag). The product's single main package,
+`cmd/gateway`, has zero `testtools` packages in `go list -deps`. Today
+`first_party` is every non-vendor, non-testdata, non-`_test.go` file and
+govulncheck runs over `./...`, so a fuzz tree is both first-party code and a
+reachability root.
+
+### E9.2 Constraint
+
+No per-repository configuration: no flags, config files or directory-name
+heuristics. The rule is derived from what the snapshot and the case already
+state. "What went into the distribution" has no universal answer; every layer
+below is a deterministic narrowing, recorded in the decision, and the absence
+of a layer is not an error.
+
+### E9.3 Roots, narrowest first
+
+| Layer | Source | Rule | When absent |
+|---|---|---|---|
+| L0 declared | the case (`--ticket` JSON: `distribution`/`entrypoints`) | the entrypoints the ticket names, each must resolve to a `package main` directory in the main module | next layer |
+| L1 recipe | the snapshot at the pinned commit | `.goreleaser.y*ml` `builds[].main`/`builds[].dir`, and `Dockerfile*` lines `go build ... ./dir` / `RUN go build` / `COPY --from=build <path>` naming a main package directory | next layer |
+| L2 mains | the snapshot | every directory whose package clause is `main` in any non-test, non-vendor, non-testdata file; a directory the parser cannot read is a possible main unless every readable clause proves otherwise | fallback |
+
+Fallback (no root at any layer, or the module has no main package): `first_party`
+stays unrestricted and the decision says `shape=library_or_unknown`.
+
+`Shipped` = the transitive closure of the roots over first-party import edges
+(`parser.PackageClauseOnly|parser.ImportsOnly`, union over build tags — an
+import under any tag keeps the package shipped: over-inclusion is the safe
+direction). Module path from `LoadModuleGraph(repo).MainPath`, falling back to
+the go.mod `module` line.
+
+### E9.4 Completeness
+
+`Shipped` carries `Complete bool` and `UnknownReasons []string`. It is
+incomplete when: a first-party file cannot be parsed; a directory's package
+clause is unreadable; the module path is empty; an L0 entrypoint does not
+resolve to a main directory; an L1 recipe names a path that is not a main
+directory. **Incomplete ⇒ unrestricted `first_party`** (more code counted on
+both sides: positives keep their occurrences, negatives keep their
+obligations). The decision never prunes on an incomplete scope.
+
+### E9.5 Where it applies
+
+1. `scopeTargets(ScopeFirstParty)` keeps only files in `Shipped` directories.
+   This changes every first-party measurement: `absence`, `occurrence`,
+   `symbol_live`, `symbol_absent`, `transitive_import`, `import_absence`, the
+   precondition form's first-party half.
+2. `all_go`, `vendor`, `repo` are unchanged: a call from a fuzz tree still
+   blocks `symbol_not_live`, a fuzz import still appears in an all_go absence.
+3. govulncheck roots = the root directories (`./cmd/gateway`), else `./...`;
+   the patterns enter `govulncheckCacheKey`.
+4. Decision: `case.shipped_roots` (layer + directories), `case.outside_shipped`
+   (sorted first-party directories excluded), `case.shipped_complete` and
+   `case.shipped_unknown_reasons`.
+5. Prompt: when restricted, the `first_party` line states the closure rule so
+   the model does not cite fuzz files as product use.
+
+### E9.6 What this does not claim
+
+Shipped = statically linked into some binary built from the snapshot's own
+recipe or main packages. It does not see plugins loaded at runtime, `go:linkname`
+tricks, reflection-built callers, or a distribution that ships a subset of the
+module's binaries without saying so anywhere in the ticket or the recipe. A
+`package main` fuzz harness (go-fuzz style) stays a root: over-inclusive.
+
+### E9.7 Expected effect
+
+327060 and 329992 lose their first-party occurrence: `transitive_import` does
+not verify, the model's `vulnerable` is rejected, the likely outcome is
+`UNKNOWN` (the all_go call still blocks a symbol-level negative). The four
+trust-boundary false positives are untouched. No other corporate ticket changes
+shape: the product has one main and no recipe files naming other binaries.
+
+### E9.8 Fixtures
+
+Module `example.com/product`: `cmd/app` (main) → `internal/a`;
+`testtools/x/x.go` (not `_test.go`) → vendored `example.com/dep/vuln`.
+(a) `ShippedPackages` = `{cmd/app, internal/a}`, roots layer L2, complete;
+(b) `occurrence example.com/dep/vuln first_party` REFUTED, over `all_go` VERIFIED;
+(c) a module without main → unrestricted, shape library_or_unknown;
+(d) an unreadable package clause → incomplete → unrestricted with the reason;
+(e) L1: a `.goreleaser.yml` naming `./cmd/app` and a second main `./cmd/tool`
+    not in the recipe → roots L1 = `{cmd/app}`, `outside_shipped` lists
+    `cmd/tool` and `testtools/x`;
+(f) L0: `--ticket` entrypoints `./cmd/app` → layer L0; an entrypoint that is
+    not a main directory → incomplete → unrestricted;
+(g) govulncheck patterns `./cmd/app` restricted, `./...` unrestricted; the
+    cache key differs for the two.
+
+### E9.9 Questions for the reviewer
+
+1. Soundness of each layer and of "incomplete ⇒ unrestricted" on both the
+   positive and the negative side.
+2. Hidden mains: a directory whose only `package main` clause sits in a file
+   excluded by build tags — root or not? (Statement: root — over-inclusive.)
+3. Whether L1 is worth its heuristics now or should be deferred until a ticket
+   needs it (the measured product needs only L2).
+4. Whether `first_party` narrowing must also narrow the first-party half of the
+   `all_go` negative forms, or leaving `all_go` whole is the right conservative
+   choice.
+5. Anything here that is a control loop or a speculative safeguard by the
+   standing standard; name the lines to cut.
+
+### E9.10 Review outcome (binding; reviewer, 2026-12-01)
+
+Verdict ADAPT. The measured problem stands; the statement narrows as follows.
+
+**Layers.** L2 only. L0 (ticket entrypoints) is absent until a typed ticket
+field declares the *complete* distribution — a descriptive list can omit the
+shipped binary and make a helper the only root (false safe). L1 (release
+recipe) is dropped for this product: a Dockerfile can name `./cmd/probe` while
+`make release-binary` builds the gateway; recipe matches are metadata, never a
+root set. Both stay deferred until a ticket needs them.
+
+**L2 discovers mains in the root module only.** A nested `go.mod` ends the
+root module at that boundary; a nested-module main is not a root. The
+discovery uses the same exclusions as `scopeAccepts(ScopeFirstParty, …)`:
+`vendor`, `testdata`, `_test.go` are never roots. A `package main` clause in a
+file excluded by build tags on the scanning platform is still a root: a
+deliberate syntactic union, over-inclusive on purpose.
+
+**Completeness ⇒ `Complete=false` ⇒ unrestricted `first_party`** when: a
+first-party file or package clause cannot be read or parsed; a directory
+cannot be walked; an import edge cannot be parsed; the root `go.mod` is
+missing or malformed or its module line is empty; a directory mixes package
+clauses; a symlink or special file is skipped where the closure claims to
+inspect. The decision never prunes on an incomplete scope.
+
+**Where it applies.** Positive first-party measurements only: the
+import/presence half of `lexical:symbol_occurrence`, `lexical:symbol_live+import`,
+`lexical:transitive_import`, `generated_code`, and the presence half of the
+`requires_*`/`*_protected` gate forms (`symbol_live` itself is measured over
+`module:<path>`/`vendor`, not first-party). **Negatives keep the whole
+closure**: when `Shipped` is restricted, `code_not_reachable` does not close
+from the first-party-only `import_absence + symbol_absence` form — it needs
+the all_go import absence or the all_go `symbol_not_live` half; `all_go`,
+`vendor`, `repo` are unchanged; the `precondition_not_used` all_go reference
+guard stays mandatory. A fuzz/test reference therefore keeps the result
+`UNKNOWN`, never `NOT_AFFECTED`.
+
+**govulncheck roots stay `./...`.** A root-specific scan would be a second
+negative-evidence scope: one OS/tag configuration is not a union-over-tags
+proof, and the cache key carries no patterns. Not needed for the two tickets.
+
+**Decision output:** `case.shipped_roots` (directories), `case.outside_shipped`
+(sorted excluded first-party directories), `case.shipped_complete`,
+`case.shipped_unknown_reasons`. Explanatory only; they never replace the
+negative rule above.
+
+**Fixtures:** (a)–(d) of E9.8 with L2 wording, plus (h) the reviewer's
+fixture — `cmd/app` main, `testtools/x` importing vendored `example.com/vuln`
+and calling `Vulnerable`, a `code_not_reachable` answer with first_party
+`absence` + `symbol_absent` → rejected, `UNKNOWN`; the same with `symbol_not_live`
+over all_go → REFUTED, `UNKNOWN`; (i) a nested `tools/go.mod` with a main →
+not a root, root-module packages stay first-party; (j) a `testdata` main and
+a vendored main are not roots.
+
 ## Acceptance
 
 * `gofmt -l`, `go vet ./...`, `go test ./internal/triage/ ./cmd/izyan/` pass.

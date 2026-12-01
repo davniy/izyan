@@ -211,6 +211,18 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	}
 	d.Case.MainModule = g.MainPath
 	d.Case.Vendored = g.Vendored
+	// The shipped surface is measured from the root module's main packages.
+	// A measurement error is incomplete, never fatal: an incomplete closure
+	// leaves first_party unrestricted.
+	shipped, shippedErr := shippedPackages(root, g)
+	if shippedErr != nil {
+		shipped = Shipped{UnknownReasons: []string{shippedErr.Error()}}
+	}
+	d.Case.ShippedRoots = shipped.Roots
+	d.Case.OutsideShipped = shipped.OutsideDirs()
+	d.Case.ShippedComplete = shipped.Complete
+	d.Case.ShippedUnknownReasons = shipped.UnknownReasons
+	d.Case.ProductShape = shipped.ProductShape()
 	// Dependency sources are advisory material, not a precondition: a module
 	// that cannot be found is logged and left to the first-party measurements.
 	cfg.Sources = MaterializeAdvisoryModules(runCtx, root, cfg.CacheDir, g, adv, cfg.DownloadModules, cfg.Log)
@@ -225,6 +237,7 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		Advisory:    adv,
 		Govulncheck: cfg.Govulncheck,
 		Graph:       g,
+		Shipped:     &shipped,
 	}
 	preStarted := time.Now()
 	pre, gvScan := PreMeasure(runCtx, env, adv, cfg.Govulncheck, cfg.Log)
@@ -642,7 +655,7 @@ func verifyAnswer(ctx context.Context, env Env, adv *Advisory, final *finalAnswe
 		Summary:       strings.TrimSpace(final.Summary),
 		Claims:        claims,
 		OpenQuestions: cleanStrings(final.OpenQuestions),
-		Policy:        decide(category, claims, adv, env.Graph),
+		Policy:        decideWithShipped(category, claims, adv, env.Graph, env.Shipped),
 	}
 }
 

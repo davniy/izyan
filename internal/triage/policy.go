@@ -21,6 +21,15 @@ func Decide(category Category, claims []Claim) PolicyResult {
 // not "known unvendored": the release-not-affected form requires the measured
 // graph and never fires without it.
 func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph) PolicyResult {
+	return decideWithShipped(category, claims, adv, graph, nil)
+}
+
+// decideWithShipped is decide with the measured shipped surface. When the
+// closure is restricted, a negative may not close from a first-party-only
+// import absence: first_party is the part that ships, while all_go keeps the
+// whole build closure.
+func decideWithShipped(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph, shipped *Shipped) PolicyResult {
+	shippedRestricted := shipped.Restricted()
 	var res PolicyResult
 	// R1 prose tokens are facts, not verdict evidence. They keep their
 	// submitted role in the answer, but count for no form and their failure
@@ -771,6 +780,21 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 		importAbsentDecisive := verifiedDecisiveBound(func(c Claim) bool {
 			return c.Check == CheckAbsence && reachScope(c.Scope) && isImportSubject(c, adv)
 		})
+		// A restricted first_party is the shipped closure, not the whole
+		// checkout. The import half of the negative must then be measured
+		// over all_go so the fuzz/test tree keeps blocking it.
+		importAbsentAllGo := verifiedBound(func(c Claim) bool {
+			return c.Check == CheckAbsence && c.Scope == ScopeAllGo && isImportSubject(c, adv)
+		})
+		importAbsentAllGoDecisive := verifiedDecisiveBound(func(c Claim) bool {
+			return c.Check == CheckAbsence && c.Scope == ScopeAllGo && isImportSubject(c, adv)
+		})
+		pairImportAbsent := importAbsent
+		pairImportAbsentDecisive := importAbsentDecisive
+		if shippedRestricted {
+			pairImportAbsent = importAbsentAllGo
+			pairImportAbsentDecisive = importAbsentAllGoDecisive
+		}
 		symbolAbsent := verifiedBound(func(c Claim) bool {
 			return absence(c) && c.Scope == ScopeFirstParty && isSymbolSubject(c, adv)
 		})
@@ -795,9 +819,13 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 				break
 			}
 		}
-		formsDecide := allGoImportAbsent || (importAbsent && symbolAbsent) ||
+		firstPartyImportOnly := shippedRestricted && importAbsent && !importAbsentAllGo && symbolAbsent
+		formsDecide := allGoImportAbsent || (pairImportAbsent && symbolAbsent) ||
 			(notLive && symbolAbsent) || gvUnreachableForm
 		if !formsDecide && !entrySensitive {
+			if firstPartyImportOnly {
+				res.Reasons = append(res.Reasons, shippedNegativeReason)
+			}
 			res.Reasons = append(res.Reasons,
 				codeNotReachableMissingReason(allGoAttempted, graph, packagePaths, allGoMissing))
 		}
@@ -816,13 +844,13 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 				verifiedDecisive(func(c Claim) bool { return c.Check == CheckGovulncheckUnreachable }))
 			addBasisWith("lexical:import_absence_all_go", allGoImportAbsent, allGoImportAbsentDecisive,
 				checkoutSuffix)
-			addBasis("lexical:import_absence+symbol_absence", importAbsent && symbolAbsent,
-				importAbsentDecisive && symbolAbsentDecisive)
+			addBasis("lexical:import_absence+symbol_absence", pairImportAbsent && symbolAbsent,
+				pairImportAbsentDecisive && symbolAbsentDecisive)
 			addBasis("lexical:symbol_not_live+symbol_absence", notLive && symbolAbsent,
 				notLiveDecisive && symbolAbsentDecisive)
 		}
 		if entrySensitive {
-			closed, open, forms := codeNotReachableClosures(claims, adv, graph, unbound)
+			closed, open, forms, firstPartyOnly := codeNotReachableClosures(claims, adv, graph, unbound, shipped)
 			res.Basis = nil
 			switch {
 			case len(closed) > 0 && len(open) == 0:
@@ -833,6 +861,9 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 			default:
 				res.Reasons = append(res.Reasons,
 					codeNotReachableMissingReason(allGoAttempted, graph, packagePaths, allGoMissing))
+			}
+			if firstPartyOnly && len(open) > 0 {
+				res.Reasons = append(res.Reasons, shippedNegativeReason)
 			}
 			if len(open) > 0 {
 				res.Obligations = entryObligations(claims, adv, graph, open)
@@ -1846,6 +1877,10 @@ func reachableClaimScope(scope Scope) bool {
 	return scope == ScopeFirstParty || scope == ScopeAllGo
 }
 
+// shippedNegativeReason explains why a first-party-only import absence can no
+// longer carry code_not_reachable once first_party is the shipped closure.
+const shippedNegativeReason = "first_party is the shipped closure; a negative needs the all_go import absence or the all_go symbol_not_live half"
+
 // verifiedEntryPred reports whether one verified claim covering the entry
 // matches pred, and whether at least one decisive claim did.
 func verifiedEntryPred(claims []Claim, entry int, adv *Advisory, graph *ModuleGraph, pred func(Claim) bool) (any, decisive bool) {
@@ -2173,9 +2208,11 @@ func entryReleaseFormDecisive(requirements map[releaseKey][]Claim, entry int, cl
 // codeNotReachableEntryForms lists the complete code_not_reachable forms that
 // close one entry: a complete exact all-Go path absence, an import absence
 // plus a first-party symbol absence, a whole-closure not-live plus first-party
-// symbol absence, or a verified graph negative covering the entry.
-func codeNotReachableEntryForms(entry int, claims []Claim, adv *Advisory, graph *ModuleGraph) []entryForm {
-	var forms []entryForm
+// symbol absence, or a verified graph negative covering the entry. On a
+// restricted shipped surface the import absence of the pair must be measured
+// over all_go; firstPartyOnly reports that the answer offered that pair with a
+// first-party-only import absence.
+func codeNotReachableEntryForms(entry int, claims []Claim, adv *Advisory, graph *ModuleGraph, shipped *Shipped) (forms []entryForm, firstPartyOnly bool) {
 	graphAny, graphDec := verifiedEntryPred(claims, entry, adv, graph, func(c Claim) bool {
 		return c.Check == CheckGovulncheckUnreachable
 	})
@@ -2208,7 +2245,13 @@ func codeNotReachableEntryForms(entry int, claims []Claim, adv *Advisory, graph 
 			forms = append(forms, entryForm{name: "lexical:import_absence_all_go", decisive: decisive})
 		}
 	}
-	importAbsent, importAbsentDec := entryPathsAbsent(claims, entry, adv, graph, reachableClaimScope)
+	importScope := reachableClaimScope
+	if shipped.Restricted() {
+		// The negative keeps the whole closure: the import half must be
+		// measured over all_go, where the fuzz/test tree still counts.
+		importScope = func(scope Scope) bool { return scope == ScopeAllGo }
+	}
+	importAbsent, importAbsentDec := entryPathsAbsent(claims, entry, adv, graph, importScope)
 	symbolAbsent, symbolAbsentDec := verifiedEntryPred(claims, entry, adv, graph, func(c Claim) bool {
 		return (c.Check == CheckAbsence || c.Check == CheckSymbolAbsent) &&
 			reachableClaimScope(c.Scope) && symbolAbsenceSubject(c, adv) &&
@@ -2234,7 +2277,14 @@ func codeNotReachableEntryForms(entry int, claims []Claim, adv *Advisory, graph 
 			forms = append(forms, entryForm{name: "lexical:symbol_not_live+symbol_absence", decisive: notLiveDec && symbolAbsentDec})
 		}
 	}
-	return forms
+	if len(forms) == 0 && shipped.Restricted() && symbolAbsent {
+		// The answer offered import_absence+symbol_absence, but the import
+		// path was cleared only from the shipped first-party tree.
+		if firstPartyAbsent, _ := entryPathsAbsent(claims, entry, adv, graph, reachableClaimScope); firstPartyAbsent {
+			firstPartyOnly = true
+		}
+	}
+	return forms, firstPartyOnly
 }
 
 // entryReachPaths is the path set form (a) must cover for one entry: the
@@ -2680,8 +2730,10 @@ func codeNotPresentClosures(claims []Claim, adv *Advisory, graph *ModuleGraph, r
 
 // codeNotReachableClosures partitions the advisory entries for
 // code_not_reachable. The advisory-wide all-go absence is the fallback when
-// the per-entry forms close no present entry.
-func codeNotReachableClosures(claims []Claim, adv *Advisory, graph *ModuleGraph, unbound map[int]bool) (closed, open []int, forms map[int]entryForm) {
+// the per-entry forms close no present entry. firstPartyOnly reports an entry
+// that would have closed through import_absence+symbol_absence with a
+// first-party-only import absence on a restricted shipped surface.
+func codeNotReachableClosures(claims []Claim, adv *Advisory, graph *ModuleGraph, unbound map[int]bool, shipped *Shipped) (closed, open []int, forms map[int]entryForm, firstPartyOnly bool) {
 	forms = map[int]entryForm{}
 	closedPresent := false
 	for entry := range advisoryEntries(adv) {
@@ -2690,7 +2742,10 @@ func codeNotReachableClosures(claims []Claim, adv *Advisory, graph *ModuleGraph,
 			forms[entry] = entryForm{name: "module_not_in_build", decisive: true}
 			continue
 		}
-		entryForms := codeNotReachableEntryForms(entry, claims, adv, graph)
+		entryForms, entryFirstPartyOnly := codeNotReachableEntryForms(entry, claims, adv, graph, shipped)
+		if entryFirstPartyOnly {
+			firstPartyOnly = true
+		}
 		if len(entryForms) == 0 {
 			open = append(open, entry)
 			continue
@@ -2708,7 +2763,7 @@ func codeNotReachableClosures(claims []Claim, adv *Advisory, graph *ModuleGraph,
 			open = nil
 		}
 	}
-	return closed, open, forms
+	return closed, open, forms, firstPartyOnly
 }
 
 // addEntryFormsBasis adds one basis entry per distinct form. A form is marked

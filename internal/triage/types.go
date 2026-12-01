@@ -632,6 +632,17 @@ type CaseInfo struct {
 	Commit      string   `json:"commit,omitempty"`
 	MainModule  string   `json:"main_module,omitempty"`
 	Vendored    bool     `json:"vendored,omitempty"`
+	// ShippedRoots are the main-package directories of the measured
+	// first-party closure; OutsideShipped are the sorted first-party
+	// directories it excludes. Both are explanatory: an incomplete or
+	// rootless measurement leaves first_party unrestricted.
+	ShippedRoots          []string `json:"shipped_roots,omitempty"`
+	OutsideShipped        []string `json:"outside_shipped,omitempty"`
+	ShippedComplete       bool     `json:"shipped_complete"`
+	ShippedUnknownReasons []string `json:"shipped_unknown_reasons,omitempty"`
+	// ProductShape is application when the measured closure is complete and
+	// has a main package, library_or_unknown otherwise.
+	ProductShape string `json:"product_shape,omitempty"`
 }
 
 // Timing splits the case time between its phases; a phase that did not run

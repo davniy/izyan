@@ -147,7 +147,7 @@ func newSession(cfg Config, env Env, g *ModuleGraph, seed []Observation) (*sessi
 	s := &session{
 		cfg:          cfg,
 		env:          env,
-		system:       BuildSystemPrompt(),
+		system:       BuildSystemPromptFor(env.Shipped),
 		seed:         seed,
 		observations: map[string]Observation{},
 		maxTools:     maxTools,

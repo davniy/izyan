@@ -2307,34 +2307,46 @@ func govulncheckGeneratorOnly(ctx context.Context, env Env, adv *Advisory) bool 
 	if adv == nil {
 		return false
 	}
-	first := ""
-	paths := 0
+	var paths []string
 	for _, p := range adv.GoPackages() {
 		for _, raw := range p.ImportPaths {
-			ip := strings.TrimSpace(raw)
-			if ip == "" {
-				continue
-			}
-			paths++
-			if importable(ip) {
-				return false
-			}
-			plugin := false
-			for _, segment := range strings.Split(ip, "/") {
-				if segment == "plugin" {
-					plugin = true
-					break
-				}
-			}
-			if !plugin {
-				return false
-			}
-			if first == "" {
-				first = ip
+			if ip := strings.TrimSpace(raw); ip != "" {
+				paths = append(paths, ip)
 			}
 		}
 	}
-	if paths == 0 {
+	return generatorPathsOnly(ctx, env, paths)
+}
+
+// generatorPathsOnly reports whether the given advisory paths name only a
+// non-importable plugin package whose installed source looks like a code
+// generator. It is the shared inspection behind the advisory-wide
+// govulncheckGeneratorOnly and the per-entry fixed-code closure exclusion.
+func generatorPathsOnly(ctx context.Context, env Env, paths []string) bool {
+	first := ""
+	for _, ip := range paths {
+		ip = strings.TrimSpace(ip)
+		if ip == "" {
+			continue
+		}
+		if importable(ip) {
+			return false
+		}
+		plugin := false
+		for _, segment := range strings.Split(ip, "/") {
+			if segment == "plugin" {
+				plugin = true
+				break
+			}
+		}
+		if !plugin {
+			return false
+		}
+		if first == "" {
+			first = ip
+		}
+	}
+	if first == "" {
 		return false
 	}
 	// Generated output does not import its generator, so a copy of the

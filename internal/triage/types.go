@@ -348,6 +348,12 @@ type Claim struct {
 	// generated-code measurement matched. The claim's Entry is derived from
 	// them. Unexported and runtime-only.
 	generatedPackages []string
+	// fixedCodeComplete records whether a verified fixed_code_present
+	// comparison covered every advisory package/path the measured module
+	// provides, completely and byte-identically. A partial comparison still
+	// verifies the policy form but never carries the runtime closure.
+	// Unexported and runtime-only.
+	fixedCodeComplete bool
 	// coverageModule records the module a fixed_code_present,
 	// release_code_matches or module-level govulncheck_unreachable claim
 	// measured; every advisory entry the module provides is covered by that
@@ -710,6 +716,21 @@ type PolicyResult struct {
 	// turn turns them into measurement instructions; an accepted answer and
 	// an absent entry publish none.
 	Obligations []Obligation `json:"obligations,omitempty"`
+	// Unmeasured lists the decisive govulncheck claims that no measurement
+	// could decide for a tool-limit reason (a generator, a partial scan, an
+	// unavailable scan). They do not reject by themselves and never carry a
+	// form; each entry is "<check> <subject>: <reason>".
+	Unmeasured []string `json:"unmeasured,omitempty"`
+	// Superseded lists the verified govulncheck_reachable findings a runtime
+	// fixed-code closure overrode: the installed packages are byte-identical
+	// to the fixed release, so the version-range finding is not this build.
+	Superseded []string `json:"superseded,omitempty"`
+	// ModelCategory records the category the model proposed when a runtime
+	// closure replaced it with the category its verified facts decide.
+	ModelCategory Category `json:"model_category,omitempty"`
+	// Closed names the runtime closure that decided the category:
+	// "absent_modules" or "fixed_code". Empty when no closure fired.
+	Closed string `json:"closed,omitempty"`
 }
 
 // Obligation is one open advisory entry's unmeasured obligations: the closure

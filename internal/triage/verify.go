@@ -47,6 +47,7 @@ func VerifyClaims(ctx context.Context, env Env, claims []Claim, obs map[string]O
 		c.graphRecord = ""
 		c.graphPackage = ""
 		c.graphModule = ""
+		c.fixedCodeComplete = false
 		c.boundPackage = ""
 		c.boundDeclaration = ""
 		c.OwnerModule = ""

@@ -52,6 +52,7 @@ func CheckClaim(ctx context.Context, env Env, c *Claim) (VerifyStatus, string) {
 	c.OwnerModule = ""
 	c.generatedModules = nil
 	c.generatedPackages = nil
+	c.fixedCodeComplete = false
 	subject := strings.TrimSpace(c.Subject)
 	switch c.Check {
 	case CheckSymbolPresent, CheckSymbolAbsent:
@@ -1678,6 +1679,11 @@ func checkFixedCodePresent(ctx context.Context, env Env, c *Claim, subject strin
 		if status, reason := stampModuleCompanion(env, c, subject); status != "" {
 			return status, reason
 		}
+		graph := env.Graph
+		if graph == nil {
+			graph, _ = LoadModuleGraph(env.Repo)
+		}
+		c.fixedCodeComplete = fixCheckCoversAdvisoryPaths(env.Advisory, graph, subject, res)
 		return StatusVerified, fmt.Sprintf("installed %s and fixed %s carry byte-identical vulnerable packages (%d): %s",
 			res.installed, res.fixed, len(res.symbols), fixCheckSymbolList(res, func(s fixCheckSymbolResult) bool {
 				return s.status == fixCheckIdentical
@@ -1768,6 +1774,37 @@ func stampModuleCompanion(env Env, c *Claim, module string) (VerifyStatus, strin
 	}
 	c.coverageModule = module
 	return "", ""
+}
+
+// fixCheckCoversAdvisoryPaths reports whether one identical fixcheck
+// comparison covered the complete closure path set of every advisory entry
+// the module provides: each entry's listed import paths, or its package path
+// when it lists none. A package the comparison skipped keeps the runtime
+// fixed-code closure off even though the policy form still accepts the claim.
+func fixCheckCoversAdvisoryPaths(adv *Advisory, graph *ModuleGraph, module string, res fixCheckResult) bool {
+	if res.status != fixCheckIdentical {
+		return false
+	}
+	compared := map[string]bool{}
+	for _, pkg := range res.symbols {
+		if pkg.status == fixCheckIdentical {
+			compared[pkg.symbol] = true
+		}
+	}
+	expected := 0
+	for entry := range advisoryEntries(adv) {
+		p, ok := advisoryEntryAt(adv, entry)
+		if !ok || !affectedPackageProvidedBy(p, graph, module) {
+			continue
+		}
+		for _, path := range entryClosurePaths(adv, entry) {
+			expected++
+			if !compared[path] {
+				return false
+			}
+		}
+	}
+	return expected > 0
 }
 
 // fixCheckSymbolList names the symbols whose comparison status matches keep.

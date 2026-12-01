@@ -309,6 +309,12 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	// the lazy scan and any call-graph turn have settled which primary answer
 	// survived. The release closure judges the replacement afterwards.
 	controlQuestion := applyControlCheck(runCtx, cfg, env, adv, res, pre, &answer, d)
+	// The runtime closures judge the settled answer before any release proof:
+	// every advisory entry absent from the build, then every present entry's
+	// vulnerable code byte-identical to the fixed release. Both rest on the
+	// answer's verified claims alone and add no observation or turn.
+	applyAbsentModulesClosure(runCtx, env, adv, &answer)
+	applyFixedCodeClosure(runCtx, env, adv, &answer)
 	// The runtime closes a complete release proof at the publication
 	// boundary: after every primary, repair, call-graph and fallback
 	// verification, and before the verdict or a fallback is considered.
@@ -675,6 +681,299 @@ func verifyAnswer(ctx context.Context, env Env, adv *Advisory, final *finalAnswe
 	}
 }
 
+// closureFailedDecisive reports whether a decisive claim forbids a runtime
+// closure: a REFUTED finding contradicts the facts and a non-tool-limit
+// UNVERIFIED claim leaves the evidence incomplete. An unmeasured govulncheck
+// claim is a tool limit, not a failure, and never forbids a closure built on
+// independent verified facts.
+func closureFailedDecisive(claims []Claim) bool {
+	for _, c := range claims {
+		if !isDecisive(c) {
+			continue
+		}
+		switch {
+		case c.Status == StatusRefuted:
+			return true
+		case c.Status == StatusUnverified && !govulncheckUnmeasured(c):
+			return true
+		}
+	}
+	return false
+}
+
+// closurePolicy is the policy result a runtime closure publishes: the
+// closure's own basis and category, the model's category it replaced, the
+// decisive counters of the answer's claims, and the unmeasured/superseded
+// records the answer accumulated.
+func closurePolicy(claims []Claim, model Category, closed string, basis []string, previous PolicyResult, superseded []string) PolicyResult {
+	res := PolicyResult{
+		Accepted:      true,
+		Basis:         basis,
+		Closed:        closed,
+		ModelCategory: model,
+		Unmeasured:    append([]string(nil), previous.Unmeasured...),
+		Superseded:    superseded,
+	}
+	for _, c := range claims {
+		if !isDecisive(c) {
+			continue
+		}
+		switch c.Status {
+		case StatusVerified:
+			res.DecisiveVerified++
+		case StatusRefuted:
+			res.DecisiveRefuted++
+		default:
+			res.DecisiveUnverified++
+		}
+	}
+	return res
+}
+
+// verifiedReachableClaims lists the verified govulncheck_reachable findings of
+// one answer, whatever their role: the reachability fact is measured, not
+// proposed.
+func verifiedReachableClaims(claims []Claim) []Claim {
+	var out []Claim
+	for _, c := range claims {
+		if c.Status == StatusVerified && c.Check == CheckGovulncheckReachable {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// verifiedAllGoAbsence reports whether one exact path has a verified absence
+// over all_go. It is the path half of closure (a), measured by subject rather
+// than by entry stamp: an absent entry stamps no owner.
+func verifiedAllGoAbsence(claims []Claim, path string) bool {
+	path = normalizeSubject(path)
+	if path == "" {
+		return false
+	}
+	for _, c := range claims {
+		if c.Status == StatusVerified && c.Check == CheckAbsence &&
+			c.Scope == ScopeAllGo && normalizeSubject(c.Subject) == path {
+			return true
+		}
+	}
+	return false
+}
+
+// absentModuleOwnsPath reports whether a verified absent module_version names
+// the module that owns one closure path: the selected module when the graph
+// resolves the path, otherwise the absent claim's own module prefix. A parent
+// claim never answers for a selected nested module.
+func absentModuleOwnsPath(claims []Claim, path string, graph *ModuleGraph) bool {
+	path = normalizeSubject(path)
+	if path == "" {
+		return false
+	}
+	selected, selectedOK := advisoryModuleFor(graph, path)
+	for _, c := range claims {
+		if c.Status != StatusVerified || c.Check != CheckModuleVersion ||
+			!strings.EqualFold(strings.TrimSpace(c.Want), "absent") {
+			continue
+		}
+		subject := normalizeSubject(c.Subject)
+		if subject == "" {
+			continue
+		}
+		if selectedOK {
+			if strings.TrimSpace(selected.Path) == subject {
+				return true
+			}
+			continue
+		}
+		if path == subject || strings.HasPrefix(path, subject+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// absentModuleClosesEntry is closure (a)'s condition for one entry: every
+// closure path is verified absent over all_go and owned by a module verified
+// absent. A stdlib entry is covered by its complete toolchain proof instead:
+// the enforced release outside every affected range plus first-party absence
+// of every listed symbol.
+func absentModuleClosesEntry(claims []Claim, adv *Advisory, graph *ModuleGraph, entry int, requirements map[releaseKey][]Claim) bool {
+	p, ok := advisoryEntryAt(adv, entry)
+	if !ok {
+		return false
+	}
+	if strings.TrimSpace(p.Package) == stdlibPackage {
+		return releaseFormForEntry(requirements, entry, claims, adv, graph)
+	}
+	paths := entryClosurePaths(adv, entry)
+	if len(paths) == 0 {
+		return false
+	}
+	for _, path := range paths {
+		if !verifiedAllGoAbsence(claims, path) || !absentModuleOwnsPath(claims, path, graph) {
+			return false
+		}
+	}
+	return true
+}
+
+// fixedCodeClosesEntry is closure (b)'s condition for one present entry:
+// every closure path is owned by a module with a verified, complete,
+// byte-identical fixed-code comparison and a verified present module_version
+// for that same owner. A version need not be not_affected: a backport inside
+// an affected range is exactly the fact the closure exists for.
+func fixedCodeClosesEntry(claims []Claim, adv *Advisory, graph *ModuleGraph, entry int) bool {
+	paths := entryClosurePaths(adv, entry)
+	if len(paths) == 0 {
+		return false
+	}
+	for _, path := range paths {
+		covered := false
+		for _, fixed := range claims {
+			if fixed.Status != StatusVerified || fixed.Check != CheckFixedCodePresent || !fixed.fixedCodeComplete {
+				continue
+			}
+			module := strings.TrimSpace(fixed.Subject)
+			if module == "" || !subjectOwnsEntryPath(module, path, graph) ||
+				!claimCoversEntry(fixed, entry, adv, graph) {
+				continue
+			}
+			for _, version := range claims {
+				if version.Status != StatusVerified || version.Check != CheckModuleVersion ||
+					strings.TrimSpace(version.Subject) != module ||
+					strings.EqualFold(strings.TrimSpace(version.Want), "absent") ||
+					!claimCoversEntry(version, entry, adv, graph) ||
+					!moduleClaimForEntry(version, entry, adv, graph) {
+					continue
+				}
+				if replaced := strings.TrimSpace(version.ReplacedBy); replaced != "" && !replacementKeepsModule(version) {
+					continue
+				}
+				covered = true
+				break
+			}
+			if covered {
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
+}
+
+// entryVulnerableCodeIsGenerator reports whether one advisory entry's
+// vulnerable package is a source generator. The same inspection that guards
+// govulncheck silence guards the fixed-code closure: generated output may
+// carry a copy of the vulnerable code no comparison of the generator package
+// sees.
+func entryVulnerableCodeIsGenerator(ctx context.Context, env Env, adv *Advisory, entry int) bool {
+	return generatorPathsOnly(ctx, env, entryClosurePaths(adv, entry))
+}
+
+// applyAbsentModulesClosure closes a case no model category carried when the
+// answer's verified claims prove every advisory entry absent: each entry's
+// module is verifiably absent and each closure path is verifiably absent over
+// all_go, or a stdlib entry has its complete toolchain proof. It never
+// overrides a refuted or non-tool-limit unverified decisive claim, or a
+// verified reachable trace.
+func applyAbsentModulesClosure(ctx context.Context, env Env, adv *Advisory, answer *verifiedAnswer) {
+	if answer == nil || ctx.Err() != nil || adv == nil || env.Graph == nil {
+		return
+	}
+	if !answer.Category.Valid() || answer.Policy.Accepted {
+		return
+	}
+	if closureFailedDecisive(answer.Claims) || len(verifiedReachableClaims(answer.Claims)) > 0 {
+		return
+	}
+	entries := advisoryEntries(adv)
+	if len(entries) == 0 {
+		return
+	}
+	requirements := releaseProofRequirements(adv, env.Graph, env.GoVersion)
+	for entry := range entries {
+		if !absentModuleClosesEntry(answer.Claims, adv, env.Graph, entry, requirements) {
+			return
+		}
+	}
+	model := answer.Category
+	answer.Category = CategoryCodeNotPresent
+	answer.Policy = closurePolicy(answer.Claims, model, "absent_modules",
+		[]string{"lexical:import_absence_all_go", "module_not_in_build"},
+		answer.Policy, nil)
+	answer.Summary = "[runtime] closed on verified facts: every advisory entry's module is absent from the build"
+}
+
+// applyFixedCodeClosure closes a case no model category carried when every
+// present advisory entry's vulnerable packages are byte-identical to the
+// fixed release and a verified present module_version names the same owner.
+// It supersedes a verified govulncheck_reachable finding (the tool flags by
+// version range, the code is the fact) but never a refuted or non-tool-limit
+// unverified decisive claim, a verified generated_code positive, or a present
+// entry whose vulnerable package is a generator.
+func applyFixedCodeClosure(ctx context.Context, env Env, adv *Advisory, answer *verifiedAnswer) {
+	if answer == nil || ctx.Err() != nil || adv == nil || env.Graph == nil {
+		return
+	}
+	if !answer.Category.Valid() || answer.Policy.Accepted {
+		return
+	}
+	if closureFailedDecisive(answer.Claims) {
+		return
+	}
+	for _, c := range answer.Claims {
+		if c.Status == StatusVerified && c.Check == CheckGeneratedCode {
+			return
+		}
+	}
+	entries := advisoryEntries(adv)
+	if len(entries) == 0 {
+		return
+	}
+	present := 0
+	var absent []int
+	for entry := range entries {
+		if !entryPresentInProduct(adv, env.Graph, entry) {
+			absent = append(absent, entry)
+			continue
+		}
+		present++
+		if entryVulnerableCodeIsGenerator(ctx, env, adv, entry) {
+			return
+		}
+		if !fixedCodeClosesEntry(answer.Claims, adv, env.Graph, entry) {
+			return
+		}
+	}
+	if present == 0 {
+		// No present entry means closure (a) owns the case.
+		return
+	}
+	var requirements map[releaseKey][]Claim
+	if len(absent) > 0 {
+		requirements = releaseProofRequirements(adv, env.Graph, env.GoVersion)
+	}
+	for _, entry := range absent {
+		if !absentModuleClosesEntry(answer.Claims, adv, env.Graph, entry, requirements) {
+			return
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	superseded := make([]string, 0, len(answer.Claims))
+	for i, c := range verifiedReachableClaims(answer.Claims) {
+		superseded = append(superseded, unmeasuredClaimLabel(c, i))
+	}
+	model := answer.Category
+	answer.Category = CategoryCodeNotPresent
+	answer.Policy = closurePolicy(answer.Claims, model, "fixed_code",
+		[]string{"fixed_code_present+module_version"}, answer.Policy, superseded)
+	answer.Summary = "[runtime] closed on verified facts: every present advisory module carries the fixed release's vulnerable code"
+}
+
 // applyReleaseClosure tries the release-not-affected proof after the answer's
 // own verification. It never overrides a failed decisive claim, a verified
 // reachable trace or a technical failure with no verified answer, and it
@@ -687,8 +986,9 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 	}
 	// A zero verifiedAnswer is a technical failure, not a proposal: there is
 	// nothing to replace. A valid abstention with no claims is exactly the
-	// case the runtime proof exists for.
-	if !answer.Category.Valid() {
+	// case the runtime proof exists for. An answer a runtime closure already
+	// decided is complete; the release proof adds nothing.
+	if !answer.Category.Valid() || answer.Policy.Closed != "" {
 		return
 	}
 	requirements := releaseProofRequirements(adv, env.Graph, env.GoVersion)
@@ -1519,6 +1819,8 @@ func investigateFallback(ctx context.Context, cfg Config, env Env, adv *Advisory
 	if warn != "" {
 		out.result.Error = appendDecisionError(out.result.Error, warn)
 	}
+	applyAbsentModulesClosure(fbCtx, env, adv, &answer)
+	applyFixedCodeClosure(fbCtx, env, adv, &answer)
 	applyReleaseClosure(fbCtx, env, adv, res.Observations, &answer)
 	if fbCtx.Err() != nil {
 		answer.Policy = PolicyResult{Reasons: []string{"deadline exceeded"}}

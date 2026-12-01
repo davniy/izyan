@@ -43,9 +43,18 @@ func decideWithGoVersion(category Category, claims []Claim, adv *Advisory, graph
 	// submitted role in the answer, but count for no form and their failure
 	// neither counts nor vetoes here.
 	claims = dropUnstructuredPrerequisiteClaims(claims, adv)
-	for _, c := range claims {
+	// A decisive govulncheck claim the runtime could not measure for a tool
+	// limit is recorded, not counted as a rejection: it never completes a form
+	// and the gates below decide whether an independently verified form
+	// waives it. The status counters keep counting it as UNVERIFIED.
+	unmeasured := map[int]bool{}
+	for i, c := range claims {
 		if !isDecisive(c) {
 			continue
+		}
+		if govulncheckUnmeasured(c) {
+			unmeasured[i] = true
+			res.Unmeasured = append(res.Unmeasured, unmeasuredClaimLabel(c, i))
 		}
 		switch c.Status {
 		case StatusVerified:
@@ -69,9 +78,23 @@ func decideWithGoVersion(category Category, claims []Claim, adv *Advisory, graph
 		res.Reasons = append(res.Reasons, "decisive claims refuted: "+strings.Join(refuted, ", "))
 		return res
 	}
-	if unverified := unverifiedDecisiveIDs(claims); len(unverified) > 0 {
+	if unverified := unverifiedDecisiveIDsExcept(claims, unmeasured); len(unverified) > 0 {
 		res.Reasons = append(res.Reasons, "decisive claims unverified: "+strings.Join(unverified, ", "))
 		return res
+	}
+	// The unmeasured claims are stripped from every form input: they are
+	// UNVERIFIED, so no verified predicate may count them, and the form
+	// membership loops below read the same slice. The record stays in
+	// res.Unmeasured.
+	if len(unmeasured) > 0 {
+		filtered := make([]Claim, 0, len(claims)-len(unmeasured))
+		for i, c := range claims {
+			if unmeasured[i] {
+				continue
+			}
+			filtered = append(filtered, c)
+		}
+		claims = filtered
 	}
 	if category == CategoryUncertain {
 		res.Reasons = append(res.Reasons, "category uncertain always yields UNKNOWN")
@@ -969,6 +992,16 @@ func decideWithGoVersion(category Category, claims []Claim, adv *Advisory, graph
 		addBasis("lexical:quote", quoteHere, verifiedDecisiveBound(quoteOK))
 	}
 	res.Accepted = len(res.Reasons) == 0
+	// An unmeasured claim stops rejecting only when the category rests on an
+	// independently verified complete form that covers the same source
+	// closure. The basis is the policy's computed form list; a checkout-only
+	// import absence does not waive a tool limit on an unvendored snapshot.
+	if res.Accepted && len(res.Unmeasured) > 0 && !unmeasuredCovered(basis, graph) {
+		res.Accepted = false
+		res.Reasons = append(res.Reasons,
+			"unmeasured govulncheck claims do not waive the checkout-only import absence: "+
+				strings.Join(res.Unmeasured, "; "))
+	}
 	if res.Accepted {
 		res.Basis = basis
 	}
@@ -1834,15 +1867,124 @@ func refutedDecisiveIDs(claims []Claim) []string {
 	return decisiveIDsWithStatus(claims, StatusRefuted)
 }
 
-func unverifiedDecisiveIDs(claims []Claim) []string {
+// unverifiedDecisiveIDsExcept lists the decisive claims with no measurement
+// except the indices in skip. The unmeasured govulncheck claims are skipped
+// here: their status is UNVERIFIED but the cause is a tool limit, not a failed
+// or contradictory finding, so only an independently complete form decides
+// whether they veto.
+func unverifiedDecisiveIDsExcept(claims []Claim, skip map[int]bool) []string {
 	var ids []string
 	for i, c := range claims {
-		if !isDecisive(c) || c.Status == StatusVerified || c.Status == StatusRefuted {
+		if skip[i] || !isDecisive(c) || c.Status == StatusVerified || c.Status == StatusRefuted {
 			continue
 		}
 		ids = append(ids, claimLabel(c, i))
 	}
 	return ids
+}
+
+// govulncheckUnmeasured reports whether c is a decisive govulncheck claim
+// whose UNVERIFIED status is a measurement gap rather than a failed or
+// contradictory finding: the verifier obtained no complete relevant
+// measurement and produced nothing that contradicts the claim. Invalid
+// evidence (a foreign subject, a wrong entry, a failed replay, a missing
+// citation, an unknown check) is never a tool limit and stays a rejection.
+func govulncheckUnmeasured(c Claim) bool {
+	if !isDecisive(c) || c.Status != StatusUnverified {
+		return false
+	}
+	switch c.Check {
+	case CheckGovulncheckReachable, CheckGovulncheckUnreachable:
+	default:
+		return false
+	}
+	return govulncheckUnmeasuredReason(c.Reason)
+}
+
+// govulncheckReasonLimits are the produced reason prefixes of a govulncheck
+// measurement the runtime could not obtain. The allow-list is explicit: an
+// unmatched reason is a failure, never a tool limit.
+var govulncheckReasonLimits = []string{
+	govulncheckUnavailableReason,
+	"govulncheck status=",
+	"govulncheck did not scan:",
+	govulncheckGeneratorReason,
+	"package-level record:",
+	"govulncheck symbol-level findings",
+	"module not loaded or not affected per govulncheck",
+}
+
+// govulncheckReasonLimitFragments are the allowed reasons that do not start
+// the produced string.
+var govulncheckReasonLimitFragments = []string{
+	"are inconclusive (level=",
+}
+
+// govulncheckReasonDenials are invalid evidence or contradiction reasons. They
+// always reject, even when the rest of the reason reads like a tool limit.
+var govulncheckReasonDenials = []string{
+	"subject is not an id of this advisory",
+	"claim does not measure",
+	"observation does not replay",
+	"no cited observation supports this check",
+	"unknown govulncheck check",
+}
+
+func govulncheckUnmeasuredReason(reason string) bool {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return false
+	}
+	for _, deny := range govulncheckReasonDenials {
+		if strings.HasPrefix(reason, deny) {
+			return false
+		}
+	}
+	for _, allow := range govulncheckReasonLimits {
+		if strings.HasPrefix(reason, allow) {
+			return true
+		}
+	}
+	for _, allow := range govulncheckReasonLimitFragments {
+		if strings.Contains(reason, allow) {
+			return true
+		}
+	}
+	return false
+}
+
+// unmeasuredClaimLabel renders one recorded unmeasured claim as the check, the
+// subject that names the advisory and the verifier's reason.
+func unmeasuredClaimLabel(c Claim, index int) string {
+	label := string(c.Check)
+	if subject := strings.TrimSpace(c.Subject); subject != "" {
+		label += " " + subject
+	} else {
+		label += " " + claimLabel(c, index)
+	}
+	if reason := strings.TrimSpace(c.Reason); reason != "" {
+		label += ": " + reason
+	}
+	return label
+}
+
+// unmeasuredCovered reports whether a category the policy accepted rests on a
+// complete form that waives the unmeasured claims. On a vendored snapshot
+// every accepted form covers the build closure. On an unvendored checkout
+// all_go scans the checkout alone, so the checkout-only import absence cannot
+// waive a partial scan: a first-party wrapper may reach the advisory package
+// through a dependency source outside the checkout.
+func unmeasuredCovered(basis []string, graph *ModuleGraph) bool {
+	if graph != nil && graph.Vendored {
+		return len(basis) > 0
+	}
+	for _, entry := range basis {
+		if strings.HasPrefix(entry, "lexical:import_absence_all_go") {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func decisiveIDsWithStatus(claims []Claim, status VerifyStatus) []string {

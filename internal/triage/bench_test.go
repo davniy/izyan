@@ -32,7 +32,7 @@ func TestLoadBenchCases(t *testing.T) {
 	tasksPath := filepath.Join(dir, "tasks.jsonl")
 	writeBenchTasks(t, tasksPath,
 		`{"task_id":"beta","repo_url":"https://github.com/acme/beta.git","commit_sha":"`+benchSHABeta+`","cve_id":"CVE-2025-2","ground_truth":"not_exploitable","ground_truth_category":"code_not_present","metadata":{"language":"GO","pr_url":"https://github.com/acme/beta/pull/2"}}`,
-		`{"task_id":"alpha","repo_url":"https://github.com/acme/alpha","commit_sha":"`+benchSHAAlpha+`","cve_id":"CVE-2025-1","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go","pr_url":"https://github.com/acme/alpha/pull/1"}}`,
+		`{"task_id":"alpha","repo_url":"https://github.com/acme/alpha","commit_sha":"`+benchSHAAlpha+`","cve_id":"CVE-2025-1","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go","pr_url":"https://github.com/acme/alpha/pull/1","go_version":"go1.26.1"}}`,
 		`{"task_id":"gamma","repo_url":"https://github.com/acme/gamma","commit_sha":"`+benchSHABeta+`","cve_id":"CVE-2025-4 GO-2025-0004","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go"}}`,
 		`{"task_id":"python","repo_url":"https://github.com/acme/python","commit_sha":"`+benchSHAAlpha+`","cve_id":"","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"python","pr_url":"https://github.com/acme/python/pull/3"}}`,
 		``,
@@ -59,8 +59,11 @@ func TestLoadBenchCases(t *testing.T) {
 	if alpha.CVE != "CVE-2025-1" || alpha.GroundTruth != "exploitable" || alpha.GroundTruthCategory != "vulnerable" {
 		t.Errorf("labels = %q/%q/%q", alpha.CVE, alpha.GroundTruth, alpha.GroundTruthCategory)
 	}
-	if alpha.Language != "go" || alpha.PRURL != "https://github.com/acme/alpha/pull/1" {
-		t.Errorf("metadata = %q/%q", alpha.Language, alpha.PRURL)
+	if alpha.Language != "go" || alpha.PRURL != "https://github.com/acme/alpha/pull/1" || alpha.GoVersion != "go1.26.1" {
+		t.Errorf("metadata = %q/%q/%q", alpha.Language, alpha.PRURL, alpha.GoVersion)
+	}
+	if cases[2].GoVersion != "" {
+		t.Errorf("gamma GoVersion = %q, want empty when metadata has none", cases[2].GoVersion)
 	}
 	if cases[1].RepoPath != filepath.Join(repos, "acme", "beta", benchSHABeta) {
 		t.Errorf("beta RepoPath = %q (trailing .git must be stripped)", cases[1].RepoPath)
@@ -253,7 +256,7 @@ func TestRunBenchStubAndResume(t *testing.T) {
 	tasksPath := filepath.Join(root, "tasks.jsonl")
 	writeBenchTasks(t, tasksPath,
 		`{"task_id":"beta","repo_url":"https://github.com/acme/beta","commit_sha":"`+benchSHABeta+`","cve_id":"CVE-2025-2","ground_truth":"not_exploitable","ground_truth_category":"code_not_present","metadata":{"language":"go"}}`,
-		`{"task_id":"alpha","repo_url":"https://github.com/acme/alpha","commit_sha":"`+benchSHAAlpha+`","cve_id":"`+alphaRequest+`","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go"}}`,
+		`{"task_id":"alpha","repo_url":"https://github.com/acme/alpha","commit_sha":"`+benchSHAAlpha+`","cve_id":"`+alphaRequest+`","ground_truth":"exploitable","ground_truth_category":"vulnerable","metadata":{"language":"go","go_version":"1.26.7"}}`,
 	)
 	repos := filepath.Join(root, "repos")
 	snapshots := map[string]string{
@@ -291,6 +294,9 @@ func TestRunBenchStubAndResume(t *testing.T) {
 		}
 		if cfg.Case.Commit == "" {
 			t.Errorf("%s empty commit", cfg.Case.CVE)
+		}
+		if cfg.Case.CVE == alphaRequest && cfg.Case.GoVersion != "1.26.7" {
+			t.Errorf("%s GoVersion = %q, want the task metadata passed through", cfg.Case.CVE, cfg.Case.GoVersion)
 		}
 		d := &Decision{
 			SchemaVersion: SchemaVersion,

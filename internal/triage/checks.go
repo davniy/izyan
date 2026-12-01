@@ -2211,12 +2211,14 @@ func checkModuleVersion(env Env, c *Claim, subject string) (VerifyStatus, string
 }
 
 // checkStdlibModuleVersion verifies a module_version claim whose subject is
-// the standard library pseudo-module. The only enforced fact is the go
-// directive's language minimum: a toolchain directive is a suggestion, not a
-// measurement of the toolchain that built the product. The claim verifies
-// not_affected only when the enforced minimum is at or above every fixed bound
-// of the scoped stdlib entry under Go's own version ordering. No exact
-// installed release or affected classification can be established here.
+// the standard library pseudo-module. The fact has three sources: the typed
+// caller value, one release stated verbatim in the ticket, then the go.mod
+// directives. A ticket-sourced release is exact, so the scoped entry's ranges
+// classify it as affected or not_affected. Without one, the only enforced fact
+// is the go directive's language minimum: a toolchain directive is a
+// suggestion, not a measurement of the toolchain that built the product, and
+// the claim verifies not_affected only when the enforced minimum is at or
+// above every fixed bound under Go's own version ordering.
 func checkStdlibModuleVersion(env Env, c *Claim, want string) (VerifyStatus, string) {
 	owners := advisoryStdlibEntries(env.Advisory)
 	if len(owners) == 0 {
@@ -2237,11 +2239,14 @@ func checkStdlibModuleVersion(env Env, c *Claim, want string) (VerifyStatus, str
 		// claim owns no single entry.
 		c.Entry = noAdvisoryEntry
 	}
-	fact := measureToolchain(env.Repo)
+	fact := measureToolchain(env.Repo, env.GoVersion)
 	if strings.EqualFold(want, "absent") {
 		return StatusRefuted, "stdlib is the standard library, never an absent module; use the toolchain version"
 	}
 	first, _ := advisoryEntryAt(env.Advisory, selected[0])
+	if fact.ticket != "" {
+		return checkStdlibTicketModuleVersion(env, c, want, fact, selected)
+	}
 	note := stdlibVersionNote(fact, VersionUnknown)
 	if !strings.EqualFold(want, string(VersionNotAffected)) {
 		// Only want not_affected has a proof. An exact Go release or an
@@ -2275,6 +2280,51 @@ func checkStdlibModuleVersion(env Env, c *Claim, want string) (VerifyStatus, str
 	c.ReplacedBy = ""
 	c.entryOwners = append(c.entryOwners[:0], selected...)
 	return StatusVerified, fmt.Sprintf("stdlib: %s", stdlibVersionNote(fact, VersionNotAffected))
+}
+
+// checkStdlibTicketModuleVersion verifies a stdlib claim against the exact
+// release the ticket or the caller supplies. The scoped entries' advisory
+// ranges classify it directly; affected and not_affected are both decidable,
+// while an exact-release want stays unmeasured and an unclassifiable range
+// stays UNVERIFIED.
+func checkStdlibTicketModuleVersion(env Env, c *Claim, want string, fact toolchainFact, selected []int) (VerifyStatus, string) {
+	wantStatus := VersionStatus(strings.ToLower(want))
+	if wantStatus != VersionAffected && wantStatus != VersionNotAffected {
+		return StatusUnverified, fmt.Sprintf("stdlib: %s; the ticket states the release go%s, but only affected and not_affected are decided from it",
+			stdlibVersionNote(fact, VersionUnknown), fact.ticket)
+	}
+	affected, notAffected := false, false
+	for _, entryIndex := range selected {
+		entry, _ := advisoryEntryAt(env.Advisory, entryIndex)
+		switch classifyPackageVersion(entry, fact.ticket) {
+		case VersionAffected:
+			affected = true
+		case VersionNotAffected:
+			notAffected = true
+		default:
+			return StatusUnverified, fmt.Sprintf("stdlib: %s; the ticket release go%s is not classified by the advisory ranges",
+				stdlibVersionNote(fact, VersionUnknown), fact.ticket)
+		}
+	}
+	if affected && notAffected {
+		return StatusUnverified, fmt.Sprintf("stdlib: %s; the stdlib entries disagree", stdlibVersionNote(fact, VersionUnknown))
+	}
+	measured := VersionNotAffected
+	if affected {
+		measured = VersionAffected
+	}
+	note := stdlibVersionNote(fact, measured)
+	if wantStatus != measured {
+		return StatusRefuted, fmt.Sprintf("stdlib: %s; advisory: %s", note, measured)
+	}
+	c.VersionStatus = measured
+	c.ReplacedBy = ""
+	c.entryOwners = append(c.entryOwners[:0], selected...)
+	reason := fmt.Sprintf("stdlib: %s", note)
+	if measured == VersionNotAffected {
+		reason += "; the release is the one the ticket states"
+	}
+	return StatusVerified, reason
 }
 
 // containsEntry reports whether entries contains one index.

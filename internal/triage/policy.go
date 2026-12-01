@@ -29,6 +29,14 @@ func decide(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph
 // import absence: first_party is the part that ships, while all_go keeps the
 // whole build closure.
 func decideWithShipped(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph, shipped *Shipped) PolicyResult {
+	return decideWithGoVersion(category, claims, adv, graph, shipped, "")
+}
+
+// decideWithGoVersion is decideWithShipped with the exact Go release the
+// ticket or the caller states. The policy's synthesized stdlib requirement
+// reads that fact, so a measured ticket release can close the standard-library
+// entry the same way the module_version check verifies it.
+func decideWithGoVersion(category Category, claims []Claim, adv *Advisory, graph *ModuleGraph, shipped *Shipped, goVersion string) PolicyResult {
 	shippedRestricted := shipped.Restricted()
 	var res PolicyResult
 	// R1 prose tokens are facts, not verdict evidence. They keep their
@@ -381,7 +389,7 @@ func decideWithShipped(category Category, claims []Claim, adv *Advisory, graph *
 		}
 		return false
 	}
-	releaseRequirements := releaseProofRequirements(adv, graph)
+	releaseRequirements := releaseProofRequirements(adv, graph, goVersion)
 
 	switch category {
 	case CategoryVulnerable:
@@ -712,8 +720,8 @@ func decideWithShipped(category Category, claims []Claim, adv *Advisory, graph *
 		})
 		moduleGone, moduleGoneDecisive := wideModuleAbsent(claims, adv, graph, unbound)
 		symbolGone, symbolGoneDecisive := wideSymbolAbsent(claims, unbound)
-		releaseForm := releaseNotAffectedForm(claims, adv, graph)
-		releaseFormDecisive := releaseNotAffectedForm(verifiedClaimList(verifiedDecisiveOnly), adv, graph)
+		releaseForm := releaseNotAffectedForm(claims, adv, graph, goVersion)
+		releaseFormDecisive := releaseNotAffectedForm(verifiedClaimList(verifiedDecisiveOnly), adv, graph, goVersion)
 		if !entrySensitive {
 			if !(absenceOK && (moduleGone || symbolGone)) && !fixedCodeForm && !releaseForm {
 				res.Reasons = append(res.Reasons, codeNotPresentMissingReason())
@@ -986,7 +994,7 @@ type releaseKey struct {
 // that cannot satisfy a requirement, an unresolved advisory path and a
 // replaced module stay in the map with no claims so coverage reports them as
 // uncovered, never as omitted.
-func releaseProofRequirements(adv *Advisory, graph *ModuleGraph) map[releaseKey][]Claim {
+func releaseProofRequirements(adv *Advisory, graph *ModuleGraph, goVersion string) map[releaseKey][]Claim {
 	requirements := map[releaseKey][]Claim{}
 	if adv == nil || graph == nil {
 		return requirements
@@ -1003,7 +1011,7 @@ func releaseProofRequirements(adv *Advisory, graph *ModuleGraph) map[releaseKey]
 			continue
 		}
 		if strings.TrimSpace(p.Package) == stdlibPackage {
-			releaseStdlibRequirements(entry, p, graph, requirements, uncovered)
+			releaseStdlibRequirements(entry, p, graph, goVersion, requirements, uncovered)
 			continue
 		}
 		// Resolve every named path by its longest selected module prefix. An
@@ -1060,15 +1068,16 @@ func releaseProofRequirements(adv *Advisory, graph *ModuleGraph) map[releaseKey]
 	return requirements
 }
 
-// releaseStdlibRequirements forms the stdlib entry's proof: the enforced go
-// language minimum must be at or above every fixed bound of the entry, and
+// releaseStdlibRequirements forms the stdlib entry's proof: the measured Go
+// release — the ticket/caller release when stated, else the enforced go
+// language minimum — must be outside every affected range of the entry, and
 // first-party code must lack every symbol the entry lists — or every real
 // import path when it lists none. The pseudo-module name stdlib is never code
 // evidence, and the standard library is never in vendor/, so no release check
 // is formed or waived.
-func releaseStdlibRequirements(entry int, p AffectedPackage, graph *ModuleGraph, requirements map[releaseKey][]Claim, uncovered func(releaseKey)) {
+func releaseStdlibRequirements(entry int, p AffectedPackage, graph *ModuleGraph, goVersion string, requirements map[releaseKey][]Claim, uncovered func(releaseKey)) {
 	key := releaseKey{entry: entry, module: stdlibPackage}
-	fact := toolchainFactFromGraph(graph)
+	fact := toolchainFactFromGraph(graph, goVersion)
 	if stdlibVersionStatus(p, fact) != VersionNotAffected {
 		uncovered(key)
 		return
@@ -1359,7 +1368,7 @@ func selectedModule(graph *ModuleGraph, subject string) string {
 // the same complete-coverage rule and verified reachable-trace blocker as the
 // runtime-synthesized one; a nil graph is not "known unvendored", so the form
 // never fires without the measured graph.
-func releaseNotAffectedForm(claims []Claim, adv *Advisory, graph *ModuleGraph) bool {
+func releaseNotAffectedForm(claims []Claim, adv *Advisory, graph *ModuleGraph, goVersion string) bool {
 	if adv == nil || graph == nil {
 		return false
 	}
@@ -1368,7 +1377,7 @@ func releaseNotAffectedForm(claims []Claim, adv *Advisory, graph *ModuleGraph) b
 			return false
 		}
 	}
-	covered, uncovered := releaseProofCoverage(releaseProofRequirements(adv, graph), claims, graph)
+	covered, uncovered := releaseProofCoverage(releaseProofRequirements(adv, graph, goVersion), claims, graph)
 	return len(covered) > 0 && len(uncovered) == 0
 }
 

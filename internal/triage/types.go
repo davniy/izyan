@@ -615,7 +615,11 @@ type Case struct {
 	RepoPath string
 	Commit   string
 	Ticket   string
-	OutDir   string
+	// GoVersion is the release Go version the caller supplies (1.N.P). It
+	// outranks the release the ticket states and the go.mod directives; an
+	// invalid value falls back to the ticket.
+	GoVersion string
+	OutDir    string
 	// Name labels every log line of the run (the bench task id), so the lines
 	// of parallel cases stay distinguishable. Optional.
 	Name string
@@ -632,6 +636,12 @@ type CaseInfo struct {
 	Commit      string   `json:"commit,omitempty"`
 	MainModule  string   `json:"main_module,omitempty"`
 	Vendored    bool     `json:"vendored,omitempty"`
+	// GoVersion is the release the decision used for stdlib version facts,
+	// and GoVersionSource names where it came from: metadata (typed caller or
+	// bench metadata), ticket (stated verbatim in the ticket), or go.mod (the
+	// directives). Both are empty when no usable release or minimum exists.
+	GoVersion       string `json:"go_version,omitempty"`
+	GoVersionSource string `json:"go_version_source,omitempty"`
 	// ShippedRoots are the main-package directories of the measured
 	// first-party closure; OutsideShipped are the sorted first-party
 	// directories it excludes. Both are explanatory: an incomplete or
@@ -937,7 +947,10 @@ type BenchCase struct {
 	GroundTruthCategory string `json:"ground_truth_category"`
 	Language            string `json:"-"`
 	PRURL               string `json:"-"`
-	RepoPath            string `json:"-"`
+	// GoVersion is the task's metadata.go_version, passed to Case.GoVersion
+	// and normalized by the run.
+	GoVersion string `json:"-"`
+	RepoPath  string `json:"-"`
 }
 
 // BenchConfig is one benchmark run.

@@ -2,6 +2,7 @@ package triage
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,14 +75,14 @@ func TestToolchainObservation(t *testing.T) {
 	t.Run("malformed and keyword pins are not measured", func(t *testing.T) {
 		for _, directive := range []string{"latest", "default", "go-bad"} {
 			repo := toolchainRepo(t, "module example.com/product\n\ngo 1.25\n\ntoolchain "+directive+"\n")
-			fact := measureToolchain(repo)
+			fact := measureToolchain(repo, "")
 			if fact.status != toolchainStatusMinimum || fact.directive != directive ||
 				fact.toolchainStatus != toolchainStatusEnforced {
 				t.Fatalf("directive %q = %+v, want enforced minimum with the spelling preserved", directive, fact)
 			}
 		}
 		// go1.26 is a language spelling, not a suggested release.
-		fact := measureToolchain(toolchainRepo(t, "module example.com/product\n\ngo 1.25\n\ntoolchain go1.26\n"))
+		fact := measureToolchain(toolchainRepo(t, "module example.com/product\n\ngo 1.25\n\ntoolchain go1.26\n"), "")
 		if fact.toolchainStatus != toolchainStatusEnforced {
 			t.Fatalf("toolchain go1.26 = %+v, want enforced minimum", fact)
 		}
@@ -153,6 +154,180 @@ func TestToolchainObservation(t *testing.T) {
 		graph, err = LoadModuleGraph(repo)
 		if err != nil || !graph.Vendored || len(graph.Modules) != 1 {
 			t.Fatalf("vendor graph without go.mod = %+v, %v", graph, err)
+		}
+	})
+}
+
+func TestTicketGoVersion(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want string
+	}{
+		{"go prefix", "built with go1.25.1", "1.25.1"},
+		{"go v prefix", "built with go v1.24.2", "1.24.2"},
+		{"upper Go", "Built with Go 1.24.2", "1.24.2"},
+		{"golang", "golang 1.24.2 was used", "1.24.2"},
+		{"go_version", "go_version: 1.24.2", "1.24.2"},
+		{"quoted go_version", `{"go_version": "1.24.2"}`, "1.24.2"},
+		{"case insensitive", "GO_VERSION: 1.24.2", "1.24.2"},
+		{"same release twice", "go1.24.2; built by Go 1.24.2", "1.24.2"},
+		{"two distinct releases", "go1.24.2 and go1.25.1", ""},
+		{"pre-release", "built with go1.25.0-rc1", ""},
+		{"range", "needs go1.24.2 or later", ""},
+		{"range prefix", "needs >= go1.24.2", ""},
+		{"greater equal", "Go >= 1.26.1", ""},
+		{"planned qualifier", `go_version: "1.26.1 (planned)"`, ""},
+		{"expected qualifier", "Go 1.26.1 (expected)", ""},
+		{"target qualifier", "go1.26.1 (target)", ""},
+		{"minimum qualifier", "go1.26.1 min", ""},
+		{"at least qualifier", "go1.26.1 at least", ""},
+		{"up to qualifier", "go1.26.1 up to", ""},
+		{"beta qualifier", "go1.26.1 beta", ""},
+		{"language version", "Go 1.24", ""},
+		{"no version", "upgrade the decoder", ""},
+		{"embedded word", "cargo1.2.3 is not Go", ""},
+		{"download path", "see https://go.dev/dl/go1.24.2/ for the archive", ""},
+		{"punctuation", "(go1.24.2), tested", "1.24.2"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ticketGoVersion(tc.text); got != tc.want {
+				t.Fatalf("ticketGoVersion(%q) = %q, want %q", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveCaseGoVersion(t *testing.T) {
+	cases := []struct {
+		name       string
+		c          Case
+		want       string
+		wantSource string
+	}{
+		{"metadata wins", Case{GoVersion: "1.25.1", Ticket: "built with go1.24.2"}, "1.25.1", goVersionSourceMetadata},
+		{"ticket when metadata is empty", Case{Ticket: "built with go1.24.2"}, "1.24.2", goVersionSourceTicket},
+		{"invalid metadata falls back to the ticket", Case{GoVersion: "1.25", Ticket: "built with go1.24.2"}, "1.24.2", goVersionSourceTicket},
+		{"typed pre-release is a concrete release", Case{GoVersion: "go1.27.0-rc.3"}, "1.27.0-rc.3", goVersionSourceMetadata},
+		{"nothing", Case{Ticket: "upgrade"}, "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			release, source := resolveCaseGoVersion(tc.c)
+			if release != tc.want || source != tc.wantSource {
+				t.Fatalf("resolveCaseGoVersion = %q/%q, want %q/%q", release, source, tc.want, tc.wantSource)
+			}
+		})
+	}
+}
+
+func TestToolchainTicketFact(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ticket release is the measured fact", func(t *testing.T) {
+		repo := toolchainRepo(t, "module example.com/product\n\ngo 1.24\n")
+		obs := entryObservation(t, ctx, Env{Repo: repo, GoVersion: "1.25.1"}, "pre-1", KindToolchain, map[string]any{})
+		want := "toolchain minimum=1.24 toolchain=ticket go=1.25.1 status=minimum toolchain_status=ticket"
+		if obs.Result != want {
+			t.Fatalf("result = %q, want %q", obs.Result, want)
+		}
+	})
+
+	t.Run("ticket without a go directive is the only evidence", func(t *testing.T) {
+		repo := toolchainRepo(t, "module example.com/product\n")
+		obs := entryObservation(t, ctx, Env{Repo: repo, GoVersion: "1.25.1"}, "pre-1", KindToolchain, map[string]any{})
+		want := "toolchain minimum=none toolchain=ticket go=1.25.1 status=unknown toolchain_status=ticket"
+		if obs.Result != want {
+			t.Fatalf("result = %q, want %q", obs.Result, want)
+		}
+	})
+
+	t.Run("ticket below the go directive is ignored", func(t *testing.T) {
+		repo := toolchainRepo(t, "module example.com/product\n\ngo 1.25\n")
+		fact := measureToolchain(repo, "1.24.2")
+		if fact.ticket != "" || fact.toolchainStatus != toolchainStatusEnforced {
+			t.Fatalf("fact = %+v, want the directive fact without a ticket release", fact)
+		}
+		want := fmt.Sprintf(toolchainTicketBelowMinimumLimitation, "1.24.2", "1.25")
+		if fact.limitation != want {
+			t.Fatalf("limitation = %q, want %q", fact.limitation, want)
+		}
+		obs := entryObservation(t, ctx, Env{Repo: repo, GoVersion: "1.24.2"}, "pre-1", KindToolchain, map[string]any{})
+		if !strings.HasSuffix(obs.Result, "\nlimitation "+want) {
+			t.Fatalf("result = %q, want the consistency limitation", obs.Result)
+		}
+	})
+}
+
+func TestStdlibTicketModuleVersion(t *testing.T) {
+	ctx := context.Background()
+	check := func(t *testing.T, repo, ticket string, adv *Advisory, want string) Claim {
+		t.Helper()
+		claim := Claim{Check: CheckModuleVersion, Subject: stdlibPackage, Want: want, Entry: 33}
+		env := Env{Repo: repo, Advisory: adv, GoVersion: ticketGoVersion(ticket)}
+		status, reason := CheckClaim(ctx, env, &claim)
+		claim.Status = status
+		claim.Reason = reason
+		return claim
+	}
+
+	t.Run("ticket release in range verifies affected", func(t *testing.T) {
+		got := check(t, toolchainRepo(t, "module x\n\ngo 1.24\n"), "built with go1.25.1", singleFixStdlibAdvisory("1.25.5"), "affected")
+		if got.Status != StatusVerified || got.VersionStatus != VersionAffected {
+			t.Fatalf("ticket affected = %s status=%q (%q), want VERIFIED affected", got.Status, got.VersionStatus, got.Reason)
+		}
+		if !strings.Contains(got.Reason, "toolchain=ticket go=1.25.1") {
+			t.Fatalf("reason = %q, want the ticket source", got.Reason)
+		}
+		if strings.HasSuffix(got.Reason, "; the release is the one the ticket states") {
+			t.Fatalf("affected reason = %q, want no ticket-reliance suffix", got.Reason)
+		}
+	})
+
+	t.Run("ticket at the fixed release verifies not_affected", func(t *testing.T) {
+		got := check(t, toolchainRepo(t, "module x\n\ngo 1.24\n"), "built with go1.25.1", singleFixStdlibAdvisory("1.25.1"), "not_affected")
+		if got.Status != StatusVerified || got.VersionStatus != VersionNotAffected {
+			t.Fatalf("ticket not_affected = %s status=%q (%q), want VERIFIED not_affected", got.Status, got.VersionStatus, got.Reason)
+		}
+		if !strings.HasSuffix(got.Reason, "; the release is the one the ticket states") {
+			t.Fatalf("reason = %q, want the ticket-reliance suffix", got.Reason)
+		}
+	})
+
+	t.Run("ticket below every introduced bound is not affected", func(t *testing.T) {
+		got := check(t, toolchainRepo(t, "module x\n\ngo 1.24\n"), "go1.25.1", stdlibVersionAdvisory(), "not_affected")
+		if got.Status != StatusVerified || got.VersionStatus != VersionNotAffected {
+			t.Fatalf("ticket below introduced = %s status=%q (%q), want VERIFIED not_affected", got.Status, got.VersionStatus, got.Reason)
+		}
+	})
+
+	t.Run("two ticket releases fall back to go.mod", func(t *testing.T) {
+		got := check(t, toolchainRepo(t, "module x\n\ngo 1.26.6\n"), "go1.24.2 and go1.25.1", singleFixStdlibAdvisory("1.26.6"), "not_affected")
+		if got.Status != StatusVerified || got.VersionStatus != VersionNotAffected {
+			t.Fatalf("ambiguous ticket = %s status=%q (%q), want the verified go.mod minimum", got.Status, got.VersionStatus, got.Reason)
+		}
+		if strings.Contains(got.Reason, "toolchain=ticket") {
+			t.Fatalf("reason = %q, want no ticket source", got.Reason)
+		}
+	})
+
+	t.Run("no ticket release keeps the lower-bound limitation", func(t *testing.T) {
+		got := check(t, toolchainRepo(t, "module x\n\ngo 1.25\n"), "upgrade the decoder", singleFixStdlibAdvisory("1.26.6"), "not_affected")
+		if got.Status != StatusUnverified || !strings.Contains(got.Reason, toolchainMinimumLimitation) {
+			t.Fatalf("no ticket = %s (%q), want UNVERIFIED with the lower-bound limitation", got.Status, got.Reason)
+		}
+	})
+
+	t.Run("ticket below the go directive stays unknown with the consistency limitation", func(t *testing.T) {
+		limitation := fmt.Sprintf(toolchainTicketBelowMinimumLimitation, "1.24.2", "1.25")
+		// The minimum 1.25 clears the fix at 1.24.6, so only the rejected
+		// ticket stands between this fixture and a minimum proof.
+		for _, want := range []string{"not_affected", "affected"} {
+			got := check(t, toolchainRepo(t, "module x\n\ngo 1.25\n"), "built with go1.24.2", singleFixStdlibAdvisory("1.24.6"), want)
+			if got.Status != StatusUnverified || !strings.Contains(got.Reason, limitation) {
+				t.Fatalf("inconsistent ticket want=%s = %s (%q), want UNVERIFIED with %q", want, got.Status, got.Reason, limitation)
+			}
 		}
 	})
 }
@@ -460,6 +635,74 @@ func Serve() {}
 		}
 		if !strings.HasPrefix(d.Summary, "[runtime] ") || !d.Policy.Accepted {
 			t.Fatalf("closure did not publish after measuring the code half: %+v %q", d.Policy, d.Summary)
+		}
+	})
+
+	t.Run("case go version reaches the stdlib check", func(t *testing.T) {
+		adv := closureAdv()
+		repo := stdlibRepo(t, "module example.com/product\n\ngo 1.24\n", false)
+		replies := []Reply{{Content: fallbackUncertainFinal}, {Content: fallbackUncertainFinal}}
+		stub := &scriptedTriageCompleter{replies: replies}
+		// The ticket states a release below the fix; the typed value wins and
+		// the release 1.26.7 is beyond the advisory's only fixed release.
+		cfg := Config{
+			Case:        Case{CVE: adv.ID, RepoPath: repo, GoVersion: "1.26.7", Ticket: "built with go1.24.2"},
+			Completer:   stub,
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+		}
+		cacheReleaseClosureAdvisory(t, cfg.CacheDir, adv)
+		d, err := Run(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if d.Error != "" {
+			t.Fatalf("decision error = %q", d.Error)
+		}
+		if d.Case.GoVersion != "1.26.7" || d.Case.GoVersionSource != goVersionSourceMetadata {
+			t.Fatalf("case go version = %q/%q, want 1.26.7/metadata", d.Case.GoVersion, d.Case.GoVersionSource)
+		}
+		version := claimForSubject(d, CheckModuleVersion, stdlibPackage)
+		if version == nil || version.Status != StatusVerified || version.VersionStatus != VersionNotAffected {
+			t.Fatalf("stdlib module_version = %+v, want verified not_affected from the typed release", version)
+		}
+		if !strings.Contains(version.Reason, "toolchain=ticket go=1.26.7") {
+			t.Fatalf("reason = %q, want the measured ticket release", version.Reason)
+		}
+		if !strings.Contains(d.Summary, "go1.26.7") {
+			t.Fatalf("summary = %q, want the measured release named", d.Summary)
+		}
+	})
+
+	t.Run("rejected ticket forbids the go.mod minimum proof", func(t *testing.T) {
+		adv := closureAdv()
+		// The go directive 1.25 clears this fix; only the contradictory
+		// ticket (1.24.2) keeps the stdlib version unknown.
+		adv.Affected[0].Intervals = []VersionInterval{{Introduced: "0", Fixed: "1.24.6"}}
+		repo := stdlibRepo(t, "module example.com/product\n\ngo 1.25\n", false)
+		replies := []Reply{{Content: fallbackUncertainFinal}, {Content: fallbackUncertainFinal}}
+		cfg := Config{
+			Case:        Case{CVE: adv.ID, RepoPath: repo, Ticket: "built with go1.24.2"},
+			Completer:   &scriptedTriageCompleter{replies: replies},
+			CacheDir:    t.TempDir(),
+			Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+		}
+		cacheReleaseClosureAdvisory(t, cfg.CacheDir, adv)
+		d, err := Run(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if d.Error != "" {
+			t.Fatalf("decision error = %q", d.Error)
+		}
+		if d.Category == CategoryCodeNotPresent && d.Policy.Accepted {
+			t.Fatalf("the rejected ticket still closed the stdlib entry: %+v", d.Policy)
+		}
+		if version := claimForSubject(d, CheckModuleVersion, stdlibPackage); version != nil {
+			t.Fatalf("release closure measured the stdlib version through the rejected ticket: %+v", version)
+		}
+		if strings.HasPrefix(d.Summary, "[runtime] ") {
+			t.Fatalf("release closure fired despite the rejected ticket: %q", d.Summary)
 		}
 	})
 

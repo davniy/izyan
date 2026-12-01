@@ -27,8 +27,9 @@ type benchTaskJSON struct {
 	GroundTruth         string `json:"ground_truth"`
 	GroundTruthCategory string `json:"ground_truth_category"`
 	Metadata            struct {
-		Language string `json:"language"`
-		PRURL    string `json:"pr_url"`
+		Language  string `json:"language"`
+		PRURL     string `json:"pr_url"`
+		GoVersion string `json:"go_version"`
 	} `json:"metadata"`
 }
 
@@ -115,6 +116,7 @@ func LoadBenchCases(tasksPath, reposDir string) ([]BenchCase, error) {
 			GroundTruthCategory: rec.GroundTruthCategory,
 			Language:            rec.Metadata.Language,
 			PRURL:               rec.Metadata.PRURL,
+			GoVersion:           strings.TrimSpace(rec.Metadata.GoVersion),
 			RepoPath:            filepath.Join(reposDir, owner, repo, rec.CommitSHA),
 		})
 	}
@@ -345,12 +347,17 @@ func benchCaseInfo(c BenchCase) CaseInfo {
 	if len(requested) > 0 {
 		first = requested[0]
 	}
-	return CaseInfo{
+	info := CaseInfo{
 		CVE:         first,
 		Identifiers: requested,
 		RepoPath:    c.RepoPath,
 		Commit:      c.CommitSHA,
 	}
+	if release := normalizeGoRelease(c.GoVersion); release != "" {
+		info.GoVersion = release
+		info.GoVersionSource = goVersionSourceMetadata
+	}
+	return info
 }
 
 // runBenchCase produces one case decision, resuming from disk when possible.
@@ -387,7 +394,7 @@ func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*De
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	runCfg := Config{
-		Case:            Case{CVE: c.CVE, RepoPath: c.RepoPath, Commit: c.CommitSHA, OutDir: dir, Name: c.TaskID},
+		Case:            Case{CVE: c.CVE, RepoPath: c.RepoPath, Commit: c.CommitSHA, GoVersion: c.GoVersion, OutDir: dir, Name: c.TaskID},
 		Completer:       cfg.Completer,
 		HTTP:            cfg.HTTP,
 		Model:           cfg.Model,

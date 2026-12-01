@@ -211,6 +211,21 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	}
 	d.Case.MainModule = g.MainPath
 	d.Case.Vendored = g.Vendored
+	// The Go version fact is resolved before any measurement: the typed caller
+	// value outranks the single release the ticket states, and the go.mod
+	// directives remain the fallback. A ticket release below the enforced
+	// language minimum is impossible and is ignored by the fact itself; the
+	// case block then records the directive fact that was used.
+	goVersion, goVersionSource := resolveCaseGoVersion(cfg.Case)
+	versionFact := newToolchainFact(g.GoVersion, g.Toolchain, goVersion)
+	switch {
+	case versionFact.ticket != "":
+		d.Case.GoVersion = versionFact.ticket
+		d.Case.GoVersionSource = goVersionSource
+	case validGoLanguage(g.GoVersion):
+		d.Case.GoVersion = strings.TrimSpace(g.GoVersion)
+		d.Case.GoVersionSource = goVersionSourceGoMod
+	}
 	// The shipped surface is measured from the root module's main packages.
 	// A measurement error is incomplete, never fatal: an incomplete closure
 	// leaves first_party unrestricted.
@@ -235,6 +250,7 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		CacheDir:    cfg.CacheDir,
 		Sources:     cfg.Sources,
 		Advisory:    adv,
+		GoVersion:   goVersion,
 		Govulncheck: cfg.Govulncheck,
 		Graph:       g,
 		Shipped:     &shipped,
@@ -655,7 +671,7 @@ func verifyAnswer(ctx context.Context, env Env, adv *Advisory, final *finalAnswe
 		Summary:       strings.TrimSpace(final.Summary),
 		Claims:        claims,
 		OpenQuestions: cleanStrings(final.OpenQuestions),
-		Policy:        decideWithShipped(category, claims, adv, env.Graph, env.Shipped),
+		Policy:        decideWithGoVersion(category, claims, adv, env.Graph, env.Shipped, env.GoVersion),
 	}
 }
 
@@ -675,10 +691,13 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 	if !answer.Category.Valid() {
 		return
 	}
-	requirements := releaseProofRequirements(adv, env.Graph)
+	requirements := releaseProofRequirements(adv, env.Graph, env.GoVersion)
 	if len(requirements) == 0 {
 		return
 	}
+	// A ticket release that the go directive contradicts is not a fact; the
+	// synthesized wording and the policy use the release the fact admitted.
+	effectiveGoRelease := newToolchainFact(env.Graph.GoVersion, env.Graph.Toolchain, env.GoVersion).ticket
 	if releaseWorkspaceUnmeasured(env.Repo) {
 		// The loader reads vendor/modules.txt or go.mod, not go.work. An
 		// active workspace can replace or exclude modules without either file
@@ -715,7 +734,7 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 			}
 			c := req
 			c.ID = runtimeClaimID(append(append([]Claim(nil), answer.Claims...), candidates...), len(candidates)+1)
-			c.Statement = releaseRequirementStatement(req)
+			c.Statement = releaseRequirementStatement(req, effectiveGoRelease)
 			c.Role = RoleDecisive
 			c.Observations = nil
 			id, ok := releaseMeasurementObservation(ctx, env, obs, c)
@@ -774,7 +793,7 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 		// did not close the case; the model's outcome stands.
 		answer.OpenQuestions = appendOpenQuestion(answer.OpenQuestions,
 			"release closure incomplete: no advisory entry qualified: "+
-				strings.Join(releaseUnmetReasons(requirements, coverageEvidence, env.Graph), "; "))
+				strings.Join(releaseUnmetReasons(requirements, coverageEvidence, env.Graph, effectiveGoRelease), "; "))
 		return
 	}
 	if len(uncovered) > 0 {
@@ -789,7 +808,7 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 	if ctx.Err() != nil {
 		return
 	}
-	policy := decide(CategoryCodeNotPresent, evidence, adv, env.Graph)
+	policy := decideWithGoVersion(CategoryCodeNotPresent, evidence, adv, env.Graph, nil, env.GoVersion)
 	if !policy.Accepted || !basisHasRelease(policy.Basis) {
 		// Publish only when the policy accepted the release form itself, with
 		// the basis (and suffix) the policy computed. Never prepend a basis to
@@ -800,7 +819,7 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 	answer.Claims = evidence
 	answer.Policy = policy
 	answer.RuntimeObservations = citedRuntimeObservations(obs, evidence)
-	answer.Summary = "[runtime] " + releaseClosureSummary(covered, requirements)
+	answer.Summary = "[runtime] " + releaseClosureSummary(covered, requirements, effectiveGoRelease)
 }
 
 // releaseKeyLabel names one obligation in a reason. A single-entry module
@@ -832,8 +851,9 @@ func releaseKeyLabels(keys []releaseKey, requirements map[releaseKey][]Claim) []
 }
 
 // releaseClosureSummary states what the runtime measured. A stdlib proof is
-// always the enforced go language minimum, never an installed patch release.
-func releaseClosureSummary(covered []releaseKey, requirements map[releaseKey][]Claim) string {
+// the measured ticket release when one was admitted; otherwise it is the
+// enforced go language minimum, never an installed patch release.
+func releaseClosureSummary(covered []releaseKey, requirements map[releaseKey][]Claim, goRelease string) string {
 	var modules, stdlib []string
 	seenModule := map[string]bool{}
 	for _, key := range covered {
@@ -853,7 +873,12 @@ func releaseClosureSummary(covered []releaseKey, requirements map[releaseKey][]C
 			strings.Join(modules, ", ")+") and the advisory code is absent from first-party code or, on a vendored snapshot, byte-identical to the published release")
 	}
 	if len(stdlib) > 0 {
-		parts = append(parts, "the snapshot's go directive is at or above every fixed release of "+strings.Join(stdlib, ", ")+" and the listed standard-library code is absent from first-party code")
+		if goRelease != "" {
+			parts = append(parts, "the measured Go release go"+goRelease+" is outside the advisory's affected ranges of "+
+				strings.Join(stdlib, ", ")+" and the listed standard-library code is absent from first-party code")
+		} else {
+			parts = append(parts, "the snapshot's go directive is at or above every fixed release of "+strings.Join(stdlib, ", ")+" and the listed standard-library code is absent from first-party code")
+		}
 	}
 	return strings.Join(parts, "; ")
 }
@@ -862,7 +887,7 @@ func releaseClosureSummary(covered []releaseKey, requirements map[releaseKey][]C
 // did not meet. An entry whose requirements could not be formed (unresolved
 // advisory path, replaced module, release not outside every affected range)
 // names the release itself as unproven. Entries are listed in stable order.
-func releaseUnmetReasons(requirements map[releaseKey][]Claim, claims []Claim, graph *ModuleGraph) []string {
+func releaseUnmetReasons(requirements map[releaseKey][]Claim, claims []Claim, graph *ModuleGraph, goRelease string) []string {
 	var reasons []string
 	for _, key := range sortedReleaseKeys(requirements) {
 		label := releaseKeyLabel(key, requirements)
@@ -882,7 +907,7 @@ func releaseUnmetReasons(requirements map[releaseKey][]Claim, claims []Claim, gr
 			if releaseRequirementMet(req, claims, graph) {
 				continue
 			}
-			reasons = append(reasons, releaseRequirementFailure(label, req))
+			reasons = append(reasons, releaseRequirementFailure(label, req, goRelease))
 			break
 		}
 	}
@@ -890,12 +915,15 @@ func releaseUnmetReasons(requirements map[releaseKey][]Claim, claims []Claim, gr
 }
 
 // releaseRequirementFailure words the first unmet requirement of one module.
-func releaseRequirementFailure(module string, req Claim) string {
+func releaseRequirementFailure(module string, req Claim, goRelease string) string {
 	subject := normalizeSubject(req.Subject)
 	switch req.Check {
 	case CheckModuleVersion:
 		if normalizeSubject(req.Subject) == stdlibPackage {
 			if strings.EqualFold(strings.TrimSpace(req.Want), string(VersionNotAffected)) {
+				if goRelease != "" {
+					return fmt.Sprintf("%s: the measured Go release go%s does not clear every fixed release", module, goRelease)
+				}
 				return fmt.Sprintf("%s: the go directive does not clear every fixed release", module)
 			}
 			return fmt.Sprintf("%s: the measured toolchain at %s is not verified", module, strings.TrimSpace(req.Want))
@@ -1002,12 +1030,16 @@ func releaseObservation(c Claim) (ObservationKind, map[string]any, bool) {
 }
 
 // releaseRequirementStatement words a synthesized claim so the report reads
-// what the runtime measured.
-func releaseRequirementStatement(c Claim) string {
+// what the runtime measured. A stdlib fact from the ticket is the exact
+// release; without one it is the enforced language minimum.
+func releaseRequirementStatement(c Claim, goRelease string) string {
 	subject := strings.TrimSpace(c.Subject)
 	switch c.Check {
 	case CheckModuleVersion:
 		if subject == stdlibPackage {
+			if goRelease != "" {
+				return "the measured Go release go" + goRelease + " is outside the standard library advisory's affected ranges"
+			}
 			return "the snapshot's go directive is at or above every fixed release of the standard library, outside the advisory's affected ranges"
 		}
 		return fmt.Sprintf("%s is installed at %s, outside the advisory's affected ranges", subject, strings.TrimSpace(c.Want))

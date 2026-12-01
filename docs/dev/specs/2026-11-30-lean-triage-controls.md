@@ -716,6 +716,125 @@ over all_go → REFUTED, `UNKNOWN`; (i) a nested `tools/go.mod` with a main →
 not a root, root-module packages stay first-party; (j) a `testdata` main and
 a vendored main are not roots.
 
+## E10. The Go version the ticket states (2026-12-01)
+
+### E10.1 Problem
+
+Three corporate `UNKNOWN`s (a stdlib CVE and a `net/http` positive) share one
+cause: `module_version stdlib` is UNVERIFIED with `toolchain=none minimum=1.25
+status=minimum … limitation the go directive is a lower bound`. The snapshot's
+`go.mod` cannot state the toolchain that built the product. The old develop
+line already had the rule (`6d38dbe`, "admit Go version only when confirmed by
+ticket"): the ticket is an admitted source of the release Go version, and only
+a value present verbatim in the raw ticket becomes a toolchain fact.
+
+### E10.2 Rule
+
+The toolchain fact has three sources, narrowest first: (1) `Case.GoVersion`, a
+typed value the caller or a bench task's `metadata.go_version` supplies;
+(2) the Go release the ticket text states verbatim — every spelling
+`go1.N.P`, `go v1.N.P`, `Go 1.N.P`, `golang 1.N.P`, `go_version: 1.N.P` is
+collected; exactly one distinct release ⇒ the ticket's version, more than one
+⇒ ambiguous ⇒ not a fact; (3) the go.mod directives as today. A ticket version
+is `toolchain_status=ticket`, the measured release of the product, and carries
+no limitation line. Every `stdlib` version comparison — `module_version
+stdlib`, the policy's synthesized stdlib requirement, the `toolchain`
+observation — reads the same fact. The decision and the observation text name
+the source (`toolchain=ticket go=1.26.1`).
+
+### E10.3 What it does not do
+
+The ticket text is never model-authored: the LLM cannot propose a Go version.
+A version the ticket does not state is not inferred — not from the image name,
+the CI file or the scanner output. When the ticket states a range or a
+pre-release, the fact stays unknown.
+
+### E10.4 Fixtures
+
+(a) ticket text `built with go1.25.1` ⇒ `module_version stdlib` compares
+1.25.1 with the advisory ranges and verifies affected or not_affected;
+(b) two distinct releases in one ticket ⇒ unknown, go.mod fallback;
+(c) no version in the ticket ⇒ today's behaviour (pin the limitation line);
+(d) `metadata.go_version` wins over a different ticket spelling;
+(e) the `toolchain` observation names `toolchain=ticket`.
+
+## E11. A tool limit is not a failed claim (statement, 2026-12-02)
+
+### E11.1 Measured
+
+CASE-B (CVE-2026-33997): the model's decisive `govulncheck_unreachable`
+is UNVERIFIED with `the vulnerable code is a generator; its generated output is
+not visible to govulncheck`; its other three claims — every advisory import path
+absent over `all_go` — are VERIFIED, a complete `lexical:import_absence_all_go`
+negative. The answer stays UNKNOWN because any failed decisive claim rejects
+the category (`decisive claims unverified: c1`). Three more tickets carry the
+partial-scan limit `govulncheck did not scan: ./providers/...` as their only
+decisive claim.
+
+### E11.2 Rule
+
+A decisive `govulncheck_reachable` / `govulncheck_unreachable` claim that is
+UNVERIFIED **for a tool-limit reason** — the generator limit, a partial scan
+(`did not scan: <pattern>`), the scan unavailable or timed out — is an
+unmeasured claim, not a failed one: it does not reject the category when the
+answer's other verified claims complete a lexical form for that category. A
+REFUTED govulncheck claim still rejects (it contradicts the category), and a
+tool-limit claim never completes a form by itself. The basis names the lexical
+form only; the decision lists the unmeasured claim under `policy.unmeasured`.
+
+### E11.3 Fixtures
+
+(a) 227166 shape → `NOT_AFFECTED code_not_reachable lexical:import_absence_all_go`,
+`unmeasured: [govulncheck_unreachable CVE-…]`; (b) the same with a REFUTED
+govulncheck claim → still rejected; (c) a tool-limit claim without a complete
+lexical form → still rejected; (d) a positive with `govulncheck_reachable`
+UNVERIFIED (scan unavailable) and a complete `lexical:symbol_occurrence` form →
+`EXPLOITABLE`.
+
+## E12. Runtime closures on verified facts (statement, 2026-12-02)
+
+### E12.1 Measured
+
+CASE-C (CVE-2026-39882): both advisory modules are verified absent
+(`module_version … is absent` VERIFIED, import paths absent over `all_go`
+VERIFIED); the model answers `uncertain` → UNKNOWN. VEX kubernetes-6d4b94f
+(CVE-2022-41717): `fixed_code_present` VERIFIED (the installed pseudo-version
+and the fixed release carry byte-identical vulnerable packages) and
+`module_version` VERIFIED; the model answers `uncertain` → UNKNOWN. Both facts
+are deterministic and complete; only the model's category is missing.
+
+### E12.2 Rule
+
+Two siblings of `applyReleaseClosure`, applied after the answer's own
+verification, on the answer's verified claims only:
+
+**(a) every advisory module absent.** Every advisory entry's module is
+`module_version` verified `absent` (or, for an entry with import paths, every
+path verified absent over `all_go` with the module absent) ⇒ `code_not_present`
+/ `NOT_AFFECTED`, basis `module_not_in_build`, whatever the model's category.
+Nothing can override it except a failed non-tool-limit decisive claim (there is
+no present entry to be positive about).
+
+**(b) fixed code present.** For every present advisory entry, `fixed_code_present`
+VERIFIED and `module_version` VERIFIED for the same module ⇒ `code_not_present`
+/ `NOT_AFFECTED`, basis `fixed_code_present+module_version`, whatever the
+model's category. It takes precedence over a verified `govulncheck_reachable`:
+govulncheck flags by version range, and byte-identical fixed code refutes the
+range for this build. It never overrides a REFUTED decisive claim.
+
+Both closures write the model's category into `policy.model_category` and the
+closure into `policy.basis`, and the card says the runtime closed on verified
+facts. Neither adds a claim, an observation or a turn.
+
+### E12.3 Fixtures
+
+(a) 278647 shape with `category=uncertain` → `NOT_AFFECTED code_not_present
+module_not_in_build`; (b) one module present and affected → closure does not
+fire, UNKNOWN stays; (c) k8s-41717 shape with `uncertain` and a verified
+`govulncheck_reachable` → `NOT_AFFECTED code_not_present fixed_code_present+module_version`;
+(d) `fixed_code_present` VERIFIED with `module_version` UNVERIFIED → no closure;
+(e) a REFUTED decisive claim → no closure.
+
 ## Acceptance
 
 * `gofmt -l`, `go vet ./...`, `go test ./internal/triage/ ./cmd/izyan/` pass.

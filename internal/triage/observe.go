@@ -58,6 +58,11 @@ type Env struct {
 	CacheDir string
 	Sources  *ModuleSources
 	Advisory *Advisory
+	// GoVersion is the exact release the ticket states or the caller supplies
+	// (bare 1.N.P), the measured product release for stdlib version facts.
+	// Empty when no single release was stated; the go.mod directives are then
+	// the only version evidence.
+	GoVersion string
 	// Govulncheck configures the call-graph measurement of this case.
 	Govulncheck GovulncheckConfig
 	// GovulncheckScan is the scan measured before the session. The two

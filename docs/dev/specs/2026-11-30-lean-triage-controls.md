@@ -900,9 +900,10 @@ toolchain. The user's decision: determine the Go version from the binaries.
 
 ### E13.2 Rule
 
-**Input.** `--binary <path>` (repeatable): Go binaries from the distribution.
-Any Go executable or `go build` artifact; no product, registry or layout is
-assumed. Bench: `metadata.binaries: [<path or glob relative to the repo dir>]`.
+**Input.** `--distribution <binary|dir|zip>`: one Go binary, a directory, or
+a ZIP (nested ZIPs included) from the distribution. Any Go executable or
+`go build` artifact; no product, registry or layout is assumed. Bench:
+`metadata.distribution: <path>`.
 
 **Measurement.** `debug/buildinfo.ReadFile` — the standard library's own
 reader of the embedded build info; no toolchain invocation, no network. A file
@@ -913,9 +914,11 @@ ignored (never a fact).
 ⇒ the measured toolchain of the product, source `binary`, `toolchain_status=binary`,
 no limitation line; two different values ⇒ ambiguous ⇒ the next source. It
 outranks the ticket and go.mod: a measurement beats a declaration. A binary
-whose `vcs.revision` is present and differs from the case's commit is still
-a toolchain fact (the version is the version) but is reported under
-`case.binaries` with its revision so a reader sees the mismatch.
+whose `vcs.revision` is present but is not a 7–40-hex-character Git revision,
+or does not match the case's commit by a 7-character-or-longer prefix, is
+excluded from the fact (still reported under `case.binaries` with its
+revision), and the decision records the open question that a shipped binary
+from another revision puts every snapshot fact in doubt.
 (2) *Module inventory* (the follow-on, not this round): the union of every
 binary's `Deps` is the shipped dependency set; a module absent from it is
 `module_not_in_build` in the strongest sense. This round records the inventory
@@ -929,8 +932,9 @@ records `go_version_source= binary|ticket|metadata|go.mod` and
 
 It does not compare the binary's code with the snapshot, does not derive
 reachability, and does not treat a binary from another commit as evidence
-about this snapshot's modules. A module-level use of the inventory is a
-separate statement with its own review.
+about this snapshot's modules or toolchain: a revision-mismatched binary is
+excluded and the doubt is recorded as an open question. A module-level use of
+the inventory is a separate statement with its own review.
 
 ### E13.4 Fixtures
 
@@ -938,28 +942,34 @@ separate statement with its own review.
 fact `binary`, `module_version stdlib` verifies against the advisory ranges;
 (b) two binaries with different `GoVersion` ⇒ ambiguous ⇒ next source;
 (c) a non-Go file ⇒ ignored, recorded; (d) binary beats a different ticket
-spelling; (e) bench `metadata.binaries` reaches the fact; (f) the `toolchain`
+spelling; (e) bench `metadata.distribution` reaches the fact; (f) the `toolchain`
 observation prints `toolchain=binary go=<v>`.
 
 ### E13.5 Review outcome (binding; reviewer, 2026-12-02)
 
 The measured distribution binary has `path=command-line-arguments`: no `Main`,
 no `vcs.*`, `Deps` present. It is unbound; binding rests on the operator's
-`--binary` and on every contradiction the runtime can measure.
+`--distribution` and on every contradiction the runtime can measure.
 
 **Precedence.** binary (bound) > ticket (E10) > go.mod.
 
 **Per binary.** `debug/buildinfo.ReadFile` fails ⇒ recorded `{path, error}`,
-never a fact, never ambiguity; an explicitly named `--binary` path that does
-not exist is a hard error. Excluded, with the reason recorded, when any of:
-`Main.Path` is set and is not the snapshot's module path or nested under it;
-`vcs.revision` is set, the case commit is known and differs (then also an open
-question: a shipped binary from another revision puts every snapshot fact in
-doubt); `GoVersion` is below the go directive's language minimum; `GoVersion`
-is not a release (`devel`, custom); the shipped surface is complete and
-`Main.Path` matches no shipped root (a test or helper binary — a `go test -c`
-binary carries no suffix, so the roots are the only guard). Contributing
-binaries record `binding=none|module|revision`.
+never a fact, never ambiguity; an explicitly named `--distribution` path that
+does not exist is a hard error. Excluded, with the reason recorded, when any
+of: `Main.Path` is set and is not the snapshot's module path or nested under
+it; `vcs.revision` is set, the case commit is known, and the revision is not a
+7–40-hex-character Git revision or does not match the commit by a
+7-character-or-longer prefix (then also an open question: a shipped binary
+from another revision puts every snapshot fact in doubt); `GoVersion` is below
+the go directive's language minimum; `GoVersion` is not a release (`devel`,
+custom); the shipped surface is complete and `Main.Path` matches no shipped
+root (a test or helper binary — a `go test -c` binary carries no suffix, so the
+roots are the only guard). When the surface is complete, a record whose
+`Main.Path` is `modulePath/<root>` for a shipped root binds first; a record
+whose `Main.Path` is exactly the module path is admitted only when no
+shipped-root record contributes, and then with the open question that the
+snapshot does not ship the module root as a root and the built revision's
+layout may differ. Contributing binaries record `binding=none|module|revision`.
 
 **Fact.** All contributing binaries agree ⇒ the toolchain fact, source
 `binary`, `toolchain_status=binary`, no limitation line. They disagree ⇒
@@ -971,20 +981,24 @@ says so; when the ticket or metadata named another release,
 **Cut.** The module-inventory promise and `case.binary_modules` (Deps omit the
 main module and every unlinked module; the binary set's completeness is
 unverifiable — the `command-line-arguments` shape fails the only check that
-could verify it). `metadata.binaries` and fixture (e).
+could verify it). The earlier repeatable binary-path list and its fixture (e);
+one `--distribution <binary|dir|zip>` path (`metadata.distribution` in the
+bench) carries the fact.
 
 **Fixtures.** (a)–(d), (f) of E13.4 with the exclusions above: a binary whose
-`Main.Path` is another module ⇒ excluded; `vcs.revision` ≠ case commit ⇒
-excluded with the open question; `GoVersion` below the go directive ⇒ excluded;
-two contributing binaries at different releases ⇒ ambiguous with the
-limitation line; a missing `--binary` path ⇒ error; an unreadable file ⇒
-recorded, no effect.
+`Main.Path` is another module ⇒ excluded; `vcs.revision` ≠ case commit or not
+a Git revision ⇒ excluded with the open question; a complete surface whose
+root-main binary is outweighed by a shipped-root binary ⇒ the root-main record
+excluded, alone ⇒ admitted with the open question; `GoVersion` below the go
+directive ⇒ excluded; two contributing binaries at different releases ⇒
+ambiguous with the limitation line; a missing `--distribution` path ⇒ error;
+an unreadable file ⇒ recorded, no effect.
 
 ### E13.6 History and the input widened (2026-12-02)
 
 The shadow line already had a distribution reader (`vuln-analyzer-shadow/internal/repository/artifact.go`, branch `consolidation/shadow-base`): a ZIP sniffed by magic, nested ZIPs walked to depth 4 with member identities `outer.zip/inner`, every regular member ≤512 MiB probed with `debug/buildinfo.ReadFile`, one candidate selected (a single binary; else `Main.Path` equal to the product module; else byte-equal inventory and lexical first; else `ARTIFACT_AMBIGUOUS_BINARY`), every failure named, a content-addressed cache. It measured a component bundle (`go1.25.10`, 143 modules) and rejected the real top-level distribution (`ARTIFACT_SIZE_LIMIT`, nesting limit 4), a bound the team chose not to raise. Nothing in any line derived the toolchain from an SBOM; `release-metadata/1` was an invented sidecar; the `go version -m` text path needed an ambient toolchain. The ticket's distribution link was recorded, never fetched.
 
-**Input widened accordingly:** `--distribution <path>` accepts a Go binary, a directory, or a ZIP (nested ZIPs included). A path, never a URL. The walk is sorted, bounded and non-extracting beyond a temp dir whose budget is named in the failure: total bytes 8 GiB, depth 6, members 50 000, each member 1 GiB; a member that exceeds a bound is recorded with the bound's name and the scan continues (the outer distribution observed is 3.3 GB with a 2.5 GB nested bundle at depth 3). Only members whose first bytes are ELF, PE or Mach-O are probed with `debug/buildinfo`; everything else is skipped without a read of the whole member. Every Go binary found is recorded under `case.binaries` as `{member, go_version, main, revision, binding, error}`; the selection then applies E13.5's guards and precedence. The inventory of one distribution is cached by its SHA-256 so the tickets of one release share one walk.
+**Input widened accordingly:** `--distribution <binary|dir|zip>` accepts a Go binary, a directory, or a ZIP (nested ZIPs included). A path, never a URL. The walk is sorted, bounded and non-extracting beyond a temp dir whose budget is named in the failure: total bytes 8 GiB, depth 6, members 50 000, each member 1 GiB. A member that exceeds the per-member bound is recorded with the bound's name and the walk continues; crossing the cumulative total ends the walk; a ZIP whose central directory cannot fit the remaining member budget is recorded and skipped without being entered (the outer distribution observed is 3.3 GB with a 2.5 GB nested bundle at depth 3, read in 19 s). Only members whose first bytes are ELF, PE or Mach-O are probed with `debug/buildinfo`; everything else is skipped without a read of the whole member. Every Go binary found is recorded under `case.binaries` as `{member, go_version, main, revision, sha256, binding, error}`; the selection then applies E13.5's guards and precedence. One walk per case; a per-distribution cache is not built until a release's tickets make the 19 s matter.
 
 **Kept from the old reader:** member identities, lexical probing order, per-binary digests, binary facts AUTHORITATIVE over go.mod/Dockerfile/CI. **Dropped:** HTTPS acquisition, credentials, the invented sidecar, the text-parse path, and "one archive → one candidate" — the E13.5 guards exclude helpers by rule and disagreement stays visible.
 

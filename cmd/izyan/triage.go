@@ -23,6 +23,7 @@ func runTriage(args []string) error {
 	commit := fs.String("commit", "", "snapshot commit (optional, recorded)")
 	ticket := fs.String("ticket", "", "ticket text file (optional context)")
 	goVersion := fs.String("go-version", "", "release Go version the product was built with (1.N.P; optional, outranks the ticket and go.mod)")
+	distribution := fs.String("distribution", "", "Go binary, directory, or ZIP whose Go binaries measure the product toolchain (optional, outranks every declaration)")
 	out := fs.String("out", "", "output directory (decision.json, decision.md, vex.json)")
 	model := fs.String("model", "", "model override (default LLM_BUILD_MODEL)")
 	var fallbackModels fallbackModelList
@@ -75,12 +76,13 @@ func runTriage(args []string) error {
 	start := time.Now()
 	d, err := triage.Run(context.Background(), triage.Config{
 		Case: triage.Case{
-			CVE:       *cve,
-			RepoPath:  *repo,
-			Commit:    *commit,
-			Ticket:    ticketText,
-			GoVersion: *goVersion,
-			OutDir:    *out,
+			CVE:          *cve,
+			RepoPath:     *repo,
+			Commit:       *commit,
+			Ticket:       ticketText,
+			GoVersion:    *goVersion,
+			Distribution: *distribution,
+			OutDir:       *out,
 		},
 		Completer:       completer,
 		HTTP:            &http.Client{Timeout: 30 * time.Second},

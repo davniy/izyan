@@ -42,7 +42,8 @@ the session in `lazy`, absent in `off`), and the claim predicates below.
 | `internal/triage/advisory.go` | resolve CVE/GHSA/GO to a normalized `Advisory` (OSV API, alias merge, disk cache) |
 | `internal/triage/modules.go` | `LoadModuleGraph`: `vendor/modules.txt` or `go.mod`, plus the root `go`/`toolchain` directives; no toolchain invocation |
 | `internal/triage/entries.go` | stable advisory-entry indices and the measured ownership helpers every claim uses |
-| `internal/triage/toolchain.go` | `measureToolchain`: the ticket/caller Go release over the snapshot `go.mod` directives, the fact behind a `stdlib` entry |
+| `internal/triage/toolchain.go` | `measureToolchain`: the bound binary, ticket/caller Go release over the snapshot `go.mod` directives, the fact behind a `stdlib` entry |
+| `internal/triage/distribution.go` | `scanDistribution`: the bounded lexical walk of a binary, directory or nested ZIP and E13.5's per-binary guards over `debug/buildinfo` |
 | `internal/triage/modsrc.go` | where a dependency's source can be read: vendor tree, module cache, or `go mod download` into the run cache |
 | `internal/triage/observe.go` | execute and replay the observation kinds, with scan coverage |
 | `internal/triage/generated.go` | the `generated` measurement: generator binaries, header-matched artifacts, installed-only and fixed-only emissions |
@@ -87,7 +88,7 @@ published release, and the selected path and version stay in `Modules`.
 | `search` | `subject`, `scope` | `search <subject> scope=<scope> hits=<n> files=<n> skipped=<m>` then `path:line: text` sorted; max 200 hits |
 | `symbols` | `subject`, `scope` | `symbols <subject> scope=<scope> decls=<n> files=<n> skipped=<m>` then `path:line: text` |
 | `modules` | `path` (optional) | `modules <path\|all>` then `path version status` lines; `stdlib` is never listed as an absent dependency |
-| `toolchain` | none | The header is `toolchain minimum=<go directive\|none> toolchain=<directive\|ticket\|none> [go=<ticket release>] status=minimum\|unknown toolchain_status=enforced\|suggested\|ticket\|none`, followed by exactly one limitation when no release is measured: `the go directive is a lower bound; the build toolchain is not pinned in the snapshot`, `the toolchain directive is a suggestion; the build toolchain is not measured`, or `no usable Go toolchain version is recorded in go.mod`. Three sources, narrowest first: the typed `--go-version` or bench `metadata.go_version` (source `metadata`), exactly one release stated verbatim in the ticket (source `ticket`; none or several falls back), then the `go` and `toolchain` directives of the snapshot `go.mod` (source `go.mod`). A ticket release below the `go` directive's language minimum cannot have built the product, so it is ignored and the limitation reads `the ticket states go<V>, below the go directive minimum <M>`. A measured ticket release replaces the directive field with `toolchain=ticket go=<V>`, carries no limitation, and is the single fact read by `module_version stdlib` and the policy's synthesized stdlib requirement. `case.go_version` and `case.go_version_source` record the release used and its source; observation execution and replay read the root snapshot `go.mod` and invoke no toolchain |
+| `toolchain` | none | The header is `toolchain minimum=<go directive\|none> toolchain=<directive\|binary\|ticket\|none> [go=<binary or ticket release>] status=minimum\|unknown toolchain_status=enforced\|suggested\|ticket\|binary\|none`, followed by at most one limitation line when the measurement is not exact or the distribution walk was partial: `the go directive is a lower bound; the build toolchain is not pinned in the snapshot`, `the toolchain directive is a suggestion; the build toolchain is not measured`, or `no usable Go toolchain version is recorded in go.mod`. Four sources, narrowest first: a bound `--distribution` binary or bench `metadata.distribution` path (source `binary`; a Go binary, directory or nested ZIP walked lexically under the fixed bounds), the typed `--go-version` or bench `metadata.go_version` (source `metadata`), exactly one release stated verbatim in the ticket (source `ticket`; none or several falls back), then the `go` and `toolchain` directives of the snapshot `go.mod` (source `go.mod`). A binary is excluded, with the reason recorded in `case.binaries`, when its main module is not the snapshot module or nested under it, its `vcs.revision` is set and differs from a known case commit (also an open question), its release is below the `go` directive's language minimum or is not a release, or the shipped surface is complete and its main module is no shipped root; a revision that matches binds `binding=revision`, a main-module match binds `binding=module`, and an unbound binary is `binding=none`. When at least one binary binds by revision or module, unbound binaries are excluded with `unbound; a binary bound to the snapshot contributes`; unbound binaries decide only when nothing binds. Contributing binaries must agree: disagreement falls back to the next source with the limitation `the supplied binaries disagree on the Go release: <v1>, <v2>`; when any binary was excluded or a walk bound hit, the limitation reads `k of n supplied binaries contributed; <events>`. A ticket release below the `go` directive's language minimum cannot have built the product, so it is ignored and the limitation reads `the ticket states go<V>, below the go directive minimum <M>`. A measured binary release replaces the directive field with `toolchain=binary go=<V>`, uses `toolchain_status=binary`, carries no limitation when every supplied binary contributed, and is the single fact read by `module_version stdlib` and the policy's synthesized stdlib requirement; a ticket release keeps `toolchain=ticket go=<V>`. `case.go_version` and `case.go_version_source` record the release used and its source; `case.binaries` records every binary found with `{member, go_version, main, revision, sha256, binding, error}` and `case.go_version_conflict` records `binary=<v> <source>=<v>` when the ticket or metadata named another release. Observation execution and replay read the root snapshot `go.mod` and invoke no toolchain |
 | `fetch` | `url` | `fetch <url> bytes=<n> sha256=<h>` then body text; only advisory reference URLs; cached |
 | `fixcheck` | `module` | `fixcheck <module> installed=<v> fixed=<F> status=identical\|differs\|unknown` then one line per vulnerable package: `identical (N files)` or `differs (<changed files>)` |
 | `releasecheck` | `module` | `releasecheck <module> installed=<v> status=identical\|differs\|unknown` then one line per advisory package: `identical (N files)`, `differs (<changed files>)` or the unknown reason. Compares `vendor/<module>` with the published release at the installed version; a missing published copy, an unreadable file or an unvendored snapshot is `unknown` |
@@ -194,13 +195,19 @@ covering the same source closure. On an unvendored checkout `all_go` scans the
 checkout alone, so the checkout-only `lexical:import_absence_all_go` cannot
 waive a tool limit; on a vendored snapshot it can.
 
-Two runtime closures judge the settled answer on its verified claims alone, add
-no observation or turn, and publish `policy.closed` plus the model's category
-under `policy.model_category`. `module_not_in_build` closes `code_not_present`
-when every advisory entry's module is verified absent and every closure path is
-verified absent over `all_go` (a `stdlib` entry by its complete toolchain proof:
-the enforced release outside every affected range plus first-party symbol
-absence).
+Two runtime closures measure the facts they need themselves, add no model turn,
+and publish `policy.closed` plus the model's category under
+`policy.model_category`. They synthesize the per-entry facts — a
+`module_version` absent or at the installed spelling, an `absence` of every
+closure path over `all_go`, a `fixed_code_present`, and the stdlib toolchain
+requirements — through the same observation, citation and verification plumbing
+as the release closure, reuse the model's verified claim of the same check and
+subject instead of duplicating it, and append the verified synthesized claims
+with runtime ids so the decision shows what the runtime measured.
+`module_not_in_build` closes `code_not_present` when every entry's module is
+verified absent and every closure path is verified absent over `all_go` (a
+`stdlib` entry by its complete toolchain proof: the release outside every
+affected range plus first-party symbol absence).
 `fixed_code_present+module_version` closes `code_not_present` when every present
 entry's advisory packages were compared complete and byte-identical with the
 fixed release and a verified present `module_version` names the same owner; it
@@ -209,6 +216,11 @@ supersedes a verified `govulncheck_reachable` (recorded under
 verified `govulncheck_reachable` trace (for the absent closure), a verified
 `generated_code` positive, or a present generator entry keeps the closures off.
 Absent entries in the fixed-code closure must meet the absent-module condition.
+A closure that does not fire records `policy.closures` with its name and the
+first unmet condition (`entry <i> (<package>): module present`,
+`entry <i>: advisory paths compared <n> of <m>`,
+`verified govulncheck_reachable without complete fixed-code proof`); the list is
+empty when a closure fired.
 
 Verdict-bearing subjects must be tied to the advisory: named by it (a symbol, an
 import path, a package, or their last segments, child or parent packages), or
@@ -344,7 +356,7 @@ record only when all of them agree.
 | Category | Required verified claims (any role) |
 |---|---|
 | `vulnerable` | `module_version` of an advisory module when the advisory names Go packages, with no verified `fixed_code_present` for that module, **and** one of: an `occurrence`/`symbol_present` of an advisory symbol in `first_party` (counted only in files importing an advisory import path); `symbol_live` inside the dependency plus an `occurrence` in `first_party` of an importable advisory import path; `transitive_import` plus the `occurrence` in `first_party` of that same dependency; or `generated_code(D)` plus `transitive_import(D)`, the `occurrence` in `first_party` of `D`, and an affected `module_version` of the module that owns the matched generator package — when a decisive `generated_code` is offered, an incomplete or mismatched quartet is rejected instead of falling back to the transitive form. A verified `govulncheck_reachable` corroborates and is listed in `Basis`; a verified `govulncheck_unreachable` (with no reachable) rejects. Rejected with `the installed release of <modules> is outside the advisory's affected ranges` when every verified `module_version` claim for an advisory module has `version_status=not_affected` and an empty `replaced_by`; an unknown, affected or replaced applicable claim prevents only that veto and does not prove vulnerable |
-| `code_not_present` | either a measured `absence` of **every** advisory import/package path over `all_go`/`vendor`/`repo` plus an absent `module_version` or a `symbol_absent` over `first_party` or the same broad scope (the absent module is a companion fact only, never a substitute for a path's measurement; a `stdlib` entry never uses it); or `fixed_code_present` plus `module_version` for that module — the installed pseudo-version already carries the fix; or the *release not affected* form: a verified present `module_version` for an advisory module with `version_status=not_affected` and empty `replaced_by`, plus a verified `release_code_matches` for that same module when the snapshot is vendored, plus, unless that release match verifies, a verified `symbol_absent` over `first_party` for every symbol the advisory lists for the module's packages, or — when it lists none — a verified `absence` over `first_party` of every advisory import path of that module (the package path when an entry lists none). A verified release match on a vendored snapshot is the code proof and waives the first-party absence. Basis `module_version:not_affected`. Each listed symbol or path needs its own claim; a parent, sibling or empty set never satisfies the form. The runtime closures add two bases: `module_not_in_build` (every advisory entry's module verified absent and every closure path verified absent over `all_go`; a `stdlib` entry by its complete toolchain proof) and `fixed_code_present+module_version` (every present entry's advisory packages compared complete and byte-identical with the fixed release, a verified present `module_version` for the same owner, and absent entries meeting the `module_not_in_build` condition); both are `NOT_AFFECTED` and record `policy.closed` and `policy.model_category` |
+| `code_not_present` | either a measured `absence` of **every** advisory import/package path over `all_go`/`vendor`/`repo` plus an absent `module_version` or a `symbol_absent` over `first_party` or the same broad scope (the absent module is a companion fact only, never a substitute for a path's measurement; a `stdlib` entry never uses it); or `fixed_code_present` plus `module_version` for that module — the installed pseudo-version already carries the fix; or the *release not affected* form: a verified present `module_version` for an advisory module with `version_status=not_affected` and empty `replaced_by`, plus a verified `release_code_matches` for that same module when the snapshot is vendored, plus, unless that release match verifies, a verified `symbol_absent` over `first_party` for every symbol the advisory lists for the module's packages, or — when it lists none — a verified `absence` over `first_party` of every advisory import path of that module (the package path when an entry lists none). A verified release match on a vendored snapshot is the code proof and waives the first-party absence. Basis `module_version:not_affected`. Each listed symbol or path needs its own claim; a parent, sibling or empty set never satisfies the form. The runtime closures add two bases: `module_not_in_build` (every advisory entry's module verified absent and every closure path verified absent over `all_go`; a `stdlib` entry by its complete toolchain proof) and `fixed_code_present+module_version` (every present entry's advisory packages compared complete and byte-identical with the fixed release, a verified present `module_version` for the same owner, and absent entries meeting the `module_not_in_build` condition); both are `NOT_AFFECTED`, measure their own facts, record `policy.closed` and `policy.model_category`, and name the first unmet condition under `policy.closures` when they do not fire |
 | `code_not_reachable` | `govulncheck_unreachable` **or** one of: on any measured module graph, `absence` of every advisory package path and import path over `all_go` (nothing in the scanned closure imports any of them; a subset, parent or shorthand is rejected with the missing paths named; on an unvendored checkout the scan covers the checkout only and the basis records ` (checkout only)`); `absence` of an advisory import path over `first_party`/`all_go` (a non-importable `internal/`/`plugin/` path only over `all_go`) plus `absence`/`symbol_absent` of an advisory symbol over `first_party` or `all_go`; `symbol_not_live` over `all_go` plus `absence`/`symbol_absent` of that symbol over `first_party` or `all_go`. When `first_party` is the measured shipped closure, the `import_absence`+`symbol_absence` form needs the import absence over `all_go`; a first-party-only import absence is rejected with `first_party is the shipped closure; a negative needs the all_go import absence or the all_go symbol_not_live half`, and the `symbol_not_live`+`symbol_absence` form is unchanged. Rejected when a verified `govulncheck_reachable` exists and the advisory names the vulnerable symbols: a package-level record makes govulncheck count every function of the module, so its trace says nothing about the bug and does not veto |
 | `requires_configuration`, `requires_dependency`, `requires_environment` | a verified decisive quote of the blocking condition or control from a first-party or non-vendor, non-test file plus `occurrence`/`symbol_present` of advisory-named code, or `transitive_import` plus the first-party use of that dependency. When any `govulncheck_reachable` claim is verified, the decisive quote must carry `control_on_path=true`: an off-path control is rejected with `govulncheck finds a reachable vulnerable symbol (<finding ids>) and no quoted control is measured on that path; answer vulnerable and name the control as an open question`. The model judges whether the quoted condition actually blocks the exploit. The runtime annotates whether it matches the narrow opt-in flag gate (literal `Bool`/`BoolP` false-default registration or `GetBool` of the same literal key in a depth-zero reaching `if`) as `gate_verified`; the annotation is reported and never read by the policy. `requires_configuration` also accepts the second basis `precondition_not_used`: a verified decisive `precondition_not_used` claim plus a verified decisive `symbol_present`/`occurrence` of the vulnerable code over `module:<path>` or `vendor` bound to the same advisory entry. It closes that entry only (with several present entries the partial-entry reason names the open entry and obligations name only it) and, when complete, is exempt from the `control_on_path` rejection; the `quote+presence` gate form keeps it. |
 | `compiler_protected`, `runtime_protected`, `perimeter_protected`, `mitigating_control_protected` | a verified `quote` of the control from a first-party or non-vendor, non-test file plus `occurrence`/`symbol_present` of advisory-named code, or `transitive_import` plus the first-party use of that dependency. The same `control_on_path` rule applies when a `govulncheck_reachable` claim is verified. |
@@ -1047,8 +1059,21 @@ plain-text context to the model; exactly one release it states verbatim
 becomes the toolchain fact and is recorded with `go_version_source: ticket`.
 `--go-version` states the release Go version (`1.N.P`) when the caller knows
 it; it outranks the ticket and `go.mod` and is recorded with
-`go_version_source: metadata`. `--commit` records the caller-provided
-revision in `decision.json`. The caller is responsible for supplying the
+`go_version_source: metadata`. `--distribution <path>` supplies the binary the
+distribution ships: a Go binary, a directory, or a ZIP (nested ZIPs included;
+a path, never a URL). The walk is lexical and bounded (depth 6, 50 000
+members, 8 GiB total, 1 GiB per leaf member); a nested archive is entered
+regardless of its own size and counted toward the total, while Java archives
+(`.jar`, `.war`, `.ear`, `.apk`, `.aab`) are counted but not entered and are
+reported once as `distribution skip: java archive not entered <member>`.
+`CAFEBABE` is accepted as a Mach-O fat binary only when `nfat_arch` is in
+1–32; `.class` members and class bodies are skipped silently. Every ELF, PE
+or Mach-O leaf is probed with `debug/buildinfo`, and `case.binaries` records
+each binary with its binding and digest. A contributing binary outranks
+`--go-version`, the
+ticket, and `go.mod`, and a different stated release is recorded in
+`case.go_version_conflict`; a missing path is an error. `--commit` records the
+caller-provided revision in `decision.json`. The caller is responsible for supplying the
 corresponding snapshot at `--repo`.
 
 `--reasoning-effort <value>` (default empty) sets the gateway-specific reasoning
@@ -1401,3 +1426,83 @@ and paths stay out of this repository; the artifacts live next to the VEX
 runs. The advisory-entries round (above) re-ran the same set on its final
 binary: 75 decided, 67 agreeing, 24 undecided, 1 false-safe, 7 false
 positives, 62 minutes.
+
+### Precondition, shipped surface, closures and the distribution (runs 55–63)
+
+Four rounds on the same two sets. Each closed a measured gap; each was
+reviewed before it was implemented (statement, then code).
+
+**The advisory's precondition.** The grpc xDS tickets on a vendored product
+stayed UNKNOWN because the vulnerable symbol is live in the dependency and the
+human's argument — the advisory says the bug requires servers created with a
+constructor the product never calls — had no form. One composite check
+`precondition_not_used` verifies that argument's measurable parts: the token
+is quoted verbatim in the advisory, is declared exactly once as a function of a
+present advisory module (through the published copy of the installed version
+when `go mod vendor` pruned the declaring package), is absent from first-party
+code, and has no whole-identifier reference anywhere in the build closure; an
+inverse sentence (`unaffected`, `migrate`, …) refuses it. With the vulnerable
+code present it closes that entry as `requires_configuration`. The model did
+not reach the form on its own in three runs; the continuation turns now hand
+it the runtime-verified claim with the advisory sentence and its own citation,
+and it judges only whether the sentence states a precondition. Corporate: the
+four target tickets and three more of that shape close `NOT_AFFECTED`, zero
+false-safe.
+
+**The shipped surface.** Two false positives came from a fuzz tree that
+nobody ships but that counted as first-party code. `first_party` is now the
+import closure of the root module's `package main` directories (a syntactic
+union over build tags; nested modules, vendor, testdata and `_test.go` are
+never roots; `replace` directives are followed); an incomplete enumeration
+leaves it unrestricted; positives narrow, negatives keep the whole closure —
+`code_not_reachable` no longer closes from a first-party-only import absence
+when the scope is restricted; govulncheck roots are unchanged. Both tickets
+close `NOT_AFFECTED` through `symbol_not_live + symbol_absence`; the two
+negative guards still close.
+
+**Tool limits and runtime closures.** A decisive govulncheck claim that is
+UNVERIFIED only because no complete measurement was obtained (generator
+invisibility, a partial scan, an unavailable scan) is recorded under
+`policy.unmeasured` and no longer rejects a category whose independent form
+is complete over the same closure; invalid evidence and REFUTED claims still
+reject, and on an unvendored checkout a checkout-only import absence waives
+nothing. Two runtime closures synthesize and verify their own facts after the
+answer's policy — every advisory entry's module absent with every closure path
+absent over `all_go`; every present entry byte-identical to the fixed release
+with a verified present module version — and every closure that does not fire
+names its first unmet condition under `policy.closures`. Corporate: two
+tickets the generator limit held back close `NOT_AFFECTED`.
+
+**The Go version the product was built with.** A stdlib comparison stayed
+UNVERIFIED whenever go.mod carried only the language minimum. The toolchain
+fact now reads, narrowest first, the binary the distribution ships
+(`--distribution`: a Go binary, a directory or a ZIP with nested ZIPs; every
+executable member read with `debug/buildinfo`; a binary bound to the snapshot
+by module or revision contributes, unbound binaries of other components do
+not, a root-main binary is a fallback that says so), then the single Go
+release the ticket states verbatim (ranges, pre-releases and planned-or-later
+qualifiers yield nothing; a release below the go directive minimum forces the
+fact unknown), then go.mod. A negative that rests on the ticket says so in its
+reason. The distribution's CycloneDX files carry no toolchain; the walk of the
+real 3.3 GB distribution takes 19 seconds.
+
+| Run | Binary | Corporate 99 | VEX 30 | Minutes |
+|---|---|---|---|---|
+| 55 | c38 | 81 decided, 75 agreeing, 18 undecided, 0 failed, 0 false-safe, 6 false positives | 17 decided, 15 agreeing (6 transport failures), 0 false-safe, 2 false positives | 90 + 38 |
+| 56 | c40 | 82 decided, 78 agreeing, 17 undecided, 0 failed, 1 false-safe, 3 false positives | 21 decided, 19 agreeing, 9 undecided, 0 failed, 0 false-safe, 2 false positives | 69 + 33 |
+| 57 | c47 | 82 decided, 75 agreeing, 17 undecided, 0 failed, 1 false-safe, 6 false positives | 22 decided, 21 agreeing, 8 undecided, 0 failed, 0 false-safe, 1 false positive | 54 + 27 |
+
+Run 57 measured the toolchain of all 99 corporate tickets from the two
+products' own binaries. The one false-safe is a label disagreement the
+deterministic proof created: the product vendors a release above the
+advisory's fixed version, byte-identical to the published copy, while the
+ticket was closed by upgrading. Three of the six false positives are the same
+disagreement in the other direction: the shipped binary was built with a Go
+release inside the stdlib advisory's range, the ticket says not exploitable.
+The remaining three are trust-boundary decisions (an administrator-controlled
+XPath expression, a broker address and a prefetch count read from
+configuration). Between runs 56 and 57 seventeen verdicts changed shape; five
+negatives that closed in 56 were answered as an incomplete negative or as
+`uncertain` in 57 — run-to-run variance of the model, each in the safe
+direction, and the reason the next work is the model's claim hygiene rather
+than another form.

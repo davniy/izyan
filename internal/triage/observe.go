@@ -58,11 +58,20 @@ type Env struct {
 	CacheDir string
 	Sources  *ModuleSources
 	Advisory *Advisory
-	// GoVersion is the exact release the ticket states or the caller supplies
-	// (bare 1.N.P), the measured product release for stdlib version facts.
-	// Empty when no single release was stated; the go.mod directives are then
-	// the only version evidence.
+	// GoVersion is the exact release the ticket states, the caller supplies,
+	// or the distribution's Go binary measures (bare 1.N.P), the measured
+	// product release for stdlib version facts. Empty when no single release
+	// was stated; the go.mod directives are then the only version evidence.
 	GoVersion string
+	// GoVersionSource names where GoVersion came from. The binary source
+	// makes the toolchain fact report the distribution measurement; every
+	// other value (ticket, metadata, or empty) keeps the declared-release
+	// wording.
+	GoVersionSource string
+	// ToolchainLimitation is a distribution-scan limitation (disagreeing
+	// releases, excluded binaries, or a bound hit). It is appended to the
+	// toolchain fact's limitation line.
+	ToolchainLimitation string
 	// Govulncheck configures the call-graph measurement of this case.
 	Govulncheck GovulncheckConfig
 	// GovulncheckScan is the scan measured before the session. The two

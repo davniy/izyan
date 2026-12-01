@@ -160,9 +160,15 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		Category: CategoryUncertain,
 		Model:    ModelInfo{Requested: strings.TrimSpace(cfg.Model)},
 	}
+	// A distribution binary from another revision raises its question before
+	// any answer exists; the error path and the final decision both publish it.
+	var distributionQuestions []string
 
 	fail := func(err error) (*Decision, error) {
 		d.Error = err.Error()
+		for _, question := range distributionQuestions {
+			d.OpenQuestions = appendOpenQuestion(d.OpenQuestions, question)
+		}
 		d.ElapsedMS = time.Since(started).Milliseconds()
 		var reportErr error
 		if cfg.Case.OutDir != "" {
@@ -211,24 +217,10 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	}
 	d.Case.MainModule = g.MainPath
 	d.Case.Vendored = g.Vendored
-	// The Go version fact is resolved before any measurement: the typed caller
-	// value outranks the single release the ticket states, and the go.mod
-	// directives remain the fallback. A ticket release below the enforced
-	// language minimum is impossible and is ignored by the fact itself; the
-	// case block then records the directive fact that was used.
-	goVersion, goVersionSource := resolveCaseGoVersion(cfg.Case)
-	versionFact := newToolchainFact(g.GoVersion, g.Toolchain, goVersion)
-	switch {
-	case versionFact.ticket != "":
-		d.Case.GoVersion = versionFact.ticket
-		d.Case.GoVersionSource = goVersionSource
-	case validGoLanguage(g.GoVersion):
-		d.Case.GoVersion = strings.TrimSpace(g.GoVersion)
-		d.Case.GoVersionSource = goVersionSourceGoMod
-	}
 	// The shipped surface is measured from the root module's main packages.
 	// A measurement error is incomplete, never fatal: an incomplete closure
-	// leaves first_party unrestricted.
+	// leaves first_party unrestricted. It is measured before the distribution
+	// guard, which excludes binary helpers that match no shipped root.
 	shipped, shippedErr := shippedPackages(root, g)
 	if shippedErr != nil {
 		shipped = Shipped{UnknownReasons: []string{shippedErr.Error()}}
@@ -238,6 +230,42 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	d.Case.ShippedComplete = shipped.Complete
 	d.Case.ShippedUnknownReasons = shipped.UnknownReasons
 	d.Case.ProductShape = shipped.ProductShape()
+	// The Go version fact is resolved narrowest first: a bound distribution
+	// binary is a measurement, then the typed caller value, then the single
+	// release the ticket states, then the go.mod directives. A ticket release
+	// below the enforced language minimum is impossible and is ignored by
+	// the fact itself; the case block then records the directive fact used.
+	goVersion, goVersionSource := resolveCaseGoVersion(cfg.Case)
+	versionFact := toolchainFactFromGraph(g, goVersion, goVersionSource)
+	distributionLimitation := ""
+	if path := strings.TrimSpace(cfg.Case.Distribution); path != "" {
+		scan, scanErr := scanDistribution(path)
+		if scanErr != nil {
+			return fail(fmt.Errorf("triage: distribution: %w", scanErr))
+		}
+		resolved := resolveDistributionGoVersion(scan, g.MainPath, d.Case.Commit, g.GoVersion, &shipped)
+		d.Case.Binaries = resolved.Records
+		distributionLimitation = resolved.Limitation
+		distributionQuestions = resolved.OpenQuestions
+		if resolved.Fact.binary {
+			versionFact = resolved.Fact
+			goVersion = resolved.Fact.ticket
+			goVersionSource = goVersionSourceBinary
+			// A declaration that names another release stays visible beside
+			// the measurement; it never weakens the binary fact.
+			if named, namedSource := resolveCaseGoVersion(cfg.Case); named != "" && named != versionFact.ticket {
+				d.Case.GoVersionConflict = fmt.Sprintf("binary=%s %s=%s", versionFact.ticket, namedSource, named)
+			}
+		}
+	}
+	switch {
+	case versionFact.ticket != "":
+		d.Case.GoVersion = versionFact.ticket
+		d.Case.GoVersionSource = goVersionSource
+	case validGoLanguage(g.GoVersion):
+		d.Case.GoVersion = strings.TrimSpace(g.GoVersion)
+		d.Case.GoVersionSource = goVersionSourceGoMod
+	}
 	// Dependency sources are advisory material, not a precondition: a module
 	// that cannot be found is logged and left to the first-party measurements.
 	cfg.Sources = MaterializeAdvisoryModules(runCtx, root, cfg.CacheDir, g, adv, cfg.DownloadModules, cfg.Log)
@@ -246,14 +274,16 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	// the product actually selected, not the fixed release.
 	MaterializeInstalledReleases(runCtx, cfg.CacheDir, g, adv, cfg.Sources, cfg.DownloadModules, cfg.Log)
 	env := Env{
-		Repo:        root,
-		CacheDir:    cfg.CacheDir,
-		Sources:     cfg.Sources,
-		Advisory:    adv,
-		GoVersion:   goVersion,
-		Govulncheck: cfg.Govulncheck,
-		Graph:       g,
-		Shipped:     &shipped,
+		Repo:                root,
+		CacheDir:            cfg.CacheDir,
+		Sources:             cfg.Sources,
+		Advisory:            adv,
+		GoVersion:           goVersion,
+		GoVersionSource:     goVersionSource,
+		ToolchainLimitation: distributionLimitation,
+		Govulncheck:         cfg.Govulncheck,
+		Graph:               g,
+		Shipped:             &shipped,
 	}
 	preStarted := time.Now()
 	pre, gvScan := PreMeasure(runCtx, env, adv, cfg.Govulncheck, cfg.Log)
@@ -311,10 +341,10 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	controlQuestion := applyControlCheck(runCtx, cfg, env, adv, res, pre, &answer, d)
 	// The runtime closures judge the settled answer before any release proof:
 	// every advisory entry absent from the build, then every present entry's
-	// vulnerable code byte-identical to the fixed release. Both rest on the
-	// answer's verified claims alone and add no observation or turn.
-	applyAbsentModulesClosure(runCtx, env, adv, &answer)
-	applyFixedCodeClosure(runCtx, env, adv, &answer)
+	// vulnerable code byte-identical to the fixed release. Both measure and
+	// verify the facts themselves and add no model turn.
+	applyAbsentModulesClosure(runCtx, env, adv, res.Observations, &answer)
+	applyFixedCodeClosure(runCtx, env, adv, res.Observations, &answer)
 	// The runtime closes a complete release proof at the publication
 	// boundary: after every primary, repair, call-graph and fallback
 	// verification, and before the verdict or a fallback is considered.
@@ -346,6 +376,9 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		fallbackStarted := time.Now()
 		runFallbackInvestigators(runCtx, cfg, env, adv, g, pre, d)
 		d.Timing.FallbackMS = time.Since(fallbackStarted).Milliseconds()
+	}
+	for _, question := range distributionQuestions {
+		d.OpenQuestions = appendOpenQuestion(d.OpenQuestions, question)
 	}
 	logf(cfg, "triage: %s verdict=%s category=%s accepted=%t claims=%d scan=%dms model=%dms fallback=%dms",
 		cve, d.Verdict, d.Category, d.Policy.Accepted, len(d.Claims),
@@ -677,28 +710,8 @@ func verifyAnswer(ctx context.Context, env Env, adv *Advisory, final *finalAnswe
 		Summary:       strings.TrimSpace(final.Summary),
 		Claims:        claims,
 		OpenQuestions: cleanStrings(final.OpenQuestions),
-		Policy:        decideWithGoVersion(category, claims, adv, env.Graph, env.Shipped, env.GoVersion),
+		Policy:        decideWithGoVersionSource(category, claims, adv, env.Graph, env.Shipped, env.GoVersion, env.GoVersionSource),
 	}
-}
-
-// closureFailedDecisive reports whether a decisive claim forbids a runtime
-// closure: a REFUTED finding contradicts the facts and a non-tool-limit
-// UNVERIFIED claim leaves the evidence incomplete. An unmeasured govulncheck
-// claim is a tool limit, not a failure, and never forbids a closure built on
-// independent verified facts.
-func closureFailedDecisive(claims []Claim) bool {
-	for _, c := range claims {
-		if !isDecisive(c) {
-			continue
-		}
-		switch {
-		case c.Status == StatusRefuted:
-			return true
-		case c.Status == StatusUnverified && !govulncheckUnmeasured(c):
-			return true
-		}
-	}
-	return false
 }
 
 // closurePolicy is the policy result a runtime closure publishes: the
@@ -741,6 +754,37 @@ func verifiedReachableClaims(claims []Claim) []Claim {
 		}
 	}
 	return out
+}
+
+// closureGap records one runtime closure that did not fire and the first
+// condition that stopped it.
+func closureGap(answer *verifiedAnswer, name, gap string) {
+	if answer == nil || strings.TrimSpace(gap) == "" {
+		return
+	}
+	answer.Policy.Closures = append(answer.Policy.Closures, ClosureNote{Name: name, Gap: gap})
+}
+
+// closureDecisiveGap names the first decisive claim that forbids a closure.
+func closureDecisiveGap(claims []Claim) string {
+	for i, c := range claims {
+		if !isDecisive(c) {
+			continue
+		}
+		switch {
+		case c.Status == StatusRefuted:
+			return "a refuted decisive claim " + claimLabel(c, i)
+		case c.Status == StatusUnverified && !govulncheckUnmeasured(c):
+			return "a non-tool-limit unverified decisive claim " + claimLabel(c, i)
+		}
+	}
+	return ""
+}
+
+// entryGapLabel names one advisory entry in a closure diagnostic.
+func entryGapLabel(adv *Advisory, entry int) string {
+	p, _ := advisoryEntryAt(adv, entry)
+	return fmt.Sprintf("entry %d (%s)", entry, entryPackageLabel(p))
 }
 
 // verifiedAllGoAbsence reports whether one exact path has a verified absence
@@ -792,77 +836,6 @@ func absentModuleOwnsPath(claims []Claim, path string, graph *ModuleGraph) bool 
 	return false
 }
 
-// absentModuleClosesEntry is closure (a)'s condition for one entry: every
-// closure path is verified absent over all_go and owned by a module verified
-// absent. A stdlib entry is covered by its complete toolchain proof instead:
-// the enforced release outside every affected range plus first-party absence
-// of every listed symbol.
-func absentModuleClosesEntry(claims []Claim, adv *Advisory, graph *ModuleGraph, entry int, requirements map[releaseKey][]Claim) bool {
-	p, ok := advisoryEntryAt(adv, entry)
-	if !ok {
-		return false
-	}
-	if strings.TrimSpace(p.Package) == stdlibPackage {
-		return releaseFormForEntry(requirements, entry, claims, adv, graph)
-	}
-	paths := entryClosurePaths(adv, entry)
-	if len(paths) == 0 {
-		return false
-	}
-	for _, path := range paths {
-		if !verifiedAllGoAbsence(claims, path) || !absentModuleOwnsPath(claims, path, graph) {
-			return false
-		}
-	}
-	return true
-}
-
-// fixedCodeClosesEntry is closure (b)'s condition for one present entry:
-// every closure path is owned by a module with a verified, complete,
-// byte-identical fixed-code comparison and a verified present module_version
-// for that same owner. A version need not be not_affected: a backport inside
-// an affected range is exactly the fact the closure exists for.
-func fixedCodeClosesEntry(claims []Claim, adv *Advisory, graph *ModuleGraph, entry int) bool {
-	paths := entryClosurePaths(adv, entry)
-	if len(paths) == 0 {
-		return false
-	}
-	for _, path := range paths {
-		covered := false
-		for _, fixed := range claims {
-			if fixed.Status != StatusVerified || fixed.Check != CheckFixedCodePresent || !fixed.fixedCodeComplete {
-				continue
-			}
-			module := strings.TrimSpace(fixed.Subject)
-			if module == "" || !subjectOwnsEntryPath(module, path, graph) ||
-				!claimCoversEntry(fixed, entry, adv, graph) {
-				continue
-			}
-			for _, version := range claims {
-				if version.Status != StatusVerified || version.Check != CheckModuleVersion ||
-					strings.TrimSpace(version.Subject) != module ||
-					strings.EqualFold(strings.TrimSpace(version.Want), "absent") ||
-					!claimCoversEntry(version, entry, adv, graph) ||
-					!moduleClaimForEntry(version, entry, adv, graph) {
-					continue
-				}
-				if replaced := strings.TrimSpace(version.ReplacedBy); replaced != "" && !replacementKeepsModule(version) {
-					continue
-				}
-				covered = true
-				break
-			}
-			if covered {
-				break
-			}
-		}
-		if !covered {
-			return false
-		}
-	}
-	return true
-}
-
 // entryVulnerableCodeIsGenerator reports whether one advisory entry's
 // vulnerable package is a source generator. The same inspection that guards
 // govulncheck silence guards the fixed-code closure: generated output may
@@ -872,105 +845,565 @@ func entryVulnerableCodeIsGenerator(ctx context.Context, env Env, adv *Advisory,
 	return generatorPathsOnly(ctx, env, entryClosurePaths(adv, entry))
 }
 
-// applyAbsentModulesClosure closes a case no model category carried when the
-// answer's verified claims prove every advisory entry absent: each entry's
-// module is verifiably absent and each closure path is verifiably absent over
-// all_go, or a stdlib entry has its complete toolchain proof. It never
-// overrides a refuted or non-tool-limit unverified decisive claim, or a
+// --- runtime closure facts -------------------------------------------------
+
+// verifiedClosureFact returns the first verified claim of this check and
+// subject (and scope for absences) in the evidence, so a synthesized fact is
+// never appended beside the model's own measurement.
+func verifiedClosureFact(claims []Claim, check CheckKind, subject string, scope Scope) (Claim, bool) {
+	subject = normalizeSubject(subject)
+	for _, c := range claims {
+		if c.Status != StatusVerified || c.Check != check ||
+			normalizeSubject(c.Subject) != subject {
+			continue
+		}
+		if check == CheckAbsence && c.Scope != scope {
+			continue
+		}
+		return c, true
+	}
+	return Claim{}, false
+}
+
+// closureClaimStatement words a runtime-synthesized closure fact for the
+// report. Verified-only claims are published, so the statement is a fact.
+func closureClaimStatement(c Claim) string {
+	subject := strings.TrimSpace(c.Subject)
+	switch c.Check {
+	case CheckModuleVersion:
+		if subject == stdlibPackage {
+			return "the measured Go release clears the standard library advisory's affected ranges"
+		}
+		if strings.EqualFold(strings.TrimSpace(c.Want), "absent") {
+			return subject + " is absent from the module build"
+		}
+		return fmt.Sprintf("%s is installed at %s", subject, strings.TrimSpace(c.Want))
+	case CheckAbsence:
+		return fmt.Sprintf("%s is absent from %s", subject, c.Scope)
+	case CheckSymbolAbsent:
+		return fmt.Sprintf("%s is not declared in %s", subject, c.Scope)
+	case CheckFixedCodePresent:
+		return fmt.Sprintf("the installed %s packages are byte-identical to the fixed release", subject)
+	}
+	return subject
+}
+
+// synthesizeClosureFact resolves one candidate through the same observation
+// and citation plumbing the release closure uses, then verifies it. A verified
+// claim of the same check and subject (and scope for absences) already in the
+// evidence is reused instead. The second result reports whether a usable
+// verified fact is in the returned evidence.
+func synthesizeClosureFact(ctx context.Context, env Env, obs map[string]Observation, evidence []Claim, entry int, scoped bool, candidate Claim) ([]Claim, bool) {
+	if ctx.Err() != nil {
+		return evidence, false
+	}
+	if _, ok := verifiedClosureFact(evidence, candidate.Check, candidate.Subject, candidate.Scope); ok {
+		return evidence, true
+	}
+	if obs == nil {
+		return evidence, false
+	}
+	candidate.Role = RoleDecisive
+	candidate.Statement = closureClaimStatement(candidate)
+	candidate.ID = runtimeClaimID(evidence, len(evidence)+1)
+	candidate.Observations = nil
+	id, ok := releaseMeasurementObservation(ctx, env, obs, candidate)
+	if !ok {
+		return evidence, false
+	}
+	candidate.Observations = []string{id}
+	var verified []Claim
+	if scoped {
+		verified = verifyClaimsAtEntry(ctx, env, []Claim{candidate}, obs, entry)
+	} else {
+		verified = VerifyClaims(ctx, env, []Claim{candidate}, obs)
+	}
+	if len(verified) != 1 || verified[0].Status != StatusVerified {
+		return evidence, false
+	}
+	return append(evidence, verified[0]), true
+}
+
+// absentModuleCandidate names the module a closure (a) absent claim should
+// measure for one closure path: the advisory package when it is the path's
+// module prefix. An advisory named package that does not own the import path
+// leaves the module unmeasured; a package path is never guessed to be a
+// module.
+func absentModuleCandidate(p AffectedPackage, path string) string {
+	path = strings.TrimSpace(path)
+	base := strings.TrimSpace(p.Package)
+	if base != "" && (path == base || strings.HasPrefix(path, base+"/")) {
+		return base
+	}
+	return ""
+}
+
+// absentEntryStructuralGap names the first condition closure (a) already
+// knows cannot hold for one entry: a selected module owns a closure path, or
+// the entry names no path at all.
+func absentEntryStructuralGap(adv *Advisory, graph *ModuleGraph, entry int) string {
+	label := entryGapLabel(adv, entry)
+	paths := entryClosurePaths(adv, entry)
+	if len(paths) == 0 {
+		return label + ": no advisory package path"
+	}
+	for _, path := range paths {
+		if mod, ok := advisoryModuleFor(graph, path); ok && strings.TrimSpace(mod.Path) != "" {
+			return label + ": module present"
+		}
+	}
+	return ""
+}
+
+// synthesizeAbsentEntry resolves the absent module and every all_go path
+// absence of one entry. It stops at the first fact the snapshot does not
+// verify; the entry gap then names it.
+func synthesizeAbsentEntry(ctx context.Context, env Env, obs map[string]Observation, evidence []Claim, adv *Advisory, entry int) []Claim {
+	p, ok := advisoryEntryAt(adv, entry)
+	if !ok {
+		return evidence
+	}
+	for _, path := range entryClosurePaths(adv, entry) {
+		module := absentModuleCandidate(p, path)
+		if module == "" {
+			return evidence
+		}
+		evidence, ok = synthesizeClosureFact(ctx, env, obs, evidence, entry, false,
+			Claim{Check: CheckModuleVersion, Subject: module, Want: "absent", Entry: entry})
+		if !ok {
+			return evidence
+		}
+		evidence, ok = synthesizeClosureFact(ctx, env, obs, evidence, entry, false,
+			Claim{Check: CheckAbsence, Subject: path, Scope: ScopeAllGo, Entry: entry})
+		if !ok {
+			return evidence
+		}
+	}
+	return evidence
+}
+
+// absentEntryGapAfter names the first unmet condition of closure (a) for one
+// entry after synthesis.
+func absentEntryGapAfter(claims []Claim, adv *Advisory, graph *ModuleGraph, entry int) string {
+	label := entryGapLabel(adv, entry)
+	for _, path := range entryClosurePaths(adv, entry) {
+		if !verifiedAllGoAbsence(claims, path) {
+			return fmt.Sprintf("%s: absence %s over %s not verified", label, path, ScopeAllGo)
+		}
+		if !absentModuleOwnsPath(claims, path, graph) {
+			return fmt.Sprintf("%s: module absent not verified for %s", label, path)
+		}
+	}
+	return ""
+}
+
+// synthesizeReleaseEntryFacts resolves the release requirements of one stdlib
+// entry in requirement order and stops at the first fact the snapshot does not
+// verify.
+func synthesizeReleaseEntryFacts(ctx context.Context, env Env, obs map[string]Observation, evidence []Claim, adv *Advisory, requirements map[releaseKey][]Claim, entry int) []Claim {
+	for _, key := range sortedReleaseKeys(requirements) {
+		if key.entry != entry || len(requirements[key]) == 0 {
+			continue
+		}
+		for _, req := range releaseRequiredProof(requirements[key], key, evidence, env.Graph) {
+			if releaseRequirementMet(req, evidence, env.Graph) {
+				continue
+			}
+			var ok bool
+			evidence, ok = synthesizeClosureFact(ctx, env, obs, evidence, entry, true, req)
+			if !ok || !releaseRequirementMet(req, evidence, env.Graph) {
+				return evidence
+			}
+		}
+	}
+	return evidence
+}
+
+// closureRequirementGap words one unmet release requirement without the module
+// prefix the release-closure diagnostic adds.
+func closureRequirementGap(req Claim, goRelease string) string {
+	subject := normalizeSubject(req.Subject)
+	switch req.Check {
+	case CheckModuleVersion:
+		if subject == stdlibPackage {
+			if goRelease != "" {
+				return fmt.Sprintf("the measured Go release go%s does not clear every fixed release", goRelease)
+			}
+			return "the go directive does not clear every fixed release"
+		}
+		return fmt.Sprintf("module_version %s at %s not verified", subject, strings.TrimSpace(req.Want))
+	case CheckReleaseCodeMatches:
+		return "release_code_matches " + subject + " not verified"
+	case CheckSymbolAbsent:
+		return fmt.Sprintf("symbol_absent %s over %s not verified", subject, req.Scope)
+	case CheckAbsence:
+		return fmt.Sprintf("absence %s over %s not verified", subject, req.Scope)
+	default:
+		return fmt.Sprintf("%s not verified", req.Check)
+	}
+}
+
+// stdlibClosureProof reports whether one stdlib entry's complete toolchain
+// proof is met. Unlike releaseFormForEntry it does not veto on a verified
+// reachable trace: the measured release is the version fact that supersedes a
+// range-based finding for the standard library.
+func stdlibClosureProof(claims []Claim, requirements map[releaseKey][]Claim, graph *ModuleGraph, entry int) bool {
+	keys := 0
+	for _, key := range sortedReleaseKeys(requirements) {
+		if key.entry != entry {
+			continue
+		}
+		keys++
+		required := releaseRequiredProof(requirements[key], key, claims, graph)
+		if graph == nil || len(required) == 0 {
+			return false
+		}
+		for _, req := range required {
+			if !releaseRequirementMet(req, claims, graph) {
+				return false
+			}
+		}
+	}
+	return keys > 0
+}
+
+// stdlibEntryGap names the first unmet requirement of one stdlib entry's
+// complete toolchain proof.
+func stdlibEntryGap(claims []Claim, adv *Advisory, requirements map[releaseKey][]Claim, graph *ModuleGraph, entry int, goRelease string) string {
+	if stdlibClosureProof(claims, requirements, graph, entry) {
+		return ""
+	}
+	label := fmt.Sprintf("entry %d (%s)", entry, stdlibPackage)
+	for _, key := range sortedReleaseKeys(requirements) {
+		if key.entry != entry {
+			continue
+		}
+		required := releaseRequiredProof(requirements[key], key, claims, graph)
+		if graph == nil || len(required) == 0 {
+			if goRelease != "" {
+				return fmt.Sprintf("%s: the measured Go release go%s is not proven outside the advisory's affected ranges", label, goRelease)
+			}
+			return label + ": the go directive is not proven outside the advisory's affected ranges"
+		}
+		for _, req := range required {
+			if releaseRequirementMet(req, claims, graph) {
+				continue
+			}
+			return label + ": " + closureRequirementGap(req, goRelease)
+		}
+	}
+	return label + ": standard-library toolchain proof incomplete"
+}
+
+// closureFixedCandidates names the present module_version and fixed_code
+// facts closure (b) needs for one present non-stdlib entry: one pair per
+// selected module owner of the entry's closure paths.
+func closureFixedCandidates(adv *Advisory, graph *ModuleGraph, entry int) ([]Claim, string) {
+	paths := entryClosurePaths(adv, entry)
+	if len(paths) == 0 {
+		return nil, "no advisory package path"
+	}
+	owners := map[string]Module{}
+	for _, path := range paths {
+		mod, ok := advisoryModuleFor(graph, path)
+		if !ok || strings.TrimSpace(mod.Path) == "" {
+			return nil, "no selected module owns " + path
+		}
+		if strings.TrimSpace(mod.Version) == "" {
+			return nil, "module " + mod.Path + " has no installed version"
+		}
+		if replaced := strings.Fields(strings.TrimSpace(graph.Replacements[mod.Path])); len(replaced) > 0 && replaced[0] != mod.Path {
+			return nil, "module " + mod.Path + " is replaced"
+		}
+		owners[mod.Path] = mod
+	}
+	modules := make([]string, 0, len(owners))
+	for module := range owners {
+		modules = append(modules, module)
+	}
+	sort.Strings(modules)
+	var out []Claim
+	for _, module := range modules {
+		out = append(out,
+			Claim{Check: CheckModuleVersion, Subject: module, Want: owners[module].Version, Entry: entry},
+			Claim{Check: CheckFixedCodePresent, Subject: module, Scope: Scope(moduleScopePrefix + module), Entry: entry})
+	}
+	return out, ""
+}
+
+// fixedEntryGapAfter names the first unmet condition of closure (b) for one
+// present non-stdlib entry after synthesis.
+func fixedEntryGapAfter(claims []Claim, adv *Advisory, graph *ModuleGraph, entry int) string {
+	label := entryGapLabel(adv, entry)
+	paths := entryClosurePaths(adv, entry)
+	if len(paths) == 0 {
+		return label + ": no advisory package path"
+	}
+	for _, path := range paths {
+		mod, ok := advisoryModuleFor(graph, path)
+		if !ok || strings.TrimSpace(mod.Path) == "" {
+			return label + ": no selected module owns " + path
+		}
+		var fixed *Claim
+		for i := range claims {
+			c := &claims[i]
+			if c.Status != StatusVerified || c.Check != CheckFixedCodePresent ||
+				strings.TrimSpace(c.Subject) != strings.TrimSpace(mod.Path) ||
+				!claimCoversEntry(*c, entry, adv, graph) {
+				continue
+			}
+			fixed = c
+			break
+		}
+		if fixed == nil {
+			return label + ": fixed_code_present " + mod.Path + " not verified"
+		}
+		if !fixed.fixedCodeComplete {
+			return fmt.Sprintf("%s: advisory paths compared %d of %d",
+				label, fixed.fixedCodeCompared, fixed.fixedCodeExpected)
+		}
+		versionOK := false
+		for _, v := range claims {
+			if v.Status != StatusVerified || v.Check != CheckModuleVersion ||
+				strings.TrimSpace(v.Subject) != strings.TrimSpace(mod.Path) ||
+				strings.EqualFold(strings.TrimSpace(v.Want), "absent") ||
+				!claimCoversEntry(v, entry, adv, graph) ||
+				!moduleClaimForEntry(v, entry, adv, graph) {
+				continue
+			}
+			if replaced := strings.TrimSpace(v.ReplacedBy); replaced != "" && !replacementKeepsModule(v) {
+				continue
+			}
+			versionOK = true
+			break
+		}
+		if !versionOK {
+			return fmt.Sprintf("%s: module_version %s at %s not verified", label, mod.Path, mod.Version)
+		}
+	}
+	return ""
+}
+
+// applyAbsentModulesClosure measures and verifies the absent-module facts
+// itself, then closes the case when every advisory entry is covered: each
+// entry's module is verifiably absent and each closure path is verifiably
+// absent over all_go, or a stdlib entry has its complete toolchain proof. It
+// never overrides a refuted or non-tool-limit unverified decisive claim, or a
 // verified reachable trace.
-func applyAbsentModulesClosure(ctx context.Context, env Env, adv *Advisory, answer *verifiedAnswer) {
-	if answer == nil || ctx.Err() != nil || adv == nil || env.Graph == nil {
+func applyAbsentModulesClosure(ctx context.Context, env Env, adv *Advisory, obs map[string]Observation, answer *verifiedAnswer) {
+	const name = "absent_modules"
+	if answer == nil || ctx.Err() != nil {
 		return
 	}
-	if !answer.Category.Valid() || answer.Policy.Accepted {
+	if !answer.Category.Valid() {
 		return
 	}
-	if closureFailedDecisive(answer.Claims) || len(verifiedReachableClaims(answer.Claims)) > 0 {
+	if answer.Policy.Closed != "" {
 		return
+	}
+	if adv == nil || env.Graph == nil {
+		closureGap(answer, name, "the module graph is not measured")
+		return
+	}
+	if answer.Policy.Accepted {
+		closureGap(answer, name, "the answer's category was accepted")
+		return
+	}
+	if gap := closureDecisiveGap(answer.Claims); gap != "" {
+		closureGap(answer, name, gap)
+		return
+	}
+	if len(verifiedReachableClaims(answer.Claims)) > 0 {
+		closureGap(answer, name, "a verified govulncheck_reachable trace")
+		return
+	}
+	// E11.4: on an unvendored checkout all_go is the product tree alone, so
+	// the absence this closure measures is checkout-only and cannot waive a
+	// tool limit; a partial scan may have missed a first-party wrapper in a
+	// dependency's source. A vendored snapshot's all_go covers the build
+	// closure, so the waiver is allowed there.
+	if !env.Graph.Vendored {
+		for i, c := range answer.Claims {
+			if govulncheckUnmeasured(c) {
+				closureGap(answer, name,
+					"unvendored checkout: the checkout-only absence cannot waive the unmeasured govulncheck claim "+
+						unmeasuredClaimLabel(c, i))
+				return
+			}
+		}
 	}
 	entries := advisoryEntries(adv)
 	if len(entries) == 0 {
+		closureGap(answer, name, "the advisory names no Go entry")
 		return
 	}
-	requirements := releaseProofRequirements(adv, env.Graph, env.GoVersion)
+	requirements := releaseProofRequirements(adv, env.Graph, env.GoVersion, env.GoVersionSource)
+	goRelease := envToolchainFact(env).ticket
+	evidence := append([]Claim(nil), answer.Claims...)
+	modules := 0
 	for entry := range entries {
-		if !absentModuleClosesEntry(answer.Claims, adv, env.Graph, entry, requirements) {
+		p, _ := advisoryEntryAt(adv, entry)
+		if strings.TrimSpace(p.Package) == stdlibPackage {
+			evidence = synthesizeReleaseEntryFacts(ctx, env, obs, evidence, adv, requirements, entry)
+			if ctx.Err() != nil {
+				return
+			}
+			if gap := stdlibEntryGap(evidence, adv, requirements, env.Graph, entry, goRelease); gap != "" {
+				closureGap(answer, name, gap)
+				return
+			}
+			continue
+		}
+		if gap := absentEntryStructuralGap(adv, env.Graph, entry); gap != "" {
+			closureGap(answer, name, gap)
 			return
 		}
+		evidence = synthesizeAbsentEntry(ctx, env, obs, evidence, adv, entry)
+		if ctx.Err() != nil {
+			return
+		}
+		if gap := absentEntryGapAfter(evidence, adv, env.Graph, entry); gap != "" {
+			closureGap(answer, name, gap)
+			return
+		}
+		modules++
+	}
+	if modules == 0 {
+		// A stdlib-only advisory is the release closure's case: its basis
+		// names the toolchain proof, not a module absence.
+		closureGap(answer, name, "no non-stdlib advisory entry")
+		return
 	}
 	model := answer.Category
 	answer.Category = CategoryCodeNotPresent
-	answer.Policy = closurePolicy(answer.Claims, model, "absent_modules",
+	answer.Claims = evidence
+	answer.Policy = closurePolicy(evidence, model, "absent_modules",
 		[]string{"lexical:import_absence_all_go", "module_not_in_build"},
 		answer.Policy, nil)
+	answer.RuntimeObservations = citedRuntimeObservations(obs, evidence)
 	answer.Summary = "[runtime] closed on verified facts: every advisory entry's module is absent from the build"
 }
 
-// applyFixedCodeClosure closes a case no model category carried when every
-// present advisory entry's vulnerable packages are byte-identical to the
-// fixed release and a verified present module_version names the same owner.
-// It supersedes a verified govulncheck_reachable finding (the tool flags by
-// version range, the code is the fact) but never a refuted or non-tool-limit
-// unverified decisive claim, a verified generated_code positive, or a present
-// entry whose vulnerable package is a generator.
-func applyFixedCodeClosure(ctx context.Context, env Env, adv *Advisory, answer *verifiedAnswer) {
-	if answer == nil || ctx.Err() != nil || adv == nil || env.Graph == nil {
+// applyFixedCodeClosure measures and verifies the fixed-code facts itself,
+// then closes the case when every present advisory entry's vulnerable packages
+// are byte-identical to the fixed release and a verified present
+// module_version names the same owner. It supersedes a verified
+// govulncheck_reachable finding (the tool flags by version range, the code is
+// the fact) but never a refuted or non-tool-limit unverified decisive claim, a
+// verified generated_code positive, or a present entry whose vulnerable
+// package is a generator.
+func applyFixedCodeClosure(ctx context.Context, env Env, adv *Advisory, obs map[string]Observation, answer *verifiedAnswer) {
+	const name = "fixed_code"
+	if answer == nil || ctx.Err() != nil {
 		return
 	}
-	if !answer.Category.Valid() || answer.Policy.Accepted {
+	if !answer.Category.Valid() {
 		return
 	}
-	if closureFailedDecisive(answer.Claims) {
+	if answer.Policy.Closed != "" {
+		return
+	}
+	if adv == nil || env.Graph == nil {
+		closureGap(answer, name, "the module graph is not measured")
+		return
+	}
+	if answer.Policy.Accepted {
+		closureGap(answer, name, "the answer's category was accepted")
+		return
+	}
+	if gap := closureDecisiveGap(answer.Claims); gap != "" {
+		closureGap(answer, name, gap)
 		return
 	}
 	for _, c := range answer.Claims {
 		if c.Status == StatusVerified && c.Check == CheckGeneratedCode {
+			closureGap(answer, name, "a verified generated_code positive")
 			return
 		}
 	}
 	entries := advisoryEntries(adv)
 	if len(entries) == 0 {
+		closureGap(answer, name, "the advisory names no Go entry")
 		return
 	}
+	requirements := releaseProofRequirements(adv, env.Graph, env.GoVersion, env.GoVersionSource)
+	goRelease := envToolchainFact(env).ticket
+	evidence := append([]Claim(nil), answer.Claims...)
 	present := 0
-	var absent []int
+	fixedPresent := 0
 	for entry := range entries {
+		p, _ := advisoryEntryAt(adv, entry)
 		if !entryPresentInProduct(adv, env.Graph, entry) {
-			absent = append(absent, entry)
+			if gap := absentEntryStructuralGap(adv, env.Graph, entry); gap != "" {
+				closureGap(answer, name, gap)
+				return
+			}
+			evidence = synthesizeAbsentEntry(ctx, env, obs, evidence, adv, entry)
+			if ctx.Err() != nil {
+				return
+			}
+			if gap := absentEntryGapAfter(evidence, adv, env.Graph, entry); gap != "" {
+				closureGap(answer, name, gap)
+				return
+			}
 			continue
 		}
 		present++
+		if strings.TrimSpace(p.Package) == stdlibPackage {
+			evidence = synthesizeReleaseEntryFacts(ctx, env, obs, evidence, adv, requirements, entry)
+			if ctx.Err() != nil {
+				return
+			}
+			if gap := stdlibEntryGap(evidence, adv, requirements, env.Graph, entry, goRelease); gap != "" {
+				closureGap(answer, name, gap)
+				return
+			}
+			continue
+		}
 		if entryVulnerableCodeIsGenerator(ctx, env, adv, entry) {
+			closureGap(answer, name, entryGapLabel(adv, entry)+": vulnerable package is a generator")
 			return
 		}
-		if !fixedCodeClosesEntry(answer.Claims, adv, env.Graph, entry) {
+		candidates, gap := closureFixedCandidates(adv, env.Graph, entry)
+		if gap != "" {
+			closureGap(answer, name, entryGapLabel(adv, entry)+": "+gap)
 			return
 		}
-	}
-	if present == 0 {
-		// No present entry means closure (a) owns the case.
-		return
-	}
-	var requirements map[releaseKey][]Claim
-	if len(absent) > 0 {
-		requirements = releaseProofRequirements(adv, env.Graph, env.GoVersion)
-	}
-	for _, entry := range absent {
-		if !absentModuleClosesEntry(answer.Claims, adv, env.Graph, entry, requirements) {
+		for _, candidate := range candidates {
+			var ok bool
+			evidence, ok = synthesizeClosureFact(ctx, env, obs, evidence, entry, true, candidate)
+			if !ok {
+				break
+			}
+		}
+		if ctx.Err() != nil {
 			return
 		}
+		if gap := fixedEntryGapAfter(evidence, adv, env.Graph, entry); gap != "" {
+			if len(verifiedReachableClaims(evidence)) > 0 && strings.Contains(gap, "advisory paths compared") {
+				gap = "verified govulncheck_reachable without complete fixed-code proof"
+			}
+			closureGap(answer, name, gap)
+			return
+		}
+		fixedPresent++
 	}
-	if ctx.Err() != nil {
+	if present == 0 || fixedPresent == 0 {
+		// A stdlib-only advisory is the release closure's case: its basis
+		// names the toolchain proof, not a fixed module comparison.
+		closureGap(answer, name, "no present advisory module")
 		return
 	}
 	superseded := make([]string, 0, len(answer.Claims))
-	for i, c := range verifiedReachableClaims(answer.Claims) {
+	for i, c := range verifiedReachableClaims(evidence) {
 		superseded = append(superseded, unmeasuredClaimLabel(c, i))
 	}
 	model := answer.Category
 	answer.Category = CategoryCodeNotPresent
-	answer.Policy = closurePolicy(answer.Claims, model, "fixed_code",
+	answer.Claims = evidence
+	answer.Policy = closurePolicy(evidence, model, "fixed_code",
 		[]string{"fixed_code_present+module_version"}, answer.Policy, superseded)
+	answer.RuntimeObservations = citedRuntimeObservations(obs, evidence)
 	answer.Summary = "[runtime] closed on verified facts: every present advisory module carries the fixed release's vulnerable code"
 }
 
@@ -991,13 +1424,13 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 	if !answer.Category.Valid() || answer.Policy.Closed != "" {
 		return
 	}
-	requirements := releaseProofRequirements(adv, env.Graph, env.GoVersion)
+	requirements := releaseProofRequirements(adv, env.Graph, env.GoVersion, env.GoVersionSource)
 	if len(requirements) == 0 {
 		return
 	}
-	// A ticket release that the go directive contradicts is not a fact; the
+	// A declared release that the go directive contradicts is not a fact; the
 	// synthesized wording and the policy use the release the fact admitted.
-	effectiveGoRelease := newToolchainFact(env.Graph.GoVersion, env.Graph.Toolchain, env.GoVersion).ticket
+	effectiveGoRelease := envToolchainFact(env).ticket
 	if releaseWorkspaceUnmeasured(env.Repo) {
 		// The loader reads vendor/modules.txt or go.mod, not go.work. An
 		// active workspace can replace or exclude modules without either file
@@ -1108,7 +1541,7 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 	if ctx.Err() != nil {
 		return
 	}
-	policy := decideWithGoVersion(CategoryCodeNotPresent, evidence, adv, env.Graph, nil, env.GoVersion)
+	policy := decideWithGoVersionSource(CategoryCodeNotPresent, evidence, adv, env.Graph, nil, env.GoVersion, env.GoVersionSource)
 	if !policy.Accepted || !basisHasRelease(policy.Basis) {
 		// Publish only when the policy accepted the release form itself, with
 		// the basis (and suffix) the policy computed. Never prepend a basis to
@@ -1325,6 +1758,8 @@ func releaseObservation(c Claim) (ObservationKind, map[string]any, bool) {
 		return KindSymbols, map[string]any{"subject": subject, "scope": string(c.Scope)}, true
 	case CheckAbsence:
 		return KindSearch, map[string]any{"subject": subject, "scope": string(c.Scope)}, true
+	case CheckFixedCodePresent:
+		return KindFixCheck, map[string]any{"module": subject}, true
 	}
 	return "", nil, false
 }
@@ -1819,8 +2254,8 @@ func investigateFallback(ctx context.Context, cfg Config, env Env, adv *Advisory
 	if warn != "" {
 		out.result.Error = appendDecisionError(out.result.Error, warn)
 	}
-	applyAbsentModulesClosure(fbCtx, env, adv, &answer)
-	applyFixedCodeClosure(fbCtx, env, adv, &answer)
+	applyAbsentModulesClosure(fbCtx, env, adv, res.Observations, &answer)
+	applyFixedCodeClosure(fbCtx, env, adv, res.Observations, &answer)
 	applyReleaseClosure(fbCtx, env, adv, res.Observations, &answer)
 	if fbCtx.Err() != nil {
 		answer.Policy = PolicyResult{Reasons: []string{"deadline exceeded"}}

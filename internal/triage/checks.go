@@ -1683,7 +1683,8 @@ func checkFixedCodePresent(ctx context.Context, env Env, c *Claim, subject strin
 		if graph == nil {
 			graph, _ = LoadModuleGraph(env.Repo)
 		}
-		c.fixedCodeComplete = fixCheckCoversAdvisoryPaths(env.Advisory, graph, subject, res)
+		c.fixedCodeCompared, c.fixedCodeExpected = fixCheckCoverage(env.Advisory, graph, subject, res)
+		c.fixedCodeComplete = c.fixedCodeExpected > 0 && c.fixedCodeCompared == c.fixedCodeExpected
 		return StatusVerified, fmt.Sprintf("installed %s and fixed %s carry byte-identical vulnerable packages (%d): %s",
 			res.installed, res.fixed, len(res.symbols), fixCheckSymbolList(res, func(s fixCheckSymbolResult) bool {
 				return s.status == fixCheckIdentical
@@ -1776,35 +1777,38 @@ func stampModuleCompanion(env Env, c *Claim, module string) (VerifyStatus, strin
 	return "", ""
 }
 
-// fixCheckCoversAdvisoryPaths reports whether one identical fixcheck
-// comparison covered the complete closure path set of every advisory entry
-// the module provides: each entry's listed import paths, or its package path
-// when it lists none. A package the comparison skipped keeps the runtime
-// fixed-code closure off even though the policy form still accepts the claim.
-func fixCheckCoversAdvisoryPaths(adv *Advisory, graph *ModuleGraph, module string, res fixCheckResult) bool {
+// fixCheckCoverage counts the distinct advisory closure paths the module
+// provides and how many of them the identical comparison covered. Each entry
+// requires its listed import paths, or its package path when it lists none. A
+// package the comparison skipped keeps the runtime fixed-code closure off even
+// though the policy form still accepts the claim.
+func fixCheckCoverage(adv *Advisory, graph *ModuleGraph, module string, res fixCheckResult) (compared, expected int) {
 	if res.status != fixCheckIdentical {
-		return false
+		return 0, 0
 	}
-	compared := map[string]bool{}
+	covered := map[string]bool{}
 	for _, pkg := range res.symbols {
 		if pkg.status == fixCheckIdentical {
-			compared[pkg.symbol] = true
+			covered[pkg.symbol] = true
 		}
 	}
-	expected := 0
+	wanted := map[string]bool{}
 	for entry := range advisoryEntries(adv) {
 		p, ok := advisoryEntryAt(adv, entry)
 		if !ok || !affectedPackageProvidedBy(p, graph, module) {
 			continue
 		}
 		for _, path := range entryClosurePaths(adv, entry) {
-			expected++
-			if !compared[path] {
-				return false
-			}
+			wanted[path] = true
 		}
 	}
-	return expected > 0
+	for path := range wanted {
+		expected++
+		if covered[path] {
+			compared++
+		}
+	}
+	return compared, expected
 }
 
 // fixCheckSymbolList names the symbols whose comparison status matches keep.
@@ -2276,7 +2280,7 @@ func checkStdlibModuleVersion(env Env, c *Claim, want string) (VerifyStatus, str
 		// claim owns no single entry.
 		c.Entry = noAdvisoryEntry
 	}
-	fact := measureToolchain(env.Repo, env.GoVersion)
+	fact := envToolchainFact(env)
 	if strings.EqualFold(want, "absent") {
 		return StatusRefuted, "stdlib is the standard library, never an absent module; use the toolchain version"
 	}
@@ -2320,15 +2324,20 @@ func checkStdlibModuleVersion(env Env, c *Claim, want string) (VerifyStatus, str
 }
 
 // checkStdlibTicketModuleVersion verifies a stdlib claim against the exact
-// release the ticket or the caller supplies. The scoped entries' advisory
-// ranges classify it directly; affected and not_affected are both decidable,
+// release the ticket, the caller, or a distribution binary supplies. The
+// scoped entries' advisory ranges classify it directly; affected and
+// not_affected are both decidable,
 // while an exact-release want stays unmeasured and an unclassifiable range
 // stays UNVERIFIED.
 func checkStdlibTicketModuleVersion(env Env, c *Claim, want string, fact toolchainFact, selected []int) (VerifyStatus, string) {
+	source := "ticket states the release"
+	if fact.binary {
+		source = "distribution binary states the release"
+	}
 	wantStatus := VersionStatus(strings.ToLower(want))
 	if wantStatus != VersionAffected && wantStatus != VersionNotAffected {
-		return StatusUnverified, fmt.Sprintf("stdlib: %s; the ticket states the release go%s, but only affected and not_affected are decided from it",
-			stdlibVersionNote(fact, VersionUnknown), fact.ticket)
+		return StatusUnverified, fmt.Sprintf("stdlib: %s; the %s go%s, but only affected and not_affected are decided from it",
+			stdlibVersionNote(fact, VersionUnknown), source, fact.ticket)
 	}
 	affected, notAffected := false, false
 	for _, entryIndex := range selected {
@@ -2339,7 +2348,7 @@ func checkStdlibTicketModuleVersion(env Env, c *Claim, want string, fact toolcha
 		case VersionNotAffected:
 			notAffected = true
 		default:
-			return StatusUnverified, fmt.Sprintf("stdlib: %s; the ticket release go%s is not classified by the advisory ranges",
+			return StatusUnverified, fmt.Sprintf("stdlib: %s; the measured release go%s is not classified by the advisory ranges",
 				stdlibVersionNote(fact, VersionUnknown), fact.ticket)
 		}
 	}
@@ -2359,7 +2368,11 @@ func checkStdlibTicketModuleVersion(env Env, c *Claim, want string, fact toolcha
 	c.entryOwners = append(c.entryOwners[:0], selected...)
 	reason := fmt.Sprintf("stdlib: %s", note)
 	if measured == VersionNotAffected {
-		reason += "; the release is the one the ticket states"
+		if fact.binary {
+			reason += "; the release is the one the distribution binary states"
+		} else {
+			reason += "; the release is the one the ticket states"
+		}
 	}
 	return StatusVerified, reason
 }

@@ -89,9 +89,10 @@ Tools (all measurements are over the pinned snapshot):
            Go declarations (func, method, type, var, const) of that identifier.
 - modules  {"path":"example.com/dep"} or {} for the whole module graph;
            installed versions plus the advisory's affected-package status.
-- toolchain {} reads the snapshot's root go.mod: the go directive (a language
-           minimum) and the toolchain directive when present. It is the version
-           fact for a stdlib advisory entry; it never invokes a toolchain.
+- toolchain {} reads the snapshot's root go.mod (the go directive, a language
+           minimum, and the toolchain directive when present) or the measured
+           distribution binary when one was supplied. It is the version fact
+           for a stdlib advisory entry; it never invokes a toolchain.
 - fixcheck {"module":"example.com/dep"}
            compares the advisory symbols between the installed source and the
            first fixed release the advisory names; status identical|differs|
@@ -579,7 +580,7 @@ func BuildUserPrompt(cfg *Config, adv *Advisory, g *ModuleGraph, seed []Observat
 	b.WriteString("- search {\"subject\":\"literal text\",\"scope\":\"first_party|all_go|vendor|repo|module:<module path>\"} — literal occurrences, one hit per line.\n")
 	b.WriteString("- symbols {\"subject\":\"Identifier\",\"scope\":\"first_party|all_go|vendor|repo|module:<module path>\"} — Go declarations of the identifier.\n")
 	b.WriteString("- modules {\"path\":\"example.com/dep\"} or {} — installed versions and advisory-affected status.\n")
-	b.WriteString("- toolchain {} — the snapshot go.mod's go and toolchain directives; the version fact for a stdlib advisory entry.\n")
+	b.WriteString("- toolchain {} — the snapshot go.mod's go and toolchain directives, or the measured distribution binary when supplied; the version fact for a stdlib advisory entry.\n")
 	b.WriteString("- fixcheck {\"module\":\"example.com/dep\"} — advisory symbols compared between the installed version and the first fixed release; status identical|differs|unknown.\n")
 	b.WriteString("- releasecheck {\"module\":\"example.com/dep\"} — every advisory package compared between the vendor tree and the published release at the installed version; status identical|differs|unknown. A replacement or an unvendored snapshot never verifies.\n")
 	b.WriteString("- generated {\"dependency\":\"example.com/gen/wrapper\"} — a vendored wrapper the product imports that imports a non-importable plugin/ or internal/ advisory package; reports generator binaries, header-matched artifacts, installed-only and fixed-only emitted lines, and status pre_fix|fixed|unknown. Positive evidence only; never an absence.\n")

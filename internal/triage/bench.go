@@ -27,9 +27,10 @@ type benchTaskJSON struct {
 	GroundTruth         string `json:"ground_truth"`
 	GroundTruthCategory string `json:"ground_truth_category"`
 	Metadata            struct {
-		Language  string `json:"language"`
-		PRURL     string `json:"pr_url"`
-		GoVersion string `json:"go_version"`
+		Language     string `json:"language"`
+		PRURL        string `json:"pr_url"`
+		GoVersion    string `json:"go_version"`
+		Distribution string `json:"distribution"`
 	} `json:"metadata"`
 }
 
@@ -117,6 +118,7 @@ func LoadBenchCases(tasksPath, reposDir string) ([]BenchCase, error) {
 			Language:            rec.Metadata.Language,
 			PRURL:               rec.Metadata.PRURL,
 			GoVersion:           strings.TrimSpace(rec.Metadata.GoVersion),
+			Distribution:        strings.TrimSpace(rec.Metadata.Distribution),
 			RepoPath:            filepath.Join(reposDir, owner, repo, rec.CommitSHA),
 		})
 	}
@@ -394,7 +396,7 @@ func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*De
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	runCfg := Config{
-		Case:            Case{CVE: c.CVE, RepoPath: c.RepoPath, Commit: c.CommitSHA, GoVersion: c.GoVersion, OutDir: dir, Name: c.TaskID},
+		Case:            Case{CVE: c.CVE, RepoPath: c.RepoPath, Commit: c.CommitSHA, GoVersion: c.GoVersion, Distribution: c.Distribution, OutDir: dir, Name: c.TaskID},
 		Completer:       cfg.Completer,
 		HTTP:            cfg.HTTP,
 		Model:           cfg.Model,

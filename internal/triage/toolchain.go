@@ -15,12 +15,16 @@ const (
 	toolchainStatusEnforced  = "enforced"
 	toolchainStatusSuggested = "suggested"
 	toolchainStatusTicket    = "ticket"
+	toolchainStatusBinary    = "binary"
 	toolchainStatusNone      = "none"
 
-	// goVersionSourceTicket, goVersionSourceMetadata and goVersionSourceGoMod
-	// are the three sources of the decision's go_version fact, narrowest
-	// first. The typed caller value and the bench metadata share one source
-	// name because both are supplied outside the snapshot.
+	// goVersionSourceBinary, goVersionSourceTicket, goVersionSourceMetadata
+	// and goVersionSourceGoMod are the sources of the decision's go_version
+	// fact, narrowest first. A distribution binary is a measurement and
+	// outranks every declaration; the typed caller value and the bench
+	// metadata share one source name because both are supplied outside the
+	// snapshot.
+	goVersionSourceBinary   = "binary"
 	goVersionSourceTicket   = "ticket"
 	goVersionSourceMetadata = "metadata"
 	goVersionSourceGoMod    = "go.mod"
@@ -53,10 +57,15 @@ type toolchainFact struct {
 	minimum   string
 	directive string
 	// ticket is the normalized exact release (1.N.P) admitted from the typed
-	// caller value or from the ticket text. It is the measured product release
-	// and outranks both directives; empty when no single release was stated or
-	// when the stated release is below the enforced language minimum.
+	// caller value, from the ticket text, or from a measured distribution
+	// binary. It is the measured product release and outranks both
+	// directives; empty when no single release was stated or when the stated
+	// release is below the enforced language minimum.
 	ticket string
+	// binary marks a release measured from the distribution's Go binary.
+	// The release is exact like a ticket fact, but the status names the
+	// measurement instead of the declaration.
+	binary bool
 	// ticketRejected marks a stated release below the enforced language
 	// minimum: the limitation names the inconsistency and the directives stay
 	// the only version evidence.
@@ -71,34 +80,67 @@ type toolchainFact struct {
 // trusts a cached ModuleGraph and never invokes a toolchain or the host go
 // command.
 func measureToolchain(repo, ticket string) toolchainFact {
+	return measureToolchainSource(repo, ticket, "")
+}
+
+// measureToolchainSource measures the go.mod directives with the exact
+// release and its source. The binary source makes the fact report the
+// distribution measurement instead of a declared ticket release.
+func measureToolchainSource(repo, release, source string) toolchainFact {
+	fact := newToolchainFact("", "", release)
+	if source == goVersionSourceBinary {
+		fact = newBinaryToolchainFact("", release)
+	}
 	repo = strings.TrimSpace(repo)
 	if repo == "" {
-		return newToolchainFact("", "", ticket)
+		return fact
 	}
 	_, full, err := snapshotPath(repo, "go.mod")
 	if err != nil {
-		return newToolchainFact("", "", ticket)
+		return fact
 	}
 	b, err := os.ReadFile(full)
 	if err != nil {
-		return newToolchainFact("", "", ticket)
+		return fact
 	}
 	graph, err := parseGoModFile(b)
 	if err != nil {
-		return newToolchainFact("", "", ticket)
+		return fact
 	}
-	return newToolchainFact(graph.GoVersion, graph.Toolchain, ticket)
+	if source == goVersionSourceBinary {
+		return newBinaryToolchainFact(graph.GoVersion, release)
+	}
+	return newToolchainFact(graph.GoVersion, graph.Toolchain, release)
 }
 
 // toolchainFactFromGraph builds the same fact from a module graph loaded for
 // this run. Policy decisions that cannot read the snapshot use it; the
-// synthesized claims re-measure through measureToolchain, so a stale graph
-// field can never verify a claim by itself.
-func toolchainFactFromGraph(graph *ModuleGraph, ticket string) toolchainFact {
-	if graph == nil {
-		return newToolchainFact("", "", ticket)
+// synthesized claims re-measure through measureToolchainSource, so a stale
+// graph field can never verify a claim by itself.
+func toolchainFactFromGraph(graph *ModuleGraph, release, source string) toolchainFact {
+	minimum, directive := "", ""
+	if graph != nil {
+		minimum, directive = graph.GoVersion, graph.Toolchain
 	}
-	return newToolchainFact(graph.GoVersion, graph.Toolchain, ticket)
+	if source == goVersionSourceBinary {
+		return newBinaryToolchainFact(minimum, release)
+	}
+	return newToolchainFact(minimum, directive, release)
+}
+
+// envToolchainFact is the fact every runtime measurement of the snapshot
+// reads: the go.mod directives plus the admitted release and source, with the
+// distribution scan's limitation line appended when one exists.
+func envToolchainFact(env Env) toolchainFact {
+	fact := measureToolchainSource(env.Repo, env.GoVersion, env.GoVersionSource)
+	if limitation := strings.TrimSpace(env.ToolchainLimitation); limitation != "" {
+		if fact.limitation == "" {
+			fact.limitation = limitation
+		} else {
+			fact.limitation += "; " + limitation
+		}
+	}
+	return fact
 }
 
 // newToolchainFact classifies the two directives and the ticket release. The
@@ -157,6 +199,22 @@ func newToolchainFact(minimum, directive, ticket string) toolchainFact {
 	return fact
 }
 
+// newBinaryToolchainFact builds the fact a measured distribution binary
+// supplies. The release is exact like a ticket release, but the status names
+// the measurement and the header has no directive field. A release below the
+// go directive's minimum cannot have built the product and yields no binary
+// fact; the resolver excludes it before this constructor runs.
+func newBinaryToolchainFact(minimum, release string) toolchainFact {
+	fact := newToolchainFact(minimum, "", release)
+	if fact.ticket == "" {
+		return fact
+	}
+	fact.binary = true
+	fact.toolchainStatus = toolchainStatusBinary
+	fact.limitation = ""
+	return fact
+}
+
 // executeToolchain renders the canonical toolchain measurement. The tool takes
 // no arguments: any argument could turn a snapshot fact into a model-chosen
 // claim.
@@ -164,20 +222,25 @@ func executeToolchain(env Env, args map[string]any) (string, error) {
 	if len(args) != 0 {
 		return "", fmt.Errorf("toolchain: no arguments are accepted")
 	}
-	return toolchainFactText(measureToolchain(env.Repo, env.GoVersion)), nil
+	return toolchainFactText(envToolchainFact(env)), nil
 }
 
 // toolchainFactText is the canonical observation text: one header line with
 // the directives, the status and the enforced/suggested/ticket classification,
-// then exactly one limitation line when the measurement is not an exact build
-// fact. A ticket-sourced fact replaces the directive field with the literal
-// ticket and names the measured release as go=<1.N.P>.
+// then at most one limitation line when the measurement is not an exact build
+// fact. A binary-sourced fact names the measurement; a ticket-sourced fact
+// names the literal ticket. Both replace the directive field with their
+// source and name the measured release as go=<1.N.P>.
 func toolchainFactText(fact toolchainFact) string {
 	var b strings.Builder
-	if fact.ticket != "" {
+	switch {
+	case fact.binary:
+		fmt.Fprintf(&b, "toolchain minimum=%s toolchain=binary go=%s status=%s toolchain_status=%s",
+			fact.minimum, fact.ticket, fact.status, fact.toolchainStatus)
+	case fact.ticket != "":
 		fmt.Fprintf(&b, "toolchain minimum=%s toolchain=ticket go=%s status=%s toolchain_status=%s",
 			fact.minimum, fact.ticket, fact.status, fact.toolchainStatus)
-	} else {
+	default:
 		fmt.Fprintf(&b, "toolchain minimum=%s toolchain=%s status=%s toolchain_status=%s",
 			fact.minimum, fact.directive, fact.status, fact.toolchainStatus)
 	}
@@ -532,7 +595,10 @@ func stdlibNotAffectedLimitation(p AffectedPackage, fact toolchainFact) string {
 // measured pin unless the ticket states it.
 func stdlibVersionNote(fact toolchainFact, status VersionStatus) string {
 	source := "toolchain=" + fact.directive
-	if fact.ticket != "" {
+	switch {
+	case fact.binary:
+		source = "toolchain=binary go=" + fact.ticket
+	case fact.ticket != "":
 		source = "toolchain=ticket go=" + fact.ticket
 	}
 	return fmt.Sprintf("%s minimum=%s status=%s toolchain_status=%s version_status=%s",

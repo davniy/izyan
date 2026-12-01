@@ -30,6 +30,17 @@ func e11VendoredGraph() *ModuleGraph {
 	return &ModuleGraph{MainPath: "example.com/product", Source: "vendor", Vendored: true}
 }
 
+// runAbsentClosure runs closure (a) without an observation store: the
+// authored verified claims already carry the facts.
+func runAbsentClosure(env Env, adv *Advisory, answer *verifiedAnswer) {
+	applyAbsentModulesClosure(context.Background(), env, adv, nil, answer)
+}
+
+// runFixedClosure runs closure (b) without an observation store.
+func runFixedClosure(env Env, adv *Advisory, answer *verifiedAnswer) {
+	applyFixedCodeClosure(context.Background(), env, adv, nil, answer)
+}
+
 func e11UnmeasuredGovulncheck(check CheckKind, reason string) Claim {
 	return claimOn("g1", RoleDecisive, StatusUnverified, check, "", "CVE-2026-33997").
 		withReason(reason)
@@ -75,6 +86,8 @@ func TestGovulncheckUnmeasuredClassification(t *testing.T) {
 		"no cited observation supports this check",
 		`unknown govulncheck check "govulncheck_unreachable"`,
 		"",
+		"govulncheck status=ok db=https://vuln.go.dev tool=v1.9.0 go=go1.26.1 patterns=./... modules=3",
+		"govulncheck status=ok",
 		"govulncheck found no symbol-level finding for CVE-2026-33997 (level=none)",
 		"something else entirely",
 	}
@@ -276,7 +289,7 @@ func TestApplyAbsentModulesClosure(t *testing.T) {
 		e12AbsentModule("example.com/beta/vuln"),
 		e12AllGoAbsence("example.com/beta/vuln"),
 	})
-	applyAbsentModulesClosure(context.Background(), env, adv, &answer)
+	runAbsentClosure(env, adv, &answer)
 	if answer.Category != CategoryCodeNotPresent || !answer.Policy.Accepted {
 		t.Fatalf("closure did not fire: %s %+v", answer.Category, answer.Policy)
 	}
@@ -301,12 +314,20 @@ func TestApplyAbsentModulesClosure(t *testing.T) {
 	stdlibAdv := &Advisory{
 		SchemaVersion: AdvisorySchemaVersion,
 		ID:            "CVE-2026-0002",
-		Affected: []AffectedPackage{{
-			Ecosystem: "Go",
-			Package:   stdlibPackage,
-			Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.22.0"}},
-			Symbols:   []string{"LookupCNAME"},
-		}},
+		Affected: []AffectedPackage{
+			{
+				Ecosystem: "Go",
+				Package:   stdlibPackage,
+				Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.22.0"}},
+				Symbols:   []string{"LookupCNAME"},
+			},
+			{
+				Ecosystem:   "Go",
+				Package:     "example.com/absent/vuln",
+				Intervals:   []VersionInterval{{Introduced: "0", Fixed: "2.0.0"}},
+				ImportPaths: []string{"example.com/absent/vuln/pkg"},
+			},
+		},
 	}
 	stdlibGraph := e12Graph()
 	stdlibGraph.GoVersion = "1.26.7"
@@ -315,14 +336,47 @@ func TestApplyAbsentModulesClosure(t *testing.T) {
 	stdlib.VersionStatus = VersionNotAffected
 	symbol := claimOn("sym", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeFirstParty, "LookupCNAME")
 	incomplete := e12AbsentAnswer([]Claim{stdlib})
-	applyAbsentModulesClosure(context.Background(), Env{Advisory: stdlibAdv, Graph: stdlibGraph}, stdlibAdv, &incomplete)
+	runAbsentClosure(Env{Advisory: stdlibAdv, Graph: stdlibGraph}, stdlibAdv, &incomplete)
 	if incomplete.Policy.Closed != "" {
 		t.Fatalf("a stdlib version alone closed the case: %+v", incomplete.Policy)
 	}
-	stdlibAnswer := e12AbsentAnswer([]Claim{stdlib, symbol})
-	applyAbsentModulesClosure(context.Background(), Env{Advisory: stdlibAdv, Graph: stdlibGraph}, stdlibAdv, &stdlibAnswer)
+	if gap := closureGapFor(incomplete.Policy, "absent_modules"); !strings.Contains(gap, "symbol_absent LookupCNAME") {
+		t.Fatalf("closure gap = %q, want the unmeasured stdlib symbol", gap)
+	}
+	moduleMissing := e12AbsentAnswer([]Claim{stdlib, symbol})
+	runAbsentClosure(Env{Advisory: stdlibAdv, Graph: stdlibGraph}, stdlibAdv, &moduleMissing)
+	if gap := closureGapFor(moduleMissing.Policy, "absent_modules"); !strings.Contains(gap, "absence example.com/absent/vuln/pkg") {
+		t.Fatalf("closure gap = %q, want the unmeasured module path", gap)
+	}
+	stdlibAnswer := e12AbsentAnswer([]Claim{
+		stdlib, symbol,
+		e12AbsentModule("example.com/absent/vuln"),
+		e12AllGoAbsence("example.com/absent/vuln/pkg"),
+	})
+	runAbsentClosure(Env{Advisory: stdlibAdv, Graph: stdlibGraph}, stdlibAdv, &stdlibAnswer)
 	if stdlibAnswer.Category != CategoryCodeNotPresent || !stdlibAnswer.Policy.Accepted {
 		t.Fatalf("stdlib closure did not fire: %s %+v", stdlibAnswer.Category, stdlibAnswer.Policy)
+	}
+
+	// A stdlib-only advisory is the release closure's case, not a module
+	// absence: closure (a) names that in its gap and fires nothing.
+	stdlibOnly := &Advisory{
+		SchemaVersion: AdvisorySchemaVersion,
+		ID:            "CVE-2026-0003",
+		Affected: []AffectedPackage{{
+			Ecosystem: "Go",
+			Package:   stdlibPackage,
+			Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.22.0"}},
+			Symbols:   []string{"LookupCNAME"},
+		}},
+	}
+	onlyAnswer := e12AbsentAnswer([]Claim{stdlib, symbol})
+	runAbsentClosure(Env{Advisory: stdlibOnly, Graph: stdlibGraph}, stdlibOnly, &onlyAnswer)
+	if onlyAnswer.Policy.Closed != "" {
+		t.Fatalf("stdlib-only advisory closed through the absent-module closure: %+v", onlyAnswer.Policy)
+	}
+	if gap := closureGapFor(onlyAnswer.Policy, "absent_modules"); !strings.Contains(gap, "no non-stdlib advisory entry") {
+		t.Fatalf("closure gap = %q, want the stdlib-only diagnostic", gap)
 	}
 }
 
@@ -340,12 +394,15 @@ func TestApplyAbsentModulesClosurePresentEntry(t *testing.T) {
 		e12AllGoAbsence("example.com/beta/vuln"),
 	})
 	before := answer.Policy
-	applyAbsentModulesClosure(context.Background(), env, adv, &answer)
+	runAbsentClosure(env, adv, &answer)
 	if answer.Category != CategoryUncertain || answer.Policy.Accepted || answer.Policy.Closed != "" {
 		t.Fatalf("present entry did not keep the closure off: %s %+v", answer.Category, answer.Policy)
 	}
 	if len(answer.Policy.Reasons) != len(before.Reasons) {
 		t.Fatalf("rejected answer policy changed: %+v", answer.Policy)
+	}
+	if gap := closureGapFor(answer.Policy, "absent_modules"); !strings.Contains(gap, "module present") {
+		t.Fatalf("closure gap = %q, want the present module named", gap)
 	}
 }
 
@@ -364,12 +421,12 @@ func TestApplyAbsentModulesClosureReachableTrace(t *testing.T) {
 		e12AllGoAbsence("example.com/beta/vuln"),
 		reachable,
 	})
-	applyAbsentModulesClosure(context.Background(), env, adv, &answer)
+	runAbsentClosure(env, adv, &answer)
 	if answer.Category != CategoryUncertain || answer.Policy.Closed != "" {
 		t.Fatalf("reachable trace did not keep closure (a) off: %s %+v", answer.Category, answer.Policy)
 	}
 	// Closure (b) has no present entry to close, so it stays off too.
-	applyFixedCodeClosure(context.Background(), env, adv, &answer)
+	runFixedClosure(env, adv, &answer)
 	if answer.Category != CategoryUncertain || answer.Policy.Closed != "" {
 		t.Fatalf("closure (b) fired with no present entry: %s %+v", answer.Category, answer.Policy)
 	}
@@ -397,6 +454,7 @@ func e12FixedAnswer(adv *Advisory, extra ...Claim) verifiedAnswer {
 	fixed := claimOn("f1", RoleDecisive, StatusVerified, CheckFixedCodePresent,
 		Scope(moduleScopePrefix+"example.com/vulnlib"), "example.com/vulnlib")
 	fixed.fixedCodeComplete = true
+	fixed.fixedCodeCompared, fixed.fixedCodeExpected = 1, 1
 	claims := []Claim{version, fixed}
 	claims = append(claims, extra...)
 	answer := e12AbsentAnswer(claims)
@@ -416,11 +474,11 @@ func TestApplyFixedCodeClosureSupersedesReachable(t *testing.T) {
 	reachable := Claim{ID: "g1", Role: RoleDecisive, Status: StatusVerified,
 		Check: CheckGovulncheckReachable, Subject: "CVE-2022-41717"}
 	answer := e12FixedAnswer(adv, reachable)
-	applyAbsentModulesClosure(context.Background(), env, adv, &answer)
+	runAbsentClosure(env, adv, &answer)
 	if answer.Policy.Closed != "" {
 		t.Fatalf("closure (a) fired for a present module: %+v", answer.Policy)
 	}
-	applyFixedCodeClosure(context.Background(), env, adv, &answer)
+	runFixedClosure(env, adv, &answer)
 	if answer.Category != CategoryCodeNotPresent || !answer.Policy.Accepted {
 		t.Fatalf("fixed-code closure did not fire: %s %+v", answer.Category, answer.Policy)
 	}
@@ -432,6 +490,9 @@ func TestApplyFixedCodeClosureSupersedesReachable(t *testing.T) {
 	}
 	if len(answer.Policy.Superseded) != 1 || !strings.HasPrefix(answer.Policy.Superseded[0], "govulncheck_reachable CVE-2022-41717") {
 		t.Fatalf("superseded = %v, want the reachable finding", answer.Policy.Superseded)
+	}
+	if len(answer.Policy.Closures) != 0 {
+		t.Fatalf("closures = %+v, want none after a closure fired", answer.Policy.Closures)
 	}
 }
 
@@ -447,7 +508,7 @@ func TestApplyFixedCodeClosureNeedsPresentVersion(t *testing.T) {
 			answer.Claims[i].Reason = "module example.com/vulnlib is v1.2.0; want v1.1.0"
 		}
 	}
-	applyFixedCodeClosure(context.Background(), env, adv, &answer)
+	runFixedClosure(env, adv, &answer)
 	if answer.Category != CategoryUncertain || answer.Policy.Closed != "" {
 		t.Fatalf("unverified version did not keep the closure off: %s %+v", answer.Category, answer.Policy)
 	}
@@ -465,7 +526,7 @@ func TestClosuresRefutedDecisive(t *testing.T) {
 		e12AbsentModule("example.com/beta/vuln"),
 		e12AllGoAbsence("example.com/beta/vuln"),
 	})
-	applyAbsentModulesClosure(context.Background(), env, adv, &answer)
+	runAbsentClosure(env, adv, &answer)
 	if answer.Category != CategoryUncertain || answer.Policy.Closed != "" {
 		t.Fatalf("refuted claim did not keep closure (a) off: %s %+v", answer.Category, answer.Policy)
 	}
@@ -473,7 +534,7 @@ func TestClosuresRefutedDecisive(t *testing.T) {
 	fixedAdv := e12FixedAdvisory()
 	fixedEnv := e12FixedEnv(fixedAdv)
 	fixedAnswer := e12FixedAnswer(fixedAdv, refuted)
-	applyFixedCodeClosure(context.Background(), fixedEnv, fixedAdv, &fixedAnswer)
+	runFixedClosure(fixedEnv, fixedAdv, &fixedAnswer)
 	if fixedAnswer.Category != CategoryUncertain || fixedAnswer.Policy.Closed != "" {
 		t.Fatalf("refuted claim did not keep closure (b) off: %s %+v", fixedAnswer.Category, fixedAnswer.Policy)
 	}
@@ -492,7 +553,7 @@ func TestClosuresNonToolLimitUnverified(t *testing.T) {
 		e12AllGoAbsence("example.com/beta/vuln"),
 		failed,
 	})
-	applyAbsentModulesClosure(context.Background(), env, adv, &answer)
+	runAbsentClosure(env, adv, &answer)
 	if answer.Category != CategoryUncertain || answer.Policy.Closed != "" {
 		t.Fatalf("non-tool-limit UNVERIFIED claim did not keep the closure off: %s %+v", answer.Category, answer.Policy)
 	}
@@ -500,40 +561,73 @@ func TestClosuresNonToolLimitUnverified(t *testing.T) {
 
 // Review fixture: two advisory packages with one compared closes nothing.
 func TestApplyFixedCodeClosurePartialComparison(t *testing.T) {
-	adv := e12FixedAdvisory("example.com/vulnlib/a", "example.com/vulnlib/b")
+	adv := e12FixedAdvisory("example.com/vulnlib/a", "example.com/vulnlib/b", "example.com/vulnlib/c")
 	env := e12FixedEnv(adv)
 	answer := e12FixedAnswer(adv)
 	for i := range answer.Claims {
 		if answer.Claims[i].Check == CheckFixedCodePresent {
 			answer.Claims[i].fixedCodeComplete = false
+			answer.Claims[i].fixedCodeCompared, answer.Claims[i].fixedCodeExpected = 1, 3
 		}
 	}
-	applyFixedCodeClosure(context.Background(), env, adv, &answer)
+	runFixedClosure(env, adv, &answer)
 	if answer.Category != CategoryUncertain || answer.Policy.Closed != "" {
 		t.Fatalf("partial comparison closed the case: %s %+v", answer.Category, answer.Policy)
 	}
+	if gap := closureGapFor(answer.Policy, "fixed_code"); !strings.Contains(gap, "advisory paths compared 1 of 3") {
+		t.Fatalf("closure gap = %q, want the compared-path count", gap)
+	}
 }
 
-func TestFixCheckCoversAdvisoryPaths(t *testing.T) {
+// A verified reachable trace beside an incomplete fixed comparison names the
+// combination as the closure gap.
+func TestFixedCodeClosureGapReachableWithoutCompleteProof(t *testing.T) {
+	adv := e12FixedAdvisory("example.com/vulnlib/a", "example.com/vulnlib/b")
+	env := e12FixedEnv(adv)
+	reachable := Claim{ID: "g1", Role: RoleDecisive, Status: StatusVerified,
+		Check: CheckGovulncheckReachable, Subject: "CVE-2022-41717"}
+	answer := e12FixedAnswer(adv, reachable)
+	for i := range answer.Claims {
+		if answer.Claims[i].Check == CheckFixedCodePresent {
+			answer.Claims[i].fixedCodeComplete = false
+			answer.Claims[i].fixedCodeCompared, answer.Claims[i].fixedCodeExpected = 1, 2
+		}
+	}
+	runFixedClosure(env, adv, &answer)
+	if gap := closureGapFor(answer.Policy, "fixed_code"); gap != "verified govulncheck_reachable without complete fixed-code proof" {
+		t.Fatalf("closure gap = %q, want the reachable-without-proof diagnostic", gap)
+	}
+}
+
+func TestFixCheckCoverage(t *testing.T) {
 	adv := e12FixedAdvisory("example.com/vulnlib/a", "example.com/vulnlib/b")
 	graph := e12Graph(Module{Path: "example.com/vulnlib", Version: "v1.1.0"})
 	one := fixCheckResult{
 		module: "example.com/vulnlib", status: fixCheckIdentical,
 		symbols: []fixCheckSymbolResult{{symbol: "example.com/vulnlib/a", status: fixCheckIdentical}},
 	}
-	if fixCheckCoversAdvisoryPaths(adv, graph, "example.com/vulnlib", one) {
-		t.Fatal("one of two advisory packages counted as complete")
+	if compared, expected := fixCheckCoverage(adv, graph, "example.com/vulnlib", one); compared != 1 || expected != 2 {
+		t.Fatalf("coverage = %d of %d, want 1 of 2", compared, expected)
 	}
 	both := one
 	both.symbols = append(both.symbols,
 		fixCheckSymbolResult{symbol: "example.com/vulnlib/b", status: fixCheckIdentical})
-	if !fixCheckCoversAdvisoryPaths(adv, graph, "example.com/vulnlib", both) {
-		t.Fatal("both identical advisory packages did not count as complete")
+	if compared, expected := fixCheckCoverage(adv, graph, "example.com/vulnlib", both); compared != 2 || expected != 2 {
+		t.Fatalf("coverage = %d of %d, want 2 of 2", compared, expected)
 	}
 	unknown := fixCheckResult{module: "example.com/vulnlib", status: fixCheckUnknown}
-	if fixCheckCoversAdvisoryPaths(adv, graph, "example.com/vulnlib", unknown) {
-		t.Fatal("an unknown comparison counted as complete")
+	if compared, expected := fixCheckCoverage(adv, graph, "example.com/vulnlib", unknown); compared != 0 || expected != 0 {
+		t.Fatalf("unknown coverage = %d of %d, want 0 of 0", compared, expected)
 	}
+}
+
+func closureGapFor(policy PolicyResult, name string) string {
+	for _, note := range policy.Closures {
+		if note.Name == name {
+			return note.Gap
+		}
+	}
+	return ""
 }
 
 // Review fixture: a verified generated_code positive keeps closure (b) off.
@@ -542,7 +636,7 @@ func TestApplyFixedCodeClosureGeneratedPositive(t *testing.T) {
 	env := e12FixedEnv(adv)
 	generated := claimOn("gen", RoleDecisive, StatusVerified, CheckGeneratedCode, "", "example.com/generator")
 	answer := e12FixedAnswer(adv, generated)
-	applyFixedCodeClosure(context.Background(), env, adv, &answer)
+	runFixedClosure(env, adv, &answer)
 	if answer.Category != CategoryUncertain || answer.Policy.Closed != "" {
 		t.Fatalf("generated_code positive did not keep the closure off: %s %+v", answer.Category, answer.Policy)
 	}
@@ -564,7 +658,7 @@ func TestApplyFixedCodeClosureNeedsEveryPresentEntry(t *testing.T) {
 		e12AbsentModule("example.com/beta/vuln"),
 		e12AllGoAbsence("example.com/beta/vuln"),
 	})
-	applyFixedCodeClosure(context.Background(), env, adv, &answer)
+	runFixedClosure(env, adv, &answer)
 	if answer.Category != CategoryUncertain || answer.Policy.Closed != "" {
 		t.Fatalf("closure (b) fired without covering the present entry: %s %+v", answer.Category, answer.Policy)
 	}
@@ -587,8 +681,293 @@ func TestApplyFixedCodeClosureAbsentEntryGap(t *testing.T) {
 		ImportPaths: []string{"example.com/other/vuln/pkg"},
 	})
 	answer := e12FixedAnswer(&two)
-	applyFixedCodeClosure(context.Background(), env, &two, &answer)
+	runFixedClosure(env, &two, &answer)
 	if answer.Category != CategoryUncertain || answer.Policy.Closed != "" {
 		t.Fatalf("uncovered second entry closed the case: %s %+v", answer.Category, answer.Policy)
+	}
+}
+
+// 278647 shape: a vendored snapshot where the model never claimed the absent
+// modules, so closure (a) measures the module and path facts itself, verifies
+// them, and publishes the runtime claims with their runtime observations.
+func TestAbsentModulesClosureSynthesizesFacts(t *testing.T) {
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", "module example.com/product\n\ngo 1.22\n\nrequire example.com/other v1.0.0\n")
+	writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+	writeLeanTriageFile(t, repo, "vendor/modules.txt", "# example.com/other v1.0.0\n## explicit; go 1.22\n")
+	graph, err := LoadModuleGraph(repo)
+	if err != nil {
+		t.Fatalf("LoadModuleGraph: %v", err)
+	}
+	if !graph.Vendored {
+		t.Fatal("the fixture snapshot is not vendored")
+	}
+	adv := e12AbsentModulesAdvisory()
+	env := Env{Repo: repo, Sources: &ModuleSources{}, Advisory: adv, Graph: graph}
+	unmeasured := []Claim{
+		{ID: "g1", Role: RoleDecisive, Status: StatusUnverified, Check: CheckGovulncheckReachable,
+			Subject: "CVE-2026-39882", Reason: "govulncheck did not scan: ./providers/..."},
+		{ID: "g2", Role: RoleDecisive, Status: StatusUnverified, Check: CheckGovulncheckUnreachable,
+			Subject: "CVE-2026-39882", Reason: "module not loaded or not affected per govulncheck"},
+		{ID: "g3", Role: RoleDecisive, Status: StatusUnverified, Check: CheckGovulncheckUnreachable,
+			Subject: "CVE-2026-39882", Reason: "govulncheck status=failed reason=no scan"},
+	}
+	answer := e12AbsentAnswer(unmeasured)
+	answer.Category = CategoryCodeNotReachable
+	answer.Policy.Unmeasured = []string{"govulncheck_reachable CVE-2026-39882: govulncheck did not scan: ./providers/..."}
+	obs := map[string]Observation{}
+	applyAbsentModulesClosure(context.Background(), env, adv, obs, &answer)
+	if answer.Category != CategoryCodeNotPresent || answer.Policy.Closed != "absent_modules" {
+		t.Fatalf("synthesized closure did not fire: %s %+v", answer.Category, answer.Policy)
+	}
+	if !answer.Policy.Accepted || answer.Category.Verdict() != VerdictNotAffected {
+		t.Fatalf("closure policy = %+v, want an accepted NOT_AFFECTED decision", answer.Policy)
+	}
+	if len(answer.Policy.Unmeasured) != 1 {
+		t.Fatalf("unmeasured = %v, want the model's tool-limit record preserved", answer.Policy.Unmeasured)
+	}
+	modules, absences, runtimeClaims := 0, 0, 0
+	for _, c := range answer.Claims {
+		if strings.HasPrefix(c.ID, "rt-c") {
+			runtimeClaims++
+		}
+		if c.Status == StatusVerified && c.Check == CheckModuleVersion &&
+			strings.EqualFold(strings.TrimSpace(c.Want), "absent") {
+			modules++
+		}
+		if c.Status == StatusVerified && c.Check == CheckAbsence && c.Scope == ScopeAllGo {
+			absences++
+		}
+	}
+	if modules < 2 || absences < 2 || runtimeClaims < 4 {
+		t.Fatalf("synthesized claims: modules=%d absences=%d runtime=%d; want both modules, both paths and their ids", modules, absences, runtimeClaims)
+	}
+	if len(answer.RuntimeObservations) == 0 {
+		t.Fatal("runtime observations are not published with the synthesized claims")
+	}
+	for _, c := range answer.Claims {
+		if strings.HasPrefix(c.ID, "rt-c") && len(c.Observations) == 0 {
+			t.Fatalf("synthesized claim %s carries no observation", c.ID)
+		}
+	}
+}
+
+// E11.4: on an unvendored checkout the closure's all_go absence covers the
+// checkout alone, so it cannot waive an unmeasured govulncheck claim. The
+// same module and path absences stand on their own without that claim.
+func TestAbsentModulesClosureUnvendoredUnmeasuredGap(t *testing.T) {
+	adv := e11Advisory()
+	graph := &ModuleGraph{MainPath: "example.com/product", Source: "gomod"}
+	answer := e12AbsentAnswer([]Claim{
+		e12AbsentModule("example.com/vulnlib"),
+		e11AllGoAgentAbsence(),
+		e11UnmeasuredGovulncheck(CheckGovulncheckUnreachable, "govulncheck did not scan: ./providers/..."),
+	})
+	answer.Category = CategoryCodeNotReachable
+	runAbsentClosure(Env{Advisory: adv, Graph: graph}, adv, &answer)
+	// An unaccepted, unclosed answer publishes UNKNOWN in the decision.
+	if answer.Policy.Accepted || answer.Policy.Closed != "" {
+		t.Fatalf("unvendored checkout published a decision over the unmeasured scan: %s %+v", answer.Category, answer.Policy)
+	}
+	want := "unvendored checkout: the checkout-only absence cannot waive the unmeasured govulncheck claim " +
+		"govulncheck_unreachable CVE-2026-33997: govulncheck did not scan: ./providers/..."
+	if gap := closureGapFor(answer.Policy, "absent_modules"); gap != want {
+		t.Fatalf("closure gap = %q, want %q", gap, want)
+	}
+
+	clean := e12AbsentAnswer([]Claim{
+		e12AbsentModule("example.com/vulnlib"),
+		e11AllGoAgentAbsence(),
+	})
+	clean.Category = CategoryCodeNotReachable
+	runAbsentClosure(Env{Advisory: adv, Graph: graph}, adv, &clean)
+	if clean.Category != CategoryCodeNotPresent || clean.Policy.Closed != "absent_modules" ||
+		!clean.Policy.Accepted || clean.Category.Verdict() != VerdictNotAffected {
+		t.Fatalf("module and path absences did not close without an unmeasured claim: %s %+v", clean.Category, clean.Policy)
+	}
+}
+
+const k8sNetModule = "golang.org/x/net"
+
+// k8sFixRepo is the VEX kubernetes 6d4b94f shape: a vendored snapshot with
+// the installed x/net pseudo-version inside the advisory's affected range and
+// a byte-identical fixed release materialized beside it.
+func k8sFixRepo(t *testing.T) (string, *ModuleSources) {
+	t.Helper()
+	const installed = "v0.3.1-0.20221206200815-1e63c2f08a10"
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", "module k8s.io/kubernetes\n\ngo 1.19\n")
+	writeLeanTriageFile(t, repo, "main.go", "package main\n\nfunc main() {}\n")
+	writeLeanTriageFile(t, repo, "vendor/modules.txt",
+		"# "+k8sNetModule+" "+installed+"\n## explicit; go 1.17\n"+k8sNetModule+"/http2\n")
+	writeLeanTriageFile(t, repo, "vendor/"+k8sNetModule+"/http2/http2.go", "package http2\n\nfunc ServeConn() {}\n")
+	installedDir := t.TempDir()
+	fixedDir := t.TempDir()
+	for _, dir := range []string{installedDir, fixedDir} {
+		writeLeanTriageFile(t, dir, "http2/http2.go", "package http2\n\nfunc ServeConn() {}\n")
+	}
+	sources := &ModuleSources{
+		Dirs:          map[string]string{k8sNetModule: installedDir},
+		Versions:      map[string]string{k8sNetModule: installed},
+		FixedDirs:     map[string]string{k8sNetModule: fixedDir},
+		FixedVersions: map[string]string{k8sNetModule: "v0.4.0"},
+	}
+	return repo, sources
+}
+
+// k8sFixAdvisory is the merged GO-2022-1144 / GHSA-xrjj-mj9h-534m shape: the
+// stdlib entry plus the x/net module entry plus the GHSA package entry.
+func k8sFixAdvisory() *Advisory {
+	return &Advisory{
+		SchemaVersion: AdvisorySchemaVersion,
+		ID:            "CVE-2022-41717",
+		Summary:       "excessive memory growth in net/http and x/net/http2",
+		Affected: []AffectedPackage{
+			{
+				Ecosystem:   "Go",
+				Package:     stdlibPackage,
+				Intervals:   []VersionInterval{{Introduced: "0", Fixed: "1.18.9"}, {Introduced: "1.19.0-0", Fixed: "1.19.4"}},
+				ImportPaths: []string{"net/http"},
+				Symbols:     []string{"ListenAndServe", "Server.Serve"},
+			},
+			{
+				Ecosystem:   "Go",
+				Package:     k8sNetModule,
+				Intervals:   []VersionInterval{{Introduced: "0", Fixed: "0.4.0"}},
+				ImportPaths: []string{k8sNetModule + "/http2"},
+				Symbols:     []string{"Server.ServeConn"},
+			},
+			{
+				Ecosystem: "Go",
+				Package:   k8sNetModule + "/http2",
+				Intervals: []VersionInterval{{Introduced: "0", Fixed: "0.4.0"}},
+			},
+		},
+	}
+}
+
+func k8sFixClaims() []Claim {
+	version := Claim{
+		ID: "m1", Role: RoleDecisive, Status: StatusVerified,
+		Check: CheckModuleVersion, Subject: k8sNetModule,
+		Want: "v0.3.1-0.20221206200815-1e63c2f08a10", VersionStatus: VersionAffected,
+		Entry: noAdvisoryEntry, entryOwners: []int{1, 2},
+	}
+	fixed := Claim{
+		ID: "f1", Role: RoleDecisive, Status: StatusVerified,
+		Check: CheckFixedCodePresent, Subject: k8sNetModule,
+		Scope: Scope(moduleScopePrefix + k8sNetModule),
+		Entry: noAdvisoryEntry, entryOwners: []int{1, 2}, coverageModule: k8sNetModule,
+		fixedCodeComplete: true, fixedCodeCompared: 1, fixedCodeExpected: 1,
+	}
+	reachable1 := Claim{ID: "g1", Role: RoleDecisive, Status: StatusVerified,
+		Check: CheckGovulncheckReachable, Subject: "GO-2022-1144"}
+	reachable2 := Claim{ID: "g2", Role: RoleDecisive, Status: StatusVerified,
+		Check: CheckGovulncheckReachable, Subject: "GHSA-xrjj-mj9h-534m"}
+	return []Claim{version, fixed, reachable1, reachable2}
+}
+
+func k8sFixEnv(t *testing.T, goVersion string) Env {
+	t.Helper()
+	repo, sources := k8sFixRepo(t)
+	graph, err := LoadModuleGraph(repo)
+	if err != nil {
+		t.Fatalf("LoadModuleGraph: %v", err)
+	}
+	return Env{Repo: repo, Sources: sources, Advisory: k8sFixAdvisory(), Graph: graph, GoVersion: goVersion}
+}
+
+// The measured k8s shape: with only the go directive (go 1.19) the stdlib
+// entry cannot be proven outside the affected ranges, so the fixed-code
+// closure legitimately stays off and names that gap.
+func TestFixedCodeClosureK8sStdlibBlocks(t *testing.T) {
+	env := k8sFixEnv(t, "")
+	adv := env.Advisory
+	answer := e12AbsentAnswer(k8sFixClaims())
+	obs := map[string]Observation{}
+	applyAbsentModulesClosure(context.Background(), env, adv, obs, &answer)
+	applyFixedCodeClosure(context.Background(), env, adv, obs, &answer)
+	if answer.Policy.Closed != "" || answer.Category != CategoryUncertain {
+		t.Fatalf("a go 1.19 snapshot closed through fixed code: %s %+v", answer.Category, answer.Policy)
+	}
+	gap := closureGapFor(answer.Policy, "fixed_code")
+	if !strings.Contains(gap, "entry 0 (stdlib)") || !strings.Contains(gap, "not proven outside the advisory's affected ranges") {
+		t.Fatalf("closure gap = %q, want the stdlib toolchain blocker", gap)
+	}
+}
+
+// The same vendored snapshot with a measured fixed toolchain: the stdlib
+// proof is synthesized, the model's fixed/version facts carry x/net, and the
+// closure publishes NOT_AFFECTED while superseding both reachable findings.
+func TestFixedCodeClosureK8sMeasuredToolchain(t *testing.T) {
+	env := k8sFixEnv(t, "1.19.4")
+	adv := env.Advisory
+	answer := e12AbsentAnswer(k8sFixClaims())
+	obs := map[string]Observation{}
+	applyAbsentModulesClosure(context.Background(), env, adv, obs, &answer)
+	applyFixedCodeClosure(context.Background(), env, adv, obs, &answer)
+	if answer.Category != CategoryCodeNotPresent || answer.Policy.Closed != "fixed_code" {
+		t.Fatalf("fixed-code closure did not fire on the real shape: %s %+v", answer.Category, answer.Policy)
+	}
+	if len(answer.Policy.Basis) != 1 || answer.Policy.Basis[0] != "fixed_code_present+module_version" {
+		t.Fatalf("basis = %v", answer.Policy.Basis)
+	}
+	if len(answer.Policy.Superseded) != 2 {
+		t.Fatalf("superseded = %v, want both reachable findings", answer.Policy.Superseded)
+	}
+	if len(answer.Policy.Closures) != 0 {
+		t.Fatalf("closures = %+v, want none after the closure fired", answer.Policy.Closures)
+	}
+	stdlibClaims := 0
+	for _, c := range answer.Claims {
+		if strings.HasPrefix(c.ID, "rt-c") && c.Status == StatusVerified {
+			if c.Check == CheckModuleVersion && normalizeSubject(c.Subject) == stdlibPackage {
+				stdlibClaims++
+			}
+			if c.Check == CheckSymbolAbsent && c.Scope == ScopeFirstParty {
+				stdlibClaims++
+			}
+		}
+	}
+	if stdlibClaims < 3 {
+		t.Fatalf("runtime stdlib claims = %d, want the version and both symbol absences", stdlibClaims)
+	}
+	if len(answer.RuntimeObservations) == 0 {
+		t.Fatal("synthesized stdlib observations are not published")
+	}
+}
+
+// Without any model fixed/version claim the closure measures both facts,
+// including the per-path completeness annotation the real fixcheck provides.
+func TestFixedCodeClosureK8sSynthesizesFixcheck(t *testing.T) {
+	env := k8sFixEnv(t, "1.19.4")
+	adv := env.Advisory
+	claims := k8sFixClaims()
+	// Keep only the two reachable findings: the x/net version and fixed-code
+	// facts are synthesized by the runtime.
+	answer := e12AbsentAnswer([]Claim{claims[2], claims[3]})
+	obs := map[string]Observation{}
+	applyFixedCodeClosure(context.Background(), env, adv, obs, &answer)
+	if answer.Category != CategoryCodeNotPresent || answer.Policy.Closed != "fixed_code" {
+		t.Fatalf("synthesized fixcheck did not close: %s %+v", answer.Category, answer.Policy)
+	}
+	fixedSeen, versionSeen := false, false
+	for _, c := range answer.Claims {
+		if !strings.HasPrefix(c.ID, "rt-c") || c.Status != StatusVerified {
+			continue
+		}
+		if c.Check == CheckModuleVersion && strings.TrimSpace(c.Subject) == k8sNetModule {
+			versionSeen = true
+		}
+		if c.Check == CheckFixedCodePresent {
+			fixedSeen = true
+			if !c.fixedCodeComplete || c.fixedCodeCompared != 1 || c.fixedCodeExpected != 1 {
+				t.Fatalf("synthesized fixcheck coverage = %d of %d complete=%t, want 1 of 1",
+					c.fixedCodeCompared, c.fixedCodeExpected, c.fixedCodeComplete)
+			}
+		}
+	}
+	if !fixedSeen || !versionSeen {
+		t.Fatalf("synthesized claims: fixed=%t version=%t; want both measured", fixedSeen, versionSeen)
 	}
 }

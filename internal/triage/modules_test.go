@@ -51,6 +51,9 @@ require example.com/from-gomod v9.9.9
 	if graph.Source != "vendor" || !graph.Vendored {
 		t.Fatalf("source/vendored = %q/%v", graph.Source, graph.Vendored)
 	}
+	if graph.MainPath != "example.com/main" || graph.GoVersion != "1.22" {
+		t.Fatalf("main/go = %q/%q, want the root go.mod's module path and language version", graph.MainPath, graph.GoVersion)
+	}
 	if len(graph.Modules) != 5 {
 		t.Fatalf("modules = %+v, want 5 entries", graph.Modules)
 	}

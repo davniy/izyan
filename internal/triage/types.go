@@ -352,8 +352,12 @@ type Claim struct {
 	// comparison covered every advisory package/path the measured module
 	// provides, completely and byte-identically. A partial comparison still
 	// verifies the policy form but never carries the runtime closure.
+	// fixedCodeCompared and fixedCodeExpected are the covered and required
+	// path counts the closure's diagnostic names.
 	// Unexported and runtime-only.
 	fixedCodeComplete bool
+	fixedCodeCompared int
+	fixedCodeExpected int
 	// coverageModule records the module a fixed_code_present,
 	// release_code_matches or module-level govulncheck_unreachable claim
 	// measured; every advisory entry the module provides is covered by that
@@ -625,7 +629,12 @@ type Case struct {
 	// outranks the release the ticket states and the go.mod directives; an
 	// invalid value falls back to the ticket.
 	GoVersion string
-	OutDir    string
+	// Distribution is a Go binary, a directory, or a ZIP whose Go binaries
+	// measure the product's toolchain. A bound binary outranks every
+	// declaration. A path only, never a URL; empty means no distribution was
+	// supplied.
+	Distribution string
+	OutDir       string
 	// Name labels every log line of the run (the bench task id), so the lines
 	// of parallel cases stay distinguishable. Optional.
 	Name string
@@ -643,11 +652,20 @@ type CaseInfo struct {
 	MainModule  string   `json:"main_module,omitempty"`
 	Vendored    bool     `json:"vendored,omitempty"`
 	// GoVersion is the release the decision used for stdlib version facts,
-	// and GoVersionSource names where it came from: metadata (typed caller or
-	// bench metadata), ticket (stated verbatim in the ticket), or go.mod (the
+	// and GoVersionSource names where it came from: binary (measured from a
+	// supplied distribution binary), metadata (typed caller or bench
+	// metadata), ticket (stated verbatim in the ticket), or go.mod (the
 	// directives). Both are empty when no usable release or minimum exists.
 	GoVersion       string `json:"go_version,omitempty"`
 	GoVersionSource string `json:"go_version_source,omitempty"`
+	// GoVersionConflict records a declaration that named a different release
+	// than the bound binary ("binary=<v> <source>=<v>"). The binary wins; the
+	// conflict stays visible.
+	GoVersionConflict string `json:"go_version_conflict,omitempty"`
+	// Binaries is every Go binary the distribution walk found, with its
+	// binding, digest, and any exclusion reason. A record with an error
+	// contributed nothing to the fact.
+	Binaries []BinaryRecord `json:"binaries,omitempty"`
 	// ShippedRoots are the main-package directories of the measured
 	// first-party closure; OutsideShipped are the sorted first-party
 	// directories it excludes. Both are explanatory: an incomplete or
@@ -731,6 +749,16 @@ type PolicyResult struct {
 	// Closed names the runtime closure that decided the category:
 	// "absent_modules" or "fixed_code". Empty when no closure fired.
 	Closed string `json:"closed,omitempty"`
+	// Closures names each runtime closure that did not fire and the first
+	// condition that stopped it. Empty when a closure decided the case.
+	Closures []ClosureNote `json:"closures,omitempty"`
+}
+
+// ClosureNote is one runtime closure's diagnostic: the closure name and the
+// first unmet condition, worded for the decision document.
+type ClosureNote struct {
+	Name string `json:"name"`
+	Gap  string `json:"gap"`
 }
 
 // Obligation is one open advisory entry's unmeasured obligations: the closure
@@ -971,7 +999,11 @@ type BenchCase struct {
 	// GoVersion is the task's metadata.go_version, passed to Case.GoVersion
 	// and normalized by the run.
 	GoVersion string `json:"-"`
-	RepoPath  string `json:"-"`
+	// Distribution is the task's metadata.distribution, passed verbatim to
+	// Case.Distribution. It is a path, never a URL or a glob; empty means the
+	// task supplied no distribution.
+	Distribution string `json:"-"`
+	RepoPath     string `json:"-"`
 }
 
 // BenchConfig is one benchmark run.

@@ -26,11 +26,12 @@ func LoadModuleGraph(repo string) (*ModuleGraph, error) {
 		mods, replacements := parseVendorModulesFile(b)
 		sort.Slice(mods, func(i, j int) bool { return mods[i].Path < mods[j].Path })
 		// The vendor file selects the modules; the root go.mod still carries
-		// the language minimum and the toolchain pin. An unreadable or
-		// unusable go.mod leaves them unknown but never invalidates the
-		// vendor graph.
-		goVersion, toolchain := readGoModToolchain(repo)
+		// the module path, the language minimum and the toolchain pin. An
+		// unreadable or unusable go.mod leaves them unknown but never
+		// invalidates the vendor graph.
+		mainPath, goVersion, toolchain := readGoModToolchain(repo)
 		return &ModuleGraph{
+			MainPath:     mainPath,
 			GoVersion:    goVersion,
 			Toolchain:    toolchain,
 			Modules:      mods,
@@ -57,20 +58,20 @@ func LoadModuleGraph(repo string) (*ModuleGraph, error) {
 	return graph, nil
 }
 
-// readGoModToolchain reads only the two version directives from the root
-// go.mod. It is used on the vendor fast path, where the module selection comes
-// from vendor/modules.txt and a missing or unusable go.mod must not fail the
-// graph.
-func readGoModToolchain(repo string) (goVersion, toolchain string) {
+// readGoModToolchain reads the module path and the two version directives
+// from the root go.mod. It is used on the vendor fast path, where the module
+// selection comes from vendor/modules.txt and a missing or unusable go.mod
+// must not fail the graph.
+func readGoModToolchain(repo string) (mainPath, goVersion, toolchain string) {
 	b, err := os.ReadFile(filepath.Join(repo, "go.mod"))
 	if err != nil {
-		return "", ""
+		return "", "", ""
 	}
 	graph, err := parseGoModFile(b)
 	if err != nil || graph == nil {
-		return "", ""
+		return "", "", ""
 	}
-	return strings.TrimSpace(graph.GoVersion), strings.TrimSpace(graph.Toolchain)
+	return strings.TrimSpace(graph.MainPath), strings.TrimSpace(graph.GoVersion), strings.TrimSpace(graph.Toolchain)
 }
 
 // parseVendorModulesFile reads the "# <path> <version> [=> <replacement>]"

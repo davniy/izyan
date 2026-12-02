@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -182,7 +181,7 @@ func watchGovulncheckMemory(ctx context.Context, pgid int, cap int64, done <-cha
 				// is reported only when the signal was actually delivered.
 				// ESRCH means the scanner already exited; Wait and the
 				// context decide its status.
-				if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil {
+				if err := killGovulncheckGroup(pgid); err != nil {
 					continue
 				}
 				return peak, errGovulncheckMemory

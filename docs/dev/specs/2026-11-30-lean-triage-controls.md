@@ -1113,6 +1113,143 @@ file names as a string ⇒ synthesis refused, `UNKNOWN`; (h) completion accepted
 ⇒ `Closed = "completed"`, the release closure leaves the category and the
 record alone; (i) the fallback path runs the same sequence.
 
+## E15. The origin of the value the advisory needs (pilot statement, 2026-12-02)
+
+### E15.1 The distinction
+
+Not "does exploitation depend on input" — every reachable bug does — but
+**at the exact vulnerable operation the advisory names, where does the value
+the advisory requires come from**: an attacker-facing ingress of the product
+(request, response the product parses, uploaded or opened file), or
+deployment-controlled state (operator configuration, flag, environment, a
+trusted peer, an endpoint whose deployment is unknown). The control set is the
+decided `EXPLOITABLE` cases that agree with the human label — request
+decoding, malicious frame and response parsing, file parsing: they stay
+`EXPLOITABLE` because at least one live reaching path carries an
+attacker-facing value.
+
+### E15.2 Measurement
+
+**Site.** The first-party reaching call the govulncheck trace reports (the
+existing reaching-site measurement), for every live site of the advisory's
+symbols; when no trace exists, the lexical occurrence site in first-party
+code. The vulnerable **argument index** is the one the advisory's own
+description binds to the untrusted input (E8-style quote: the advisory
+sentence naming the input); without such a sentence there is no measurement
+and the positive stands.
+
+**Window.** The reaching function's body (≤80 lines), its parameters'
+first-party callers to depth two, and one hop of builders of the argument —
+the reads the reaching-site measurement already performs. No whole-program
+analysis; nothing beyond the window.
+
+**Origin of the argument value** at the call: `ATTACKER` — a request/response
+payload object, a decoded field of one, a file's contents, or a parameter
+whose every first-party caller within the window passes such a value;
+`OPERATOR` — a configuration/flag/environment read whose value is not merged
+with external data on the way; `STATIC` — a literal or constant; `UNKNOWN` —
+anything the window cannot resolve, branches that disagree, address-taken
+values, reflection, callbacks or interface dispatch, a configuration root
+reassigned after load.
+
+**Fail closed.** Any `UNKNOWN` origin at any live site makes the case
+`UNKNOWN`; any `ATTACKER` origin at any live site keeps `EXPLOITABLE`; only
+when every live site is `OPERATOR` or `STATIC` does the case become the
+question below. The measurement never produces `NOT_AFFECTED`.
+
+### E15.3 Verdict and card
+
+Every live site `OPERATOR`/`STATIC` ⇒ `UNKNOWN`, with the question the human
+answers: *can an attacker, under this advisory's threat model and this
+deployment, control this value before the vulnerable operation?* The card
+lists each live site with its origin and the argument's source line. Any
+`ATTACKER` site ⇒ `EXPLOITABLE` as today, the origins recorded. No new
+category, claim kind or flag; the result is a positive demoted to `UNKNOWN`
+on a measured origin, recorded under `policy.origins`.
+
+### E15.4 Pilot
+
+Implement behind the normal path, run on the dossier's false positives and on
+ten agreeing positives (the control set); the pilot passes when every control
+stays `EXPLOITABLE` and every configuration-fed false positive becomes
+`UNKNOWN` with the question. Inclusion in the default path is decided on that
+measurement.
+
+### E15.5 Fixtures
+
+(a) a handler passing a request field to the vulnerable call ⇒ `ATTACKER`,
+`EXPLOITABLE`; (b) a function passing a config struct field read at startup ⇒
+`OPERATOR`, `UNKNOWN` with the question; (c) a literal ⇒ `STATIC`; (d) a
+parameter whose two callers pass a request and a config value ⇒ disagreement
+⇒ `ATTACKER` dominates ⇒ `EXPLOITABLE`; (e) a value reassigned through a
+pointer / interface call ⇒ `UNKNOWN` origin ⇒ `UNKNOWN` verdict; (f) no
+advisory sentence naming the input ⇒ no measurement; (g) the window's bound
+hit ⇒ `UNKNOWN` origin.
+
+### E15.7 Pilot outcome (2026-12-02): cut
+
+Implemented behind the normal path (one claim kind, a bounded tracer, the
+completeness rule, the demotion to `UNKNOWN` with the human's question) and
+run on the ten agreeing positives, the six corporate false positives and the
+VEX false positive. The controls stayed `EXPLOITABLE` — trivially: the model
+authored no `input_binding` claim on any of the seventeen cases, so the pass
+never ran and nothing was demoted. The tracer had also grown to 2 560 lines
+against the 250–450 estimated, and the review had already shown that the
+measured configuration flows cross method boundaries the window does not
+trace. By E15.6's own rule — no dossier false positive demoted ⇒ the pass is
+cut — the commit is reverted. What stays: the distinction (the origin of the
+value the advisory names, at the exact operation), the review's argument that
+an advisory binds a semantic input rather than an argument ordinal, and the
+conclusion that a bounded origin tracer does not pay for itself here. The
+trust-boundary false positives remain `EXPLOITABLE` as VEX "code reachable"
+until a ticket carries a typed deployment fact (E17) or a human answers the
+question.
+
+### E15.8 Return notes for a future attempt
+
+**Why the trust-boundary false positives are a limit and not a bug.** Lean's
+`EXPLOITABLE` is VEX "the vulnerable code is reached from first-party code".
+The human labels mean "an attacker can trigger it". On the measured set the
+gap is always the same: the reaching value comes from administrator
+configuration or an endpoint whose deployment is unknown. The old lines never
+closed such a case automatically; the one route that existed
+(`BasisConfigOrigin`) needed the exact sink reached, a complete advisory-bound
+sink closure, every live site's argument at the exact index traced to a
+configuration origin, and a human-authored, admitted `declared-assumptions/1`
+trust assumption — and yielded `NO_EXPLOIT_PATH_FOUND`, never `NOT_AFFECTED`.
+Where to read it: `internal/evaluator/postreach.go:120-300`,
+`internal/evaluator/provenance.go:70-100`, `internal/goanalysis/negative.go:876-900`,
+`docs/dev/plans/2026-10-19-06-config-platform-facts-plan.md:20-78` in the
+develop tree; the human contract in `internal/productb/triage/environment_questions.go:55-92`
+and `human_branches.go:54-290` (the model nominates a dimension, a human
+answers an `environment-assertion.v1` record, the only mitigation action is
+contextual). The roadmap of that line kept these cases inconclusive
+(`docs/dev/plans/2026-10-20-01-remaining-work-roadmap.md:383-401`).
+
+**What this branch tried.** The pilot implementation is the reverted commit
+`ca243d0` (`git show ca243d0`): one claim kind, a bounded origin tracer, the
+completeness rule, the demotion to `UNKNOWN` with the human's question. It is
+retrievable whole; what it lacked was a model that proposes the binding and a
+tracer that follows receiver state across methods.
+
+**When to return.** (1) A ticket system that carries a typed deployment fact
+(input control, endpoint exposure, trusted peer) bound to the artifact — the
+E17 contract; (2) a measured need: a ticket stream where these false positives
+cost more than the ~2 500 lines of a sound tracer; (3) a tracer design that
+resolves cross-method receiver state within a bounded window, proven on the
+three measured flows before anything is built.
+
+**The residual undecided set after run 57 and the E14 pass** (classes from the
+architect's map; counts move by a case between runs with the model's variance):
+generator output not visible to any static check (3); an advisory with no Go
+entry for the product (1); stdlib and x/net entries whose route ownership is
+mixed across entries (3); configuration-trust control quotes off the measured
+path (2); govulncheck contradictions or refuted halves on an entry-sensitive
+advisory the human marked exploitable (4); the model's abstention or an
+incomplete claim set where the runtime found nothing to complete (2); VEX:
+no ticket-stated Go release for a stdlib entry (3), refuted or unmeasured
+halves the runtime confirmed (2), abstention (2).
+
 ## Acceptance
 
 * `gofmt -l`, `go vet ./...`, `go test ./internal/triage/ ./cmd/izyan/` pass.

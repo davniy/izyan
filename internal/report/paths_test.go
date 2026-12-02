@@ -95,7 +95,7 @@ func TestReportPathsText(t *testing.T) {
 
 func TestReportRepositoryName(t *testing.T) {
 	cases := []struct{ raw, want string }{
-		{"<VA_WORKSPACE>/eval/.gen/real-yaml-http", "real-yaml-http"},
+		{"/workspace/eval/.gen/real-yaml-http", "real-yaml-http"},
 		{"C:\\repo\\x", "x"},
 		{"", "repository"},
 		{"/", "repository"},

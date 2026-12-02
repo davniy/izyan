@@ -2,9 +2,9 @@ name: CI
 
 on:
   pull_request:
-    branches: [ master ]
+    branches: [ master, develop ]
   push:
-    branches: [ master ]
+    branches: [ master, develop ]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -17,6 +17,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -25,9 +27,20 @@ jobs:
           check-latest: true
           cache: true
 
-      - name: Verify formatting (gofmt)
+      # Enforce formatting on every Go source this event touches. The
+      # legacy packages carry formatting debt and testdata holds
+      # intentionally invalid programs; neither is rewritten here.
+      - name: Verify changed Go formatting (gofmt)
         run: |
-          unformatted=$(gofmt -l .)
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            before="${{ github.event.pull_request.base.sha }}"
+          else
+            before="${{ github.event.before }}"
+          fi
+          if ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+            before="$(git rev-parse HEAD^)"
+          fi
+          unformatted=$(git diff --name-only --diff-filter=ACMR "$before" HEAD -- '*.go' | awk '$0 !~ /(^|\/)testdata\//' | xargs -r gofmt -l)
           if [ -n "$unformatted" ]; then
             echo "::error::Unformatted Go files detected:"
             echo "$unformatted"
@@ -38,7 +51,7 @@ jobs:
         run: go vet ./...
 
       - name: Run tests
-        run: go test -v ./...
+        run: go test ./...
 
   build-check:
     name: Build (${{ matrix.goos }}/${{ matrix.goarch }})

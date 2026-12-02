@@ -1,9 +1,8 @@
 # Lean triage: reaching sites and generated code
 
 Binding specification. Basis: two read-only investigations of the bench
-artifacts (runs 11–25), kept verbatim for the implementers at
-`.superpowers/sdd/2026-11-30-lean-triage-gates/cilium-scout.md` and
-`k8s-scout.md`; their file and line anchors are evidence, not requirements.
+artifacts (runs 11–25), kept with the implementation record; their file and
+line anchors are evidence, not requirements.
 
 ## Problem
 

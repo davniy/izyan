@@ -1,11 +1,10 @@
 # Commit audit: does the history move toward the triage task?
 
 Scope: `master` (e351e0f, 2026-10-06) → `develop` (7ae2277, 2026-11-16) → the
-uncommitted develop working tree (2026-11-27) → the candidate copy
-(`izyan-candidate-20261126`, 2026-11-26). Evidence: git refs/reflogs and the
-public GitHub API for `davniy/izyan`; measurements and recorded bench numbers
-from `eval/baselines/vexbench/`, `docs/dev/reports/`, `docs/dev/plans/`,
-`../izyan-triage-delivery-20261126/`.
+uncommitted develop working tree (2026-11-27) → a candidate copy (2026-11-26).
+Evidence: git refs/reflogs and the public GitHub API for `davniy/izyan`;
+measurements and recorded bench numbers from `eval/baselines/vexbench/`,
+`docs/dev/reports/`, `docs/dev/plans/`, and the candidate's delivery record.
 
 Task reference: a fast, light triage tool that decides exploitability for a Go
 product from an advisory and a pinned snapshot, scales to any CVE without new

@@ -1,10 +1,12 @@
 # Lean triage: advisory entries, toolchain and controls on the path
 
+> The closed designs of this line live in `docs/dev/history/features/`: `2026-11-30-lean-triage-gates-design.md` and `2026-11-30-lean-triage-closing-design.md`.
+> This file is the record of the current forms and open items.
+
 Binding specification. Basis: two read-only investigations of the six false
-positives of the fourth corporate run (reports kept for the implementers at
-`.superpowers/sdd/2026-11-30-lean-triage-controls/corp-fp.md` and
-`safe-env.md`) and what master and develop already measure for "safe
-environment" decisions. Every rule is generic.
+positives of the fourth corporate run (kept with the implementation record)
+and what master and develop already measure for "safe environment" decisions.
+Every rule is generic.
 
 ## Problem
 

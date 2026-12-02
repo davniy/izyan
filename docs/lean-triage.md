@@ -1573,3 +1573,13 @@ version comparison, and no form converts the module's own version into a
 `NOT_AFFECTED` here - the one gap this run exposes. All three err in the safe
 direction by design: a positive costs an unnecessary fix, a false-safe does
 not occur (0 on both sets).
+
+The corporate seven false positives are one class: a deployment precondition
+the human recorded in the ticket that the model had no form for. One is
+administrator-controlled XPath expressions (`antchfx/xpath` v1.2.4, symbol
+occurrence plus the affected version), one a stdlib entry reached through
+`net.LookupCNAME` in `go-fqdn`, and five the same `rabbitmq/amqp091-go`
+v1.10.0 family in a product that trusts its own broker (module version in the
+range, the advisory symbols live or reachable). Every basis is deterministic
+and correct; the missing piece is the precondition (trust boundary), which is
+the next work. The one false-safe is the fixed-release label disagreement.

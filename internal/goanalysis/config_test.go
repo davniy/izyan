@@ -160,6 +160,30 @@ func TestCheckCallSiteGuard_NonCallPosition(t *testing.T) {
 	}
 }
 
+func TestCheckCallSiteGuard_EarlyReturn(t *testing.T) {
+	ix := fixture(t, "cfggateprod")
+	ctx := context.Background()
+	sites, err := ix.ModuleUsage(ctx, "example.com/dep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"callAfterEarlyReturn": true, "callAfterConditionalReturn": false}
+	for _, site := range sites {
+		expected, ok := want[site.Function]
+		if !ok {
+			continue
+		}
+		gated, dead, detail, err := ix.CheckCallSiteGuard(ctx, site)
+		if err != nil || gated != expected || dead {
+			t.Errorf("%s: gated=%v, dead=%v, detail=%q, err=%v; want gated=%v and no proven dead code", site.Function, gated, dead, detail, err, expected)
+		}
+		delete(want, site.Function)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing call sites: %v", want)
+	}
+}
+
 func TestTraceArgument_YamlTagAndConfigPackage(t *testing.T) {
 	ix := fixture(t, "yamlconfigprod")
 

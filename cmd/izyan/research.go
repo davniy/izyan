@@ -19,7 +19,7 @@ import (
 	"github.com/davniy/izyan/internal/evidencetools"
 	"github.com/davniy/izyan/internal/repository"
 	"github.com/davniy/izyan/internal/research"
- "github.com/davniy/izyan/internal/rootcause"
+	"github.com/davniy/izyan/internal/rootcause"
 	"github.com/davniy/izyan/internal/vulnerability"
 )
 
@@ -68,7 +68,7 @@ type researchOpts struct {
 	corpusCapturedAt             string
 	recordPins                   stringList
 	attributionFile              string
- fixSourceCaptures string
+	fixSourceCaptures            string
 }
 
 func researchFlags(fs *flag.FlagSet, o *researchOpts) {
@@ -114,7 +114,7 @@ func researchFlags(fs *flag.FlagSet, o *researchOpts) {
 	fs.StringVar(&o.corpusCapturedAt, "corpus-captured-at", "", "declared RFC3339 corpus capture date")
 	fs.Var(&o.recordPins, "record-pin", "select exact record bytes as <record-id>=<sha256> (repeatable)")
 	fs.StringVar(&o.attributionFile, "attribution-file", "", "pinned attribution-captures/1 manifest")
- fs.StringVar(&o.fixSourceCaptures,"fix-source-captures","","strict fix-source-captures.v1 local manifest (captured-only artifacts)")
+	fs.StringVar(&o.fixSourceCaptures, "fix-source-captures", "", "strict fix-source-captures.v1 local manifest (captured-only artifacts)")
 }
 
 // artifactOptionsFromFlags validates the release-artifact flag set and
@@ -265,7 +265,9 @@ func runResearch(args []string) error {
 		}
 	}
 	if o.decisionReady || o.replayDecisionDir != "" {
-  if o.fixSourceCaptures!="" {return fmt.Errorf("--fix-source-captures requires canonical research, not historical decision routes")}
+		if o.fixSourceCaptures != "" {
+			return fmt.Errorf("--fix-source-captures requires canonical research, not historical decision routes")
+		}
 		if o.corpusDigest != "" || o.corpusCapturedAt != "" || len(o.recordPins) != 0 || o.attributionFile != "" {
 			return fmt.Errorf("corpus declaration, record selection and attribution flags require current canonical research, not the historical decision-artifact probe")
 		}
@@ -297,10 +299,15 @@ func runResearch(args []string) error {
 
 	// ---- deterministic lane (always runs first) ----
 	laneStarted := started
- var captures *rootcause.SourceCaptureSet
- if o.fixSourceCaptures!="" {captures,err=rootcause.LoadSourceCaptures(o.fixSourceCaptures);if err!=nil{return fmt.Errorf("fix-source captures: %w",err)}}
+	var captures *rootcause.SourceCaptureSet
+	if o.fixSourceCaptures != "" {
+		captures, err = rootcause.LoadSourceCaptures(o.fixSourceCaptures)
+		if err != nil {
+			return fmt.Errorf("fix-source captures: %w", err)
+		}
+	}
 	laneOptions := research.LaneOptions{
-  FixSourceCaptures: captures,
+		FixSourceCaptures:            captures,
 		CVE:                          o.cve,
 		SnapshotPath:                 o.snapshot,
 		AdvisoryFile:                 o.advisoryFile,

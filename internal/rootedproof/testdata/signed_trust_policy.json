@@ -1,0 +1,1 @@
+{"epochs":[{"epoch":"rooted-measurement-trust.v1/epoch-1","key_id":"fixed-vector-key","normalization":"go-rooted-selection.v1","public_key":"3bf54881e4f0a8cd63fbb4588cab98965e630af212db16629b3478b31215071a","statement_kind":"build-selection"}],"proof_rules":["rooted-census-rules.v1"],"schema":"rooted-measurement-trust.v1"}

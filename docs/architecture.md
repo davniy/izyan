@@ -599,6 +599,230 @@ authoritative Product A VEX.
 history readers без upgrade authority. Этот раздел описывает контракт, а не
 измеренный прирост качества или latency.
 
+### LLM-first multi-agent loop (2026-11-17)
+
+`decision-package.v7` отделяет статус основного ответа от полярности, мнения
+ролей и полномочия. `ANSWERED` несёт бинарный `EXPLOITABLE`/`NOT_EXPLOITABLE`
+и класс `SUPPORTED`/`INFERRED`; `UNRESOLVED`, `NOT_COVERED` и `NOT_ASSESSED`
+не несут полярности. Между review и композицией кодовая фаза ограниченно
+добирает read-only свидетельства (до двух проходов, восемь вызовов, 256 КиБ,
+60 секунд) и не вызывает модель. Живой полный arm состоит из трёх независимых
+сессий:
+
+| Роль | Что создаёт | Что не может |
+|---|---|---|
+| investigator | `assessment.v4`: claims, evidence, confidence, `negative_argument`, `proposed_action` | authorization, verification status, resolution |
+| blind reviewer | собственный `assessment.v4` без candidate/transcript/verification | видеть candidate, blind или review другого прогона |
+| adversarial challenge | `adversarial-review.v1`: ACCEPT/UNCERTAIN/DISAGREE + реальные disconfirmation attempts | ACCEPT без собственного tool-backed witness; менять verdict голосованием |
+
+Deterministic verifier проверяет declared evidence, quotes, observations,
+falsifier bindings и citations; resolution/composer остаются code-owned.
+Prompt исследователя и blind reviewer используют один `AssessmentV4OutputContract`;
+raw `obs:`/`det:` id не считается evidence, а hash нельзя угадывать.
+`decision-package.v7` публикуется только после verifier, bounded acquisition
+и resolution. В нём `triage` отвечает на вопрос об эксплуатируемости для
+заданной цели, `recommendation.v4` даёт необязательный совет, а `resolution`
+отдельно фиксирует полномочия. `DECIDED`/dispatch требуют
+`ANSWERED + COVERED + SUPPORTED`. Карточка начинается с ответа, а не с
+перечня условий; не-ANSWERED статусы печатают `Assessment: …`.
+reviewer dissent и missing evidence сохраняются как отдельные поля, а не
+переписываются в успех. `single_agent` — matched control с тем же investigator
+prompt и tools, но без blind/challenge ролей; `full` и `single_agent` нельзя
+смешивать в одном сравнении.
+
+Под versioned opt-in `entry-module-exclusion.v1` acquisition проецирует
+исходные `affected[]` entries на exact выбранный модуль release-сборки.
+Независимый `BindReleasePackageScope` binding и measured build из
+`stage0.json` фиксируются вместе с verified `investigation-inputs.json`;
+payload binding и inventory/selection streams обязаны воспроизвести их.
+`ENTRY_MODULE_EXCLUDED` эмитится только когда complete `go list -m -json all`
+показывает `SELECTED`/`NOT_SELECTED`, а admitted rooted `go list -deps`
+closure даёт `NOT_LINKED` для того же exact declared/effective coordinate.
+Факт несёт original entry index, covered branch keys и owner/session/payload
+refs и снимает только `SIBLING_ENTRY_OPEN` этого entry; `LINKED` остаётся
+inventory evidence, отсутствующие или truncated measurements дают типизированный
+`UNKNOWN`, а не синтезированное отсутствие. Historical records без policy
+воспроизводятся без изменений.
+
+Scope binding различает executable release и library/API root. Пустой
+`ReleasePackageScope.Kind` — прежний release-контракт; `library-root`
+допускает ровно один non-test root package без `main`, с exact pinned import
+path. `AdmitEntrypoint` для release scope не ослаблен, library-root проходит
+отдельный `AdmitLibraryRoot`; rooted operation census для library scope берёт
+`init`/var-инициализаторы и exported top-level funcs/methods этого root'а.
+Literal `.` разрешён только как точный repo-root entrypoint; `./.`, `./` и
+path-escape формы отвергаются. Binding hash для пустого kind не меняется,
+поэтому исторические release-scope artifacts сохраняют identity.
+
+Для v4 OPERATION-premise добавлен defensive rooted operation census.
+Acquisition pass 1 измеряет release entrypoint inventory в собственной
+сессии; pass 2 отправляет один `rooted_operation_census` batch с raw
+inventory digest, exact selector'ами и canonical requirement hash'ами.
+Capability `acquisition_census` есть только у prepared acquisition-сессии:
+investigator/blind/challenge её не видят. Producer ограниченно захватывает
+только snapshot-anchored bytes выбранного closure, проверяет каждый файл по
+canonical manifest, offline type-check'ит и обходит roots без branch shortcuts.
+Live и replay запускают один strict reducer: он заново пересчитывает census из
+архивных bytes против независимых `ReleaseScopeBinding`, inventory и
+requirement binding и отвергает несовпадающие аргументы, self-hash и
+producing-call key set. `MAY_INVOKE`, `UNRESOLVED`, opaque dispatch,
+build-sensitive source, native code, directives, timeout и budget exhaustion
+остаются exact residual; только `COMPLETE + NO_INVOCATION_ROUTE` с
+grounded reviewed descriptor и exact original affected index проецирует
+`DEFECT_OPERATION_ABSENT` с basis `ROOTED_NO_INVOCATION`. Legacy/raw operation
+locator без этого basis на v4 не блокирует premise; `MAY_INVOKE` никогда не
+становится positive finding'ом. Если primary affected entry не содержит
+structured symbol path, reviewed operation допускается только через versioned
+digest-bound supplemental relation: primary digest+index → supplemental
+digest+index+imports/symbols, с value receiver и повторным хешированием
+архивных supplemental bytes. Relation не переопределяет primary structured
+path и не создаёт отдельную bare-symbol branch.
+Тот же producer может приложить versioned source-only attachment
+(`rooted-operation-census-receipt.v2`): полные effective module ZIP'ы из
+объявленного download cache, snapshot-anchored `go.sum` и exact selection
+reference из pass-1 inventory. Каждый ZIP аутентифицируется full-version `h1`
+из этого `go.sum`; контрольная сумма `/go.mod` проверяется отдельно по
+литеральному имени `go.mod`. Для legacy-модуля без root `go.mod` (например
+`+incompatible`) отдельный `.mod` проверяется по `/go.mod` h1 и module identity,
+а отсутствие `go` directive трактуется как явно версионированный default, не
+как произвольный host toolchain. Набор файлов и объединение их импортов
+сверяются с измерением пакета. ZIP и `go.sum` читаются относительно
+закреплённых дескрипторов каталогов; на платформах без нужных гарантий
+захват недоступен. Извлечённые каталоги module cache и `.ziphash` не
+используются. Attachment только валидируется live и replay
+одинаковым planner/verifier'ом и никогда не входит в census или проекцию:
+v2 receipt не может дать qualified finding, а missing/oversized/unverified
+archive оставляет операцию открытой.
+
+Для launcher-роли добавлен отдельный offline producer
+`rooted-launcher-census.v1`: тот же admitted source closure и unpruned typed
+graph сначала инвентаризируют deduplicated sites до анализа guards,
+после чего polarity измеряется по каждому route edge отдельно. Локальные
+bool/string значения, nonescaping value-struct поля и direct by-value wrapper
+arguments распространяются с ordered writes; `if`/`else`, negation,
+string-mode comparisons и early returns дают `PROVED_TRUE`/`PROVED_FALSE`
+именно для фактически взятого edge, а unmodeled input, alias, writer или
+control transfer остаются `UNKNOWN`. `go`/`defer` используют значения на
+момент scheduling и не утверждают execution или timing. `COMPLETE_EMPTY`
+выводится только из closed coverage с нулём sites, `ALL_DISABLED` — только
+когда каждая route имеет measured false cut; измеренный enabled route
+сохраняется как `ENABLED_ROUTE` даже при открытых соседних routes, иначе
+сертификат `OPEN`. Certificate фиксирует scope, inventory/content refs,
+canonical catalogue digest, source-profile policy, graph coverage, sites,
+route proofs или cuts и типизированные residuals. Replay заново считает
+certificate из pins и архивных bytes; source, route-state и output budgets,
+timeout и неполная route coverage дают открытый residual, а не усечённый
+отрицательный сертификат, и stored rows/`Complete` не дают admission.
+Несмоделированные `switch`/type-switch/`select` join'ы инвалидируют
+накопленные значения, range-таргеты и loop-carried writers остаются
+`UNKNOWN`, promoted method receivers и interface-равенства без dynamic type
+не дают cut'а. Каждый inventoried call edge, включая прямые literal
+invocation и literal range iterator, обязан быть учтён живым route state
+или проверенным cut state; иначе сертификат остаётся `OPEN`. Call-site inventory
+канонизирован по scope, call-файлу/дайджесту, span и exact callee, а
+malformed catalogue-координаты отвергаются до digest и coverage.
+
+В v4 launcher admission authority задаёт не producer, а независимый
+reviewed material `launcher-authority.v1`, опционально переданный через
+`--investigation-inputs`. Кроме `SOURCE_DEFAULTS_ONLY` схема знает отдельный
+`SOURCE_ARGUMENT_SELECTION` с exact argv и HTTP diagnostics mode; он не
+считается source default. Текущий source-only census этот режим не измеряет,
+поэтому cohort отказывает ему fail-closed и не выдаёт pin. Blob (до 64 KiB, до 256 requirement rows) архивируется
+байт-в-байт по digest и восстанавливается только из verified
+`investigation-inputs.json`; projection хранит лишь digest, размер и
+digest-addressed path. Authority фиксирует prepared release scope hash,
+именованный profile, exact primary advisory digest, source-only configuration
+`SOURCE_DEFAULTS_ONLY` и canonical catalogue; каждая row называет canonical
+requirement hash, original affected index/module и ровно те mechanism branches,
+для которых ревьюер объявил каталог исчерпывающим. Entry-wide expansion row не
+является authority на соседние branches. Planner и qualifier выводят один
+immutable cohort из этих входов; prepared pin едет только в acquisition
+`ToolRequest` после того, как `Runner.Run` воспроизвёл requirement и release
+bindings, и обе CLI-фабрики ставят его session input. Investigator/blind/
+challenge и sessions без authority pin не видят launcher capability.
+
+Live и replay используют один strict reducer: он join'ит ровно один
+successful pass-2 launcher receipt к его полному acquisition-owned observation
+key и один successful pass-1 release inventory к raw ref, проверяет run/
+session/role/phase/tool/status, canonical arguments, payload digest,
+outer/envelope completeness, 128 KiB proof bound и записанный byte count,
+после чего заново пересчитывает certificate из archived source bytes против
+независимых pins. Пересчитанные findings, observation refs и rebuilt answer
+обязаны совпасть с live. Только полностью воспроизведённый
+`COMPLETE + Coverage.Closed`, без residuals, `COMPLETE_EMPTY`/`ALL_DISABLED`
+проецирует exact `COMMON_BLOCKER` с basis `ROOTED_LAUNCHER_CENSUS` на каждый
+authorized key; `ENABLED_ROUTE` и `OPEN` дают typed
+`LAUNCHER_CENSUS_UNRESOLVED` для той же premise. Enabled/open receipts
+неполярны: они не дают positive finding, generic entry-wide exclusion или
+закрытия sibling branch. Admission хранится только в qualifier-owned
+non-serialized map: сериализованный finding, completeness flag, stored
+certificate rows или отсутствующая authority не дают authority. Publication и
+offline replay получают authority blob только из verified
+`ReadInvestigationInputs` и проходят общий `rebuildV7AnswerFromRecord`; proof
+payload никогда не восполняет отсутствующий material, а старые artifacts
+сохраняют свои hashes, когда launcher material/tool отсутствуют. Границы
+прежние: 2 pass, 8 calls, 256 KiB accepted payload, 60 секунд, 120 KiB typed
+payload и 128 KiB full proof envelope.
+
+Reviewed universe задаёт ревьюер; анализатор доказывает coverage только внутри
+него. Source-only configuration не утверждает отсутствие runtime overrides:
+unknown overrides, indirect callbacks, reflection, plugins, code generation,
+unsupported dispatch, missing routes, cancellation и exhaustion остаются
+открытыми. Реальные Caddy/Headscale/Echo цели и deployment/runtime
+эксплуатация этим контуром не измеряются.
+
+Измерение 2026-11-22 показало, что pinned source closures для Echo
+`./middleware` и Gitleaks `.` не помещаются в 256 KiB source cap
+(2,338,541 и 8,596,009 Go bytes соответственно). Это исключает только путь
+«весь closure в одном proof», но не доказывает, что минимальный проверяемый
+proof слишком велик. Останавливать допуск источников из-за этих чисел было
+неверно: существующие fixture lanes остаются `UNRESOLVED / COVERED` до
+реализации root admission и coverage, без допущенного certificate. Отказ
+capture, typecheck, coverage или бюджета остаётся открытым residual и никогда
+не превращается в partial negative. Порядок работ — в
+`docs/dev/gap-analysis.md`: сначала exact roots и reviewed requirements, затем
+пригодные для verifier'а источники, и только потом проверка source/receipt
+limits. Digest подтверждает bytes, но не их поведение.
+
+### Rooted pass-one attestation (staged v5, 2026-11-23)
+
+Staged v5 acquisition больше не перевозит raw `package-inventory` как pass-one
+ответ. `PrepareRootedCasePins` фиксирует canonical `rooted-build-request.v1` из
+независимых case material, а private worker измеряет ровно два `go list` потока
+в pin'ованном checkout, module store и Go distribution и подписывает Ed25519
+attestation. Triage проверяет request digest, trust epoch, signed statement и
+exact openings, затем `RederiveRootedBuildFindings` повторяет projection из
+`acquisition-observation-archive.v3`. Запись `evidence-acquisition.v5` не
+содержит `RecordedObservation`, source spans или private handles; pass two
+остаётся пустым, portable `decision-package.v8` не регистрируется. Исторические
+v4 readers и writers не меняются.
+
+Pinned fixture gate (`-lanes echo,gitleaks`, required fixtures, 2026-11-23)
+прошёл 7/7 тестов и обе новые проверки получили **complete compact
+attestation** (`QUALIFIED`). Для graph-only selected modules, которые не
+владеют выбранными пакетами и отсутствуют в release `go.sum`, worker
+использует подписанный `ModuleStore` manifest как независимый anchor;
+package-owning modules по-прежнему требуют ZIP + go.mod из `go.sum`.
+
+| Lane | variant | request | raw package/module | typed | envelope | reservation до → после | elapsed | calls |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Echo | operation | 4,017 | 534,994 / 10,452 | 1,887 | 9,446 | 262,144 → 252,698 | 4.537 s | 1 |
+| Gitleaks | launcher | 4,917 | 1,025,803 / 71,281 | 1,897 | 2,128 | 262,144 → 260,016 | 18.282 s | 1 |
+
+`after = before − accepted envelope bytes` выполняется в обеих строках.
+Echo `affected[1]` sibling exclusion спроецирован как qualified; parent
+остаётся LINKED, `affected[0]` открыт. Gitleaks обе launcher obligations
+остаются открытыми, потому что pass two ещё не реализован. Оба ответа —
+`UNRESOLVED / COVERED`; pass two, census frontier, portable publication и
+offline decision остаются открытыми. Живой module-expansion cap поднят до
+512 MiB; это ephemeral worker limit, не proof/envelope budget.
+
+Проверенный на 2026-11-17 факт: Caddy single-agent и полный Gemini-прогон
+дошли до `executed`; полный вернул `DECIDED/EXPLOITABLE/REMEDIATE` с
+`AGENT_AUTO`. Reviewer в этом прогоне был той же модели с явным
+`--allow-correlated-review`, поэтому это доказательство исполняемости
+контура, а не независимости reviewer'а и не сравнение качества.
+
 ### Один investigator, одна registry, одна проекция (Phase 4)
 
 Recovery Tasks 8–14 переносят capabilities до завершения cutover. Focused

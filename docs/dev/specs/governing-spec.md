@@ -4,6 +4,17 @@
 
 Сервис на Go анализирует уязвимость относительно конкретного snapshot продукта и формирует воспроизводимый verdict с доказательствами.
 
+Настоящий документ описывает **Product A** — канонический контур анализа и
+формального доказательства. Разделы §12, §13, §19, §20, §21 и §26–§28 задают
+обязательные ограничения Product A (включая запрет недетерминированного
+verdict и требование negative verification для safe FALSE) и не ослабляются
+другим контуром. Отдельный operational-контур **Product B triage**
+(`agent_auto`) определён в §29: он может автоматически завершать triage на
+основе расследования LLM, обязательного состязательного review и проверки
+узких типизированных утверждений, но его `FinalResolution` не является
+Product A `Claim`, `NegativeVerification`, `VerdictResult` или VEX-доказательством.
+Нормативная спецификация контрактов — `docs/dev/specs/llm-first-agent-auto-spec.md`.
+
 Ключевой вопрос: не «достижима ли уязвимая функция?», а «выполняются ли обязательные условия эксплуатации конкретной уязвимости?». Reachability является одним из условий, но не заменяет exploitability analysis.
 
 ## 2. Архитектура
@@ -307,6 +318,7 @@ LLM работает только через типизированные инс
 - `find_symbol`;
 - `find_references`;
 - `find_callers`;
+- `trace_call_path`;
 - `find_entrypoints`;
 - `read_function`;
 - `read_source`;
@@ -315,6 +327,36 @@ LLM работает только через типизированные инс
 - `search_source`;
 - `run_build`;
 - `run_tests`.
+
+`trace_call_path` выполняет ограниченный обратный поиск по статическому
+графу вызовов: цель, необязательный source/entrypoint и root, пределы
+`max_depth`/`max_nodes`. Каждое ребро несёт caller->callee, файл/строку и
+собственную полноту. `COMPLETE` — статически разрешённый вызов; ребро
+interface-dispatch или `go`/`defer`-вызова через function-value тоже
+`COMPLETE`, но только когда загруженное замыкание разрешает
+receiver/function ровно в один конкретный target (сам callee) и всё
+множество загруженных реализаций покрыто. Неоднозначный dispatch остаётся
+`PARTIAL` с перечисленными alternatives; signature-compatible may-call
+никогда не повышается до прямого ребра. `resolved=true` требует полного
+пути от распознанного product-entrypoint до цели; частичный путь и
+неразрешённые may-call рёбра никогда не являются доказательством
+достижимости и не дают `AST_CALL_PATH`.
+Результат также несёт `closure`: `CLOSED` означает, что caller-scope
+полностью перечислены, лимиты не сработали, ни один динамический переход не
+остался неразрешённым **и** замыкание привязано к выбранному release import
+census (`release_bound`). Пакет, импортируемый релизом, но не загруженный с
+исходником, может содержать невидимого caller-а, поэтому он переводит
+`closure` в `OPEN`; `CLOSED` поверх только резидентных пакетов не даёт
+scoped negative. Только release-bound `CLOSED` без resolved path даёт scoped
+`STATIC_PATH_ABSENT` (basis `AST_CALL_PATH_ABSENT`, действие
+`LOWER_PRIORITY`) и никогда не является product-wide safety verdict:
+reflection, plugins, runtime registration, generated-at-runtime code,
+cgo-external code и незагруженные модули остаются вне замыкания.
+Interface-dispatch promotion использует типизированных receiver-кандидатов
+call site (`var x interface{ M() }` и unnamed embedded structs включены), а не
+только package-scope named types; investigative candidate не становится
+advisory-defined subject-ом и не даёт ни `AST_CALL_PATH`, ни
+`AST_CALL_PATH_ABSENT`.
 
 Universal shell не является основным интерфейсом агента.
 
@@ -494,7 +536,15 @@ high confidence != proof
 
 Безопасный verdict требует положительного доказательства невозможности хотя бы одного обязательного условия эксплуатации.
 
+Инварианты этого раздела относятся к Product A. Для Product B triage
+`high confidence != proof` сохраняется: `authority=AGENT_AUTO` означает
+operational triage authority, а не формальное доказательство; см. §29.
+
 ## 28. Terminal outcome, requested finding and record isolation
+
+Настоящий раздел относится к Product A. Terminal-классы Product B triage
+(`DECIDED`, `HUMAN_REQUIRED`, `FAILED`, `INPUT_UNAVAILABLE`) определены
+отдельно в §29.3 и не переопределяют `assessment_outcome` Product A.
 
 Настоящий раздел заменяет прежнюю трактовку, в которой ограничение инструмента
 или исчерпанный бюджет становились terminal `INCONCLUSIVE`.
@@ -588,3 +638,181 @@ positive экспорт указывает CVE и witness конкретной �
 remediation, а не fix primary-записи. OpenVEX/CycloneDX могут использовать
 `under_investigation`/`in_triage` и для внешней зависимости, и для failure, но
 companion-проекция обязана их различать.
+
+## 29. Product B triage: LLM-first `agent_auto`
+
+Настоящий раздел определяет отдельный operational-контур Product B triage.
+Он не изменяет Product A и не создаёт Product A authority objects. Полный
+контракт — `docs/dev/specs/llm-first-agent-auto-spec.md`.
+
+### 29.1 Граница authority
+
+- Product A остаётся владельцем канонических `AnalysisCase`, `EvidenceGraph`,
+  `Claim`, `NegativeVerification`, `VerdictResult` и proof-bound VEX.
+- Product B реализует расследование и triage в `internal/productb/**`.
+- `FinalResolution` — единственная live triage authority Product B. Она
+  авторизует triage-действие (`CLOSE`/`REMEDIATE`/`KEEP_OPEN`/`OBTAIN_EVIDENCE`),
+  но не является детерминистическим доказательством и не публикуется как
+  checker-proved `not_affected`.
+- Совпадение investigator и reviewer не является majority vote и не заменяет
+  evidence integrity, negative argument и contradiction handling.
+
+### 29.2 Decision modes
+
+`DecisionMode` имеет ровно два значения:
+
+| Mode | Смысл |
+|---|---|
+| `shadow` | Полный pipeline выполняется, результат записывается как would-be (`authority=SHADOW`, `authorized=false`); dispatchable closure не создаётся. |
+| `agent_auto` | При выполнении всех условий §29.7 результат может авторизовать triage-действие (`authority=AGENT_AUTO`). |
+
+Policy-owned mode никогда не приходит от модели.
+
+### 29.3 Terminal outcome и FinalResolution
+
+`FinalResolution` (schema `final-resolution.v1`) code-owned и содержит:
+`outcome`, `verdict`, `action`, `authority`, `authorized`, `scope`,
+`decisive_claim_ids`, хэши investigator/blind/review/verification,
+`reason_codes`, `residual_risks`, `reassessment_triggers`.
+
+| Outcome | Verdict | Authority / authorized | Action |
+|---|---|---|---|
+| `DECIDED` | `EXPLOITABLE` или `NOT_EXPLOITABLE` | `AGENT_AUTO`/`HUMAN`/`SHADOW`; authorized только `agent_auto` | `CLOSE`, `REMEDIATE` или `KEEP_OPEN` |
+| `HUMAN_REQUIRED` | отсутствует | `NONE`, `authorized=false` | `KEEP_OPEN` или `OBTAIN_EVIDENCE` |
+| `FAILED` | отсутствует | `NONE`, `authorized=false` | `KEEP_OPEN` или `OBTAIN_EVIDENCE` |
+| `INPUT_UNAVAILABLE` | отсутствует | `NONE`, `authorized=false` | `KEEP_OPEN` или `OBTAIN_EVIDENCE` |
+
+`AGENT_AUTO` не является deterministic proof. `SHADOW` вычисляет результат,
+но не авторизует действие. Исчерпание rollout cap снимает `authorized`, не
+меняя substantive outcome на «uncertain».
+
+### 29.4 assessment.v4, evidence и claim checks
+
+`assessment.v4` (`AgentAssessment`) расширяет model-owned assessment полями
+`confidence`, `negative_argument` и `claim_check_assertions`. Строгий ingress
+отвергает неизвестные поля, все historical machine-owned поля и любые
+`authorized`/`authority`/`resolution`/`verification`/`audit`/`support`
+самодекларации. Модель не может задать verification status, final outcome,
+authority или authorization.
+
+`ClaimCheckAssertion` — это узкое типизированное утверждение с predicate,
+subject, parameters, expected polarity, scope и evidence refs. Список
+поддерживаемых predicate и схемы параметров принадлежит существующему
+verifier registry; в triage второго allowlist нет.
+
+Verifier report: `CONFIRMED`, `CONTRADICTED`, `UNVERIFIED`, `INVALID`.
+`UNVERIFIED` не равно `CONTRADICTED` и само по себе не является veto.
+Hash-bound `VerificationReport` привязан к finding/snapshot/build context;
+каждый результат несёт owner (role + assessment hash + session id) и полное
+содержимое assertion, а evidence refs остаются в namespace этого owner.
+Одинаковые local assertion ids investigator и blind reviewer сосуществуют и не
+дедуплицируются. `ResolutionInput.ValidateBindings` отвергает foreign/stale
+report с локально совпадающими id, но другим assessment, snapshot, build,
+session, predicate, subject, parameters, scope или evidence refs.
+Owner-qualified contradiction проверяется по тому же owner map; его `ClaimID`
+должен существовать в assessment этого owner, а cited assertion принадлежать
+ему же. Ownerless contradiction — только global note без claim/assertion.
+`CONTRADICTED` и evidence-bound contradictions блокируют automatic resolution.
+
+### 29.5 Negative argument
+
+Для `NOT_EXPLOITABLE` обязателен структурированный `NegativeArgument`:
+
+- отсутствующее prerequisite/applicability condition;
+- почему оно необходимо;
+- supporting claims и evidence;
+- рассмотренные alternative implementations/entrypoints/dispatch/configuration/
+  generated artifacts;
+- strongest plausible counterexample;
+- disconfirmation attempts с method/outcome и evidence/tool call;
+- unresolved remainder.
+
+Code проверяет наличие, ссылки и consistency. Структурно валидный negative
+argument не объявляется доказанным; deterministic falsifier для каждого
+negative не требуется.
+
+### 29.6 Adversarial review
+
+Reviewer обязателен. Blind-фаза получает только общий pinned case и не видит
+вывод investigator. Затем sealed blind assessment раскрывается вместе с
+frozen investigator assessment, decisive claim closure, negative argument и
+verification outcomes; reviewer обязан независимо проверить decisive claims и
+выполнить evidence-bound disconfirmation.
+
+`AdversarialReview` содержит candidate/blind hashes, reviewed claim ids,
+`ACCEPT|DISAGREE|UNCERTAIN`, verdict, confidence, disconfirmation attempts,
+findings, remaining uncertainties и evidence refs. Code проверяет хэши,
+полноту decisive closure и отсутствие ACCEPT при material unresolved finding
+или remaining uncertainty. Same-family review допускается только явным
+`allow_correlated_review`; отсутствие reviewer infrastructure — technical
+failure, не разрешение пропустить review.
+
+### 29.7 Условия automatic resolution
+
+`authorized=true` под `agent_auto` требует одновременно:
+
+```text
+exact inputs и evidence bindings валидны
+AND investigator: definite conclusion + HIGH confidence
+AND blind assessment и mandatory challenge завершены
+AND reviewer ACCEPT с HIGH confidence
+AND нет unresolved material blind disagreement
+AND все decisive claims покрыты review
+AND negative argument присутствует для negative
+AND disconfirmation evidence-bound
+AND нет unresolved concrete contradiction
+AND ни один агент не заявил material unresolved premise
+AND все обязательные artifacts persisted
+AND reviewer configuration одобрена
+AND closure cap не исчерпан
+```
+
+Два согласных агента с битыми citations не авторизуют closure. Два согласных
+агента при конкретном противоречащем observation не авторизуют closure.
+`FactGate COMPLETE` и checker `UNKNOWN` не означают safety. Partial caller
+search без попаданий — context, не доказанная недостижимость.
+
+Technical failures (provider refusal, malformed output, budget exhaustion,
+provenance corruption, persistence failure) дают `FAILED`, а не safe answer и
+не successful human handoff. Отсутствие exact required input даёт
+`INPUT_UNAVAILABLE`.
+
+### 29.8 decision-package.v7 и historical schemas
+
+`decision-package.v7` содержит один code-owned `triage` ответ со статусом
+`ANSWERED`/`UNRESOLVED`/`NOT_COVERED`/`NOT_ASSESSED`. Только `ANSWERED`
+несёт бинарный `EXPLOITABLE`/`NOT_EXPLOITABLE` и класс `SUPPORTED`/`INFERRED`;
+остальные статусы не несут полярности и перечисляют точные недостающие
+измерения. `DECIDED` и dispatch требуют `ANSWERED + COVERED + SUPPORTED` и
+все §9-гейты; `CLOSE` дополнительно требует NO для той же цели. Пакет также
+хранит ограниченный `acquisition` record (до двух проходов, восемь
+read-only probes, 256 КиБ и 60 секунд) и `recommendation.v4`.
+
+`decision-package.v5` содержит сохранённые judgment/action/premises/support,
+diagnostic `deterministic_assessment` без `automation` и ровно один
+`resolution`. Поля `machine_disposition` и nested `automation` в v5
+запрещены. Для `FAILED`/`INPUT_UNAVAILABLE` assessment-derived поля
+необязательны: пакет публикуется без фабрикации judgment/action/premises/
+support/fact-validation, а присутствующие partial artifacts сохраняются и
+валидируются по своей форме. `DECIDED` и `HUMAN_REQUIRED` требуют полный
+assessment/action/premise/support contract.
+
+Historical `assessment.v3` читается `DecodeHistoricalAssessmentV3`, historical
+`decision-package.v4` — `DecodeHistoricalDecisionPackageV4`; их authority
+смысл не повышается. Replay проверяет хэши и перевыводит evidence/claim/
+contradiction eligibility из captured artifacts, не создавая новую
+authorization, human decision или dispatchable action.
+
+Historical `decision-package.v5`/`v6` с их `INCONCLUSIVE`, рендерами, хешами и
+replay читаются version-specific readers без upgrade authority. Живой
+LLM-first `agent_auto` runner эмитит `assessment.v4` и
+`decision-package.v7`; применение v7 к старому захвату — отдельная
+переоценка, а не исторический replay.
+
+### 29.9 Rollout и residual risk
+
+Rollout: `shadow` → offline qualification → canary `agent_auto` с closure cap →
+expansion по recorded results. Принятый residual risk — automatic false-safe;
+он измеряется от `FinalResolution`, а не от старой machine axis, на fixed
+benchmark repeats. Shadow и replay не эмитят dispatchable closure. Rollback
+отключает новые authorization, не переписывая историю.

@@ -131,10 +131,10 @@ type ReplayDocument struct {
 	// the source run, copied verbatim into the replay output.
 	// HumanDecisionHashes are the sha256 values of those original record
 	// bytes, in the same order.
-	HumanDecisions      []HumanDecisionRecord `json:"human_decisions,omitempty"`
-	HumanDecisionHashes []string              `json:"human_decision_hashes,omitempty"`
-	HumanReviewProjection *HumanReviewProjection `json:"human_review_projection,omitempty"`
-	EnvironmentAssertionHashes []string `json:"environment_assertion_hashes,omitempty"`
+	HumanDecisions             []HumanDecisionRecord  `json:"human_decisions,omitempty"`
+	HumanDecisionHashes        []string               `json:"human_decision_hashes,omitempty"`
+	HumanReviewProjection      *HumanReviewProjection `json:"human_review_projection,omitempty"`
+	EnvironmentAssertionHashes []string               `json:"environment_assertion_hashes,omitempty"`
 	// Limitations records replay-time provenance notes propagated from
 	// ReplayReport — e.g. an opted-in derived catalog binding.
 	Limitations []string `json:"limitations,omitempty"`
@@ -186,11 +186,11 @@ type ReplayReport struct {
 	// recorded order. HumanDecisionHashes are the sha256 values of the
 	// original source record bytes. humanDecisionFiles retains those bytes
 	// so WriteReplay copies them without re-encoding or re-stamping.
-	HumanDecisions      []HumanDecisionRecord
-	HumanDecisionHashes []string
-	humanDecisionFiles  []humanDecisionFile
+	HumanDecisions            []HumanDecisionRecord
+	HumanDecisionHashes       []string
+	humanDecisionFiles        []humanDecisionFile
 	environmentAssertionFiles []environmentAssertionFile
-	HumanReviewProjection *HumanReviewProjection
+	HumanReviewProjection     *HumanReviewProjection
 }
 
 // ReplayRun re-executes the deterministic part of a recorded triage run —
@@ -268,6 +268,16 @@ func PrepareReplayWithOptions(ctx context.Context, runDir string, opts ReplayOpt
 		dir = canon
 	}
 	rep.SourceDir = dir
+	if decisionBytes, derr := os.ReadFile(filepath.Join(dir, "decision.json")); derr == nil {
+		var decisionHead struct {
+			SchemaVersion string `json:"schema_version"`
+		}
+		if json.Unmarshal(decisionBytes, &decisionHead) == nil && (decisionHead.SchemaVersion == DecisionPackageV7SchemaVersion || decisionHead.SchemaVersion == DecisionPackageV5SchemaVersion || decisionHead.SchemaVersion == DecisionPackageV6SchemaVersion) {
+			return rep, fmt.Errorf("agenttriage: replay %s: %w: decision.json schema_version %q carries multi-agent provenance; use PrepareAgentReplay (historical v3/v4 replay never opens a live v5 package)", dir, ErrAgentReplayRequired, decisionHead.SchemaVersion)
+		}
+	} else if !errors.Is(derr, os.ErrNotExist) {
+		return rep, fmt.Errorf("agenttriage: replay %s: cannot read decision.json: %w", dir, derr)
+	}
 
 	read := func(name string) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
@@ -552,6 +562,17 @@ func PrepareReplayWithOptions(ctx context.Context, runDir string, opts ReplayOpt
 	if decisionErr != nil && !errors.Is(decisionErr, os.ErrNotExist) {
 		return rep, fmt.Errorf("agenttriage: replay %s: cannot read decision.json: %w", dir, decisionErr)
 	}
+	if decisionPresent {
+		var decisionHead struct {
+			SchemaVersion string `json:"schema_version"`
+		}
+		if err := json.Unmarshal(decisionBytes, &decisionHead); err != nil {
+			return rep, fmt.Errorf("agenttriage: replay %s: decision.json does not parse: %w", dir, err)
+		}
+		if decisionHead.SchemaVersion == DecisionPackageV7SchemaVersion || decisionHead.SchemaVersion == DecisionPackageV5SchemaVersion || decisionHead.SchemaVersion == DecisionPackageV6SchemaVersion {
+			return rep, fmt.Errorf("agenttriage: replay %s: %w: decision.json schema_version %q carries multi-agent provenance; use PrepareAgentReplay (historical v3/v4 replay never opens a live v5 package)", dir, ErrAgentReplayRequired, decisionHead.SchemaVersion)
+		}
+	}
 	if decisionPresent && !stageDocLoaded {
 		return rep, fmt.Errorf("agenttriage: replay %s: decision.json requires stage0.json provenance", dir)
 	}
@@ -581,7 +602,9 @@ func PrepareReplayWithOptions(ctx context.Context, runDir string, opts ReplayOpt
 			return rep, fmt.Errorf("agenttriage: replay %s: decision.json does not parse: %w", dir, err)
 		}
 		decisionVersion := DecisionPackageSchemaVersion
-		if assessmentVersion == "assessment.v2" { decisionVersion = "decision-package.v3" }
+		if assessmentVersion == "assessment.v2" {
+			decisionVersion = "decision-package.v3"
+		}
 		if decisionHead.SchemaVersion != decisionVersion {
 			return rep, fmt.Errorf("agenttriage: replay %s: %w", dir, unsupportedLiveSchema("decision.json", decisionHead.SchemaVersion, decisionVersion))
 		}
@@ -608,19 +631,29 @@ func PrepareReplayWithOptions(ctx context.Context, runDir string, opts ReplayOpt
 		// Capture assertions after the decision snapshot: concurrent writers can
 		// only append, so every assertion referenced by these records is present.
 		assertions, aerr := ReadEnvironmentAssertions(dir, decision)
-		if aerr != nil { return rep, aerr }
+		if aerr != nil {
+			return rep, aerr
+		}
 		if len(assertions) > 0 {
 			unlock, err := flock.Shared(filepath.Join(dir, humanDecisionsLockName))
-			if err != nil { return rep, err }
+			if err != nil {
+				return rep, err
+			}
 			rep.environmentAssertionFiles, aerr = readEnvironmentAssertionFilesUnlocked(dir, decision)
 			unlock()
-			if aerr != nil { return rep, aerr }
+			if aerr != nil {
+				return rep, aerr
+			}
 		}
 		if decision.SchemaVersion == DecisionPackageSchemaVersion {
 			var captured []EnvironmentAssertion
-			for _, file := range rep.environmentAssertionFiles { captured = append(captured, file.Assertion) }
+			for _, file := range rep.environmentAssertionFiles {
+				captured = append(captured, file.Assertion)
+			}
 			projection, err := ApplyEnvironmentAssertions(decision, captured)
-			if err != nil { return rep, err }
+			if err != nil {
+				return rep, err
+			}
 			rep.HumanReviewProjection = &projection
 		}
 		rep.humanDecisionFiles = files
@@ -639,8 +672,12 @@ func PrepareReplayWithOptions(ctx context.Context, runDir string, opts ReplayOpt
 			return rep, fmt.Errorf("agenttriage: replay %s: read human decisions: %w", dir, derr)
 		}
 		assertionEntries, assertionErr := os.ReadDir(filepath.Join(dir, environmentAssertionsDirName))
-		if assertionErr == nil && len(assertionEntries) > 0 { return rep, fmt.Errorf("environment assertions exist without a decision.json") }
-		if assertionErr != nil && !errors.Is(assertionErr, os.ErrNotExist) { return rep, assertionErr }
+		if assertionErr == nil && len(assertionEntries) > 0 {
+			return rep, fmt.Errorf("environment assertions exist without a decision.json")
+		}
+		if assertionErr != nil && !errors.Is(assertionErr, os.ErrNotExist) {
+			return rep, assertionErr
+		}
 	}
 	if rep.Stability != nil && rep.Stability.Drift && decisionPresent {
 		return rep, fmt.Errorf("agenttriage: replay %s: drift: a drifted stability run must not carry a decision package", dir)
@@ -799,7 +836,9 @@ func PrepareReplayWithOptions(ctx context.Context, runDir string, opts ReplayOpt
 			defs = set.Definitions()
 		}
 		system := BuildPrompt(defs, audit.DetTools)
-		if assessmentVersion == "assessment.v2" { system = buildPhase1Prompt(defs, audit.DetTools) }
+		if assessmentVersion == "assessment.v2" {
+			system = buildPhase1Prompt(defs, audit.DetTools)
+		}
 		var replaySet MaterialSet
 		materialsPersisted := false
 		if b, rerr := os.ReadFile(filepath.Join(dir, "materials.json")); rerr == nil {
@@ -1060,13 +1099,13 @@ func PrepareReplayWithOptions(ctx context.Context, runDir string, opts ReplayOpt
 	}
 	if rep.SourceDecision != nil {
 		c := Composer{
-			RunID:           rep.SourceDecision.RunID,
+			RunID:            rep.SourceDecision.RunID,
 			historicalReplay: assessmentVersion == "assessment.v2",
-			ExecutionMode:   rep.SourceDecision.ExecutionMode,
-			RulesetHash:     rep.SourceDecision.Audit.RulesetHash,
-			Limits:          rep.SourceDecision.Audit.Limits,
-			BudgetResult:    rep.SourceDecision.TechnicalAssessment.BudgetResult,
-			StabilityResult: rep.SourceDecision.TechnicalAssessment.StabilityResult,
+			ExecutionMode:    rep.SourceDecision.ExecutionMode,
+			RulesetHash:      rep.SourceDecision.Audit.RulesetHash,
+			Limits:           rep.SourceDecision.Audit.Limits,
+			BudgetResult:     rep.SourceDecision.TechnicalAssessment.BudgetResult,
+			StabilityResult:  rep.SourceDecision.TechnicalAssessment.StabilityResult,
 			// Recomposition uses the recorded baseline default when the
 			// original package was built on a configured fallback; the
 			// replay environment may not carry the site config.
@@ -1642,7 +1681,9 @@ func (w ArtifactWriter) WriteReplay(ctx context.Context, outDir string, rep Repl
 		humanDecisionHashes = append(humanDecisionHashes, hashBytes(file.Bytes))
 	}
 	for _, file := range rep.environmentAssertionFiles {
-		if err := writeFileAtomic(ctx, filepath.Join(art.RootDir, environmentAssertionsDirName, file.Assertion.ID+".json"), file.Bytes); err != nil { return art, err }
+		if err := writeFileAtomic(ctx, filepath.Join(art.RootDir, environmentAssertionsDirName, file.Assertion.ID+".json"), file.Bytes); err != nil {
+			return art, err
+		}
 	}
 	if len(rep.humanDecisionFiles) > 0 || len(rep.environmentAssertionFiles) > 0 {
 		// The replay output is itself a readable run. Seed the collection
@@ -1680,11 +1721,13 @@ func (w ArtifactWriter) WriteReplay(ctx context.Context, outDir string, rep Repl
 		MachineDispositionMatch: axes.MachineDispositionMatch,
 		HumanDecisions:          append([]HumanDecisionRecord(nil), rep.HumanDecisions...),
 		HumanDecisionHashes:     humanDecisionHashes,
-		HumanReviewProjection: rep.HumanReviewProjection,
+		HumanReviewProjection:   rep.HumanReviewProjection,
 		Limitations:             rep.Limitations,
 		GeneratedAt:             stamp.Format(time.RFC3339),
 	}
-	for _, file := range rep.environmentAssertionFiles { doc.EnvironmentAssertionHashes = append(doc.EnvironmentAssertionHashes, hashBytes(file.Bytes)) }
+	for _, file := range rep.environmentAssertionFiles {
+		doc.EnvironmentAssertionHashes = append(doc.EnvironmentAssertionHashes, hashBytes(file.Bytes))
+	}
 	if err := writeJSONAtomic(ctx, filepath.Join(art.RootDir, "replay.json"), doc); err != nil {
 		return art, err
 	}

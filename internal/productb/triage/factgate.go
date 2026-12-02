@@ -25,6 +25,20 @@ type FactValidation struct {
 	Limitations []string             `json:"limitations,omitempty"`
 }
 
+// CapturedSourceSpans returns every exact source span the gate captured while
+// validating quotations. Persisting these alongside the observation archive is
+// what lets offline claim verification re-check a quotation without the working
+// tree.
+func (v FactValidation) CapturedSourceSpans() []CapturedSourceSpan {
+	var out []CapturedSourceSpan
+	for _, rc := range v.References {
+		if rc.CapturedSpan != nil {
+			out = append(out, *rc.CapturedSpan)
+		}
+	}
+	return out
+}
+
 // ReferenceCheck is the per-reference verdict. Status is a presence/binding
 // fact, not a semantic one: VALID means the cited fact resolves inside the
 // snapshot, never that the claim it supports is correct.
@@ -56,6 +70,14 @@ type ReferenceCheck struct {
 	// decision-fact providers, never by summary text and never as proof.
 	Tool          string `json:"tool,omitempty"`
 	ReachEvidence bool   `json:"reach_evidence,omitempty"`
+	// QuoteVerified records that a non-empty evidence quotation occurs
+	// verbatim inside CapturedSpan. A self-computed hash of invented text
+	// never sets it: the quotation must be present in the captured bytes.
+	QuoteVerified bool `json:"quote_verified,omitempty"`
+	// CapturedSpan is the exact source-span material the quotation was
+	// checked against. It is retained so offline replay can re-verify the
+	// quotation without the working tree.
+	CapturedSpan *CapturedSourceSpan `json:"captured_span,omitempty"`
 }
 
 // FactGate verifies the factual resolvability of the evidence an assessment
@@ -86,6 +108,302 @@ type FactGate struct {
 	Recorded *FactValidation
 }
 
+// ClaimVerificationRole is one role-local namespace of a claim-verification
+// request. Assertion ids and evidence ids are local to the frozen assessment
+// and the sealed session; two roles may legitimately use the same local id,
+// so the verifier never merges these slices.
+type ClaimVerificationRole struct {
+	Role      VerificationRole
+	SessionID string
+	// RunID is the role session's observation run identity. When set, an
+	// observation stamped with another run is foreign evidence.
+	RunID        string
+	Assessment   AgentAssessment
+	Observations []RecordedObservation
+	// CapturedSpans is the exact source-span material captured for this
+	// role's citations. Offline verification resolves quotations here
+	// instead of reading the working tree.
+	CapturedSpans []CapturedSourceSpan
+}
+
+// ClaimVerificationRequest is the in-memory request the triage-owned
+// ClaimVerifier answers. It carries the pinned case context, the frozen
+// role assessments and each role's captured evidence; no filesystem round
+// trip is part of the API. Snapshot/BuildContext pin the report, while
+// BuildContextHash and RunID pin the observation namespaces when known.
+type ClaimVerificationRequest struct {
+	FindingID        string
+	SnapshotHash     string
+	BuildContext     string
+	BuildContextHash string
+	Snapshot         SnapshotManifest
+	// ChallengeObservationRunID pins the challenge archive for live
+	// verification. Without it, challenge replay uses its historical rules.
+	ChallengeObservationRunID string
+	// Dependency is the same typed applicability fact the read-only tool
+	// exposes. Replay supplies it from the persisted stage0 artifact so a
+	// declared/build distinction is re-derived from captured inputs rather
+	// than from a live verifier default.
+	Dependency    *DependencyApplicability
+	Investigator  ClaimVerificationRole
+	BlindReviewer *ClaimVerificationRole
+}
+
+// ClaimVerifier is implemented by verify.AssessmentVerifier. It lives in
+// triage so the contract package never imports claimshape or verify back.
+// The returned report is code-owned and owner-qualified; an inability to
+// establish an assertion is recorded as UNVERIFIED, never converted into a
+// negative.
+type ClaimVerifier interface {
+	VerifyClaims(context.Context, ClaimVerificationRequest) (VerificationReport, error)
+}
+
+// ClaimObservationSink persists a role-qualified observation produced by live
+// re-derivation. The verifier has no archive of its own; without a sink a live
+// witness cited in a report exists only in memory and replay cannot reproduce
+// the result.
+type ClaimObservationSink interface {
+	RecordClaimObservation(RecordedObservation) error
+}
+
+// maxCapturedSourceSpanBytes bounds the exact span material retained for
+// offline quote re-verification. A citation whose span exceeds the bound is
+// reported as unavailable with a request to cite a bounded line range: the
+// gate never truncates the bytes a quotation is checked against.
+const maxCapturedSourceSpanBytes = 1 << 20
+
+// maxCapturedSourceFileBytes bounds the whole-file bytes retained with a
+// captured span. The file bytes are what bind the cited text to the pinned
+// snapshot hash; without them a fabricated span could pair invented Text with
+// a real FileSHA256.
+const maxCapturedSourceFileBytes = 8 << 20
+
+// CapturedSourceSpan is the exact bytes of one cited source span. Path,
+// StartLine and EndLine identify the citation; Text is the captured content
+// and SHA256 names exactly those bytes. FileText is the complete captured file
+// and FileSHA256 names its bytes, so Validate can prove Text is the exact cited
+// slice rather than merely self-consistent. FileSHA256 is additionally checked
+// against the snapshot manifest where the span is used. StartLine == 0 means
+// the citation named the whole file.
+type CapturedSourceSpan struct {
+	Path       string `json:"path"`
+	StartLine  int    `json:"start_line,omitempty"`
+	EndLine    int    `json:"end_line,omitempty"`
+	Text       string `json:"text"`
+	SHA256     string `json:"sha256"`
+	FileText   string `json:"file_text,omitempty"`
+	FileSHA256 string `json:"file_sha256,omitempty"`
+}
+
+// newCapturedSourceSpan builds a span and pins its exact text digest and the
+// complete file bytes it was cut from.
+func newCapturedSourceSpan(path string, start, end int, text, fileText, fileSHA string) CapturedSourceSpan {
+	return CapturedSourceSpan{
+		Path:       path,
+		StartLine:  start,
+		EndLine:    end,
+		Text:       text,
+		SHA256:     sourceSpanSHA(text),
+		FileText:   fileText,
+		FileSHA256: strings.TrimSpace(fileSHA),
+	}
+}
+
+// Validate checks the captured span's internal integrity: the cited text must
+// be the exact line slice of the retained file bytes, and both digests must
+// name their bytes. It cannot prove the retained file came from the pinned
+// snapshot; that binding is checked against the manifest where the span is
+// used.
+func (s CapturedSourceSpan) Validate() error {
+	if strings.TrimSpace(s.Path) == "" {
+		return fmt.Errorf("captured source span path is required")
+	}
+	if s.StartLine < 0 || s.EndLine < 0 {
+		return fmt.Errorf("captured source span lines cannot be negative")
+	}
+	if s.StartLine > 0 && s.EndLine < s.StartLine {
+		return fmt.Errorf("captured source span has reversed lines %d-%d", s.StartLine, s.EndLine)
+	}
+	if s.StartLine == 0 && s.EndLine != 0 {
+		return fmt.Errorf("whole-file captured span cannot carry an end line")
+	}
+	if s.Text == "" {
+		return fmt.Errorf("captured source span carries no text")
+	}
+	if len(s.Text) > maxCapturedSourceSpanBytes {
+		return fmt.Errorf("captured source span exceeds the %d-byte capture bound", maxCapturedSourceSpanBytes)
+	}
+	if strings.TrimSpace(s.SHA256) == "" {
+		return fmt.Errorf("captured source span sha256 is required")
+	}
+	if !strings.EqualFold(s.SHA256, sourceSpanSHA(s.Text)) {
+		return fmt.Errorf("captured source span sha256 does not match its text")
+	}
+	if s.FileText == "" {
+		return fmt.Errorf("captured source span carries no whole-file bytes")
+	}
+	if len(s.FileText) > maxCapturedSourceFileBytes {
+		return fmt.Errorf("captured source span file exceeds the %d-byte file bound", maxCapturedSourceFileBytes)
+	}
+	if strings.TrimSpace(s.FileSHA256) == "" {
+		return fmt.Errorf("captured source span file sha256 is required")
+	}
+	if !strings.EqualFold(s.FileSHA256, sourceSpanSHA(s.FileText)) {
+		return fmt.Errorf("captured source span file sha256 does not match its file bytes")
+	}
+	loc := fileLocator{path: s.Path, start: s.StartLine, end: s.EndLine}
+	fileText := []byte(s.FileText)
+	exact, ok := sourceSpanText(fileText, loc)
+	if !ok {
+		return fmt.Errorf("captured source span lines %d-%d cannot be resolved in its file bytes", s.StartLine, s.EndLine)
+	}
+	if string(exact) != s.Text {
+		return fmt.Errorf("captured source span text is not the exact cited file slice")
+	}
+	return nil
+}
+
+// ContainsQuote reports whether the exact quoted text occurs in the captured
+// bytes.
+func (s CapturedSourceSpan) ContainsQuote(quote string) bool {
+	return quote != "" && strings.Contains(s.Text, quote)
+}
+
+// coversLocator reports whether the span is the exact citation a parsed
+// locator names. Broader or narrower captures never substitute for the cited
+// range.
+func (s CapturedSourceSpan) coversLocator(loc fileLocator) bool {
+	if s.Path != loc.path {
+		return false
+	}
+	if loc.start == 0 {
+		return s.StartLine == 0
+	}
+	return s.StartLine == loc.start && s.EndLine == loc.end
+}
+
+func sourceSpanSHA(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
+func hasEvidenceQuote(quote string) bool {
+	return strings.TrimSpace(quote) != ""
+}
+
+// ValidateEvidenceSpan resolves one evidence entry against exact captured
+// source bytes. It is the shared implementation behind the fact gate and the
+// triage-owned ClaimVerifier: a non-empty quotation must occur verbatim in the
+// captured span, and offline mode never reads the working tree. The returned
+// ReferenceCheck is VALID only when the file is declared by the snapshot, the
+// span is the exact cited range and (when supplied) the quotation occurs in
+// it.
+func ValidateEvidenceSpan(ctx context.Context, m SnapshotManifest, ev EvidenceRef, captured []CapturedSourceSpan, offline bool) (ReferenceCheck, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ReferenceCheck{}, err
+	}
+	base := ReferenceCheck{
+		EvidenceID: ev.ID,
+		Locator:    strings.TrimSpace(ev.Locator),
+		Subject:    strings.TrimSpace(ev.Locator),
+		Scope:      factScopeEvidence,
+	}
+	if base.Subject == "" {
+		base.Subject = ev.ID
+	}
+	loc, err := parseFileLocator(ev.Locator)
+	if err != nil {
+		base.Status = FactInvalid
+		base.Reason = fmt.Sprintf("malformed file locator: %v", err)
+		return base, nil
+	}
+	decl := declaredFile(m, loc.path)
+	if decl == nil {
+		base.Status = FactInvalid
+		base.Reason = fmt.Sprintf("file %q is not declared in the snapshot manifest", loc.path)
+		return base, nil
+	}
+	// A whole-file identity citation (kind file, bare path, no quote) is a
+	// supported quote-free form. Offline it verifies against the pinned
+	// manifest hash instead of a captured span; requiring a span would
+	// reject exactly the evidence form the publication contract permits.
+	if canon, known := evidenceKindAliases[normalizeKind(ev.Kind)]; offline && known && canon == kindFile && loc.start == 0 && !hasEvidenceQuote(ev.Quote) {
+		if want := strings.TrimSpace(ev.SHA256); want != "" && !hashMatches(want, "", decl.SHA256) {
+			base.Status = FactConflicting
+			base.Reason = fmt.Sprintf("declared sha256 %q does not match the snapshot hash of %q", want, decl.Path)
+			return base, nil
+		}
+		base.Status = FactValid
+		return base, nil
+	}
+	for i := range captured {
+		span := captured[i]
+		if !span.coversLocator(loc) {
+			continue
+		}
+		base.CapturedSpan = &span
+		if err := span.Validate(); err != nil {
+			base.Status = FactInvalid
+			base.Reason = fmt.Sprintf("captured source span is invalid: %v", err)
+			return base, nil
+		}
+		if span.FileSHA256 == "" || !strings.EqualFold(span.FileSHA256, decl.SHA256) {
+			base.Status = FactConflicting
+			base.Reason = fmt.Sprintf("captured source span is not bound to the snapshot hash of %q", decl.Path)
+			return base, nil
+		}
+		if want := strings.TrimSpace(ev.SHA256); want != "" &&
+			!hashMatches(want, ev.Quote, span.SHA256) &&
+			!hashMatches(want, ev.Quote, span.FileSHA256) {
+			base.Status = FactConflicting
+			base.Reason = fmt.Sprintf("declared sha256 %q does not match the captured span or file hash of %q", want, decl.Path)
+			return base, nil
+		}
+		if hasEvidenceQuote(ev.Quote) && !span.ContainsQuote(ev.Quote) {
+			base.Status = FactInvalid
+			base.Reason = fmt.Sprintf("quoted text does not occur in the captured span of %q", decl.Path)
+			return base, nil
+		}
+		base.QuoteVerified = hasEvidenceQuote(ev.Quote)
+		base.Status = FactValid
+		return base, nil
+	}
+	if offline {
+		base.Status = FactInvalid
+		base.Reason = fmt.Sprintf("no captured source span for %q; offline verification cannot re-read the working tree", loc.path)
+		return base, nil
+	}
+	if strings.TrimSpace(m.Repository) == "" {
+		base.Status = FactUnavailable
+		base.Reason = "finding provides no repository snapshot"
+		return base, nil
+	}
+	root, rerr := canonicalDir(m.Repository)
+	if rerr != nil || root == "" {
+		base.Status = FactUnavailable
+		base.Reason = "snapshot repository root cannot be resolved"
+		return base, nil
+	}
+	abs, inside, rerr := resolveDeclaredPath(root, loc.path)
+	if rerr != nil {
+		base.Status = FactUnavailable
+		base.Reason = fmt.Sprintf("declared file %q can no longer be resolved: %v", loc.path, rerr)
+		return base, nil
+	}
+	if !inside {
+		base.Status = FactInvalid
+		base.Reason = fmt.Sprintf("file %q resolves outside the snapshot root", loc.path)
+		return base, nil
+	}
+	rc := verifyFileEntry(ctx, ev, *decl, abs, loc)
+	base.Status, base.Reason = rc.Status, rc.Reason
+	base.QuoteVerified, base.CapturedSpan = rc.QuoteVerified, rc.CapturedSpan
+	return base, nil
+}
+
 // Validate checks the assessment's evidence bindings against the immutable
 // snapshot manifest and returns the aggregate validation status:
 //
@@ -107,7 +425,7 @@ func (g FactGate) Validate(ctx context.Context, in FindingInput, m SnapshotManif
 	// re-derivation — provided it is internally consistent and covers the
 	// assessment's evidence ids.
 	if g.Offline && g.Recorded != nil {
-		return g.replayRecordedValidation(*g.Recorded, a)
+		return g.replayRecordedValidation(*g.Recorded, a, m)
 	}
 
 	if a.SchemaVersion != "" && a.SchemaVersion != AssessmentSchemaVersion {
@@ -260,7 +578,7 @@ func (g FactGate) Validate(ctx context.Context, in FindingInput, m SnapshotManif
 // from the checks: a recorded status that disagrees is inconsistent
 // recorded data, so the replay returns FAILED and the caller surfaces a
 // drift error — never a different verdict.
-func (g FactGate) replayRecordedValidation(rec FactValidation, a Assessment) FactValidation {
+func (g FactGate) replayRecordedValidation(rec FactValidation, a Assessment, m SnapshotManifest) FactValidation {
 	byID := map[string]EvidenceRef{}
 	for _, ev := range a.Evidence {
 		if ev.ID != "" {
@@ -291,6 +609,11 @@ func (g FactGate) replayRecordedValidation(rec FactValidation, a Assessment) Fac
 				fresh, _ := g.checkDetObservation(ev, id, sha)
 				rc.Status, rc.Reason = fresh.Status, fresh.Reason
 				rc.Tool, rc.ReachEvidence = fresh.Tool, fresh.ReachEvidence
+			}
+			if err := revalidateCapturedQuote(rc, ev, &m); err != nil {
+				rc.Status = FactInvalid
+				rc.Reason = err.Error()
+				rc.QuoteVerified = false
 			}
 		}
 		switch rc.Status {
@@ -345,6 +668,69 @@ func (g FactGate) replayRecordedValidation(rec FactValidation, a Assessment) Fac
 		out.Status = ValidationComplete
 	}
 	return out
+}
+
+// revalidateCapturedQuote re-checks a recorded check's quotation against the
+// span material the source run captured. A recorded VALID check that carries
+// a quotation but no captured span cannot be re-verified offline and is
+// invalid: the stored hash of invented text must never launder the quote.
+func revalidateCapturedQuote(rc *ReferenceCheck, ev EvidenceRef, m *SnapshotManifest) error {
+	// Only source/file evidence has a captured-span contract. Advisory,
+	// component, revision and other contextual citations are accepted by live
+	// verification without a source span; replay must not invent a stricter
+	// requirement and reject a run that was valid live.
+	if !IsSourceEvidence(ev.Kind, ev.Locator) {
+		return nil
+	}
+	// Observation references carry their own payload digest; a quotation
+	// attached to one is checked by the claim verifier against that payload,
+	// not against a captured source span.
+	if _, _, isObservation := parseDetLocator(ev.Locator); isObservation {
+		return nil
+	}
+	if rc.CapturedSpan == nil {
+		if hasEvidenceQuote(ev.Quote) {
+			return fmt.Errorf("recorded fact validation has no captured span for the cited quotation")
+		}
+		rc.QuoteVerified = false
+		return nil
+	}
+	if err := rc.CapturedSpan.Validate(); err != nil {
+		return fmt.Errorf("recorded captured span is invalid: %v", err)
+	}
+	loc, err := parseFileLocator(ev.Locator)
+	if err != nil {
+		return fmt.Errorf("recorded captured span cannot bind locator %q: %v", ev.Locator, err)
+	}
+	if !rc.CapturedSpan.coversLocator(loc) {
+		return fmt.Errorf("recorded captured span does not cover the cited locator %q", ev.Locator)
+	}
+	if strings.TrimSpace(rc.CapturedSpan.FileSHA256) == "" {
+		return fmt.Errorf("recorded captured span is not bound to a whole-file snapshot hash")
+	}
+	if want := strings.TrimSpace(ev.SHA256); want != "" &&
+		!hashMatches(want, ev.Quote, rc.CapturedSpan.SHA256) &&
+		!hashMatches(want, ev.Quote, rc.CapturedSpan.FileSHA256) {
+		return fmt.Errorf("recorded fact validation declares sha256 %q that does not match its captured span", want)
+	}
+	if m != nil {
+		if m.ContentHash != "" && strings.TrimSpace(rc.SnapshotHash) != "" &&
+			!strings.EqualFold(rc.SnapshotHash, m.ContentHash) {
+			return fmt.Errorf("recorded captured span belongs to snapshot %q, not the pinned %q", rc.SnapshotHash, m.ContentHash)
+		}
+		decl := declaredFile(*m, loc.path)
+		if decl == nil {
+			return fmt.Errorf("recorded captured span cites %q, which is not declared in the snapshot manifest", loc.path)
+		}
+		if rc.CapturedSpan.FileSHA256 == "" || !strings.EqualFold(rc.CapturedSpan.FileSHA256, decl.SHA256) {
+			return fmt.Errorf("recorded captured span is not bound to the snapshot hash of %q", decl.Path)
+		}
+	}
+	if hasEvidenceQuote(ev.Quote) && !rc.CapturedSpan.ContainsQuote(ev.Quote) {
+		return fmt.Errorf("quoted text does not occur in the recorded captured span of %q", loc.path)
+	}
+	rc.QuoteVerified = hasEvidenceQuote(ev.Quote)
+	return nil
 }
 
 // Canonical evidence kinds. The gate's contract knows only these; every
@@ -435,6 +821,38 @@ func normalizeKind(kind string) string {
 	return b.String()
 }
 
+// IsSourceEvidence reports whether a citation names source/file material whose
+// quotation is bound to an exact captured span. Advisory, component, revision,
+// artifact and observation citations are contextual evidence for the claim
+// verifier and do not carry that capture contract. Missing or unrecognized
+// kinds fall back to the locator's file shape.
+// IsWholeFileIdentity reports whether the evidence is the quote-free
+// whole-file identity form shared by the artifact validator and claim
+// verification: kind "file" (or an alias) with no quotation. The file must
+// still be declared by the snapshot and its digest checked by
+// ValidateEvidenceSpan.
+func IsWholeFileIdentity(kind, quote string) bool {
+	if strings.TrimSpace(quote) != "" {
+		return false
+	}
+	canon, ok := evidenceKindAliases[normalizeKind(kind)]
+	return ok && canon == kindFile
+}
+
+func IsSourceEvidence(kind, locator string) bool {
+	if strings.TrimSpace(kind) == "" {
+		_, err := parseFileLocator(locator)
+		return err == nil
+	}
+	if canon, ok := evidenceKindAliases[normalizeKind(kind)]; ok {
+		return canon == kindSourceSpan || canon == kindFile
+	}
+	// An unrecognized kind is contextual unless its locator is unambiguously
+	// a file shape, which is how live verification infers source material.
+	_, err := parseFileLocator(locator)
+	return err == nil
+}
+
 // checkEvidence verifies a single evidence entry and returns its check plus
 // an optional limitation describing why the fact could not be established.
 // The kind is first normalized through the synonym table; when it remains
@@ -498,9 +916,7 @@ func (g FactGate) checkEvidence(ctx context.Context, in FindingInput, m Snapshot
 	if id, sha, ok := parseDetLocator(ev.Locator); ok {
 		base.Subject = id
 		rc, rcLim := g.checkDetObservation(ev, id, sha)
-		base.Status, base.Reason = rc.Status, rc.Reason
-		base.Tool, base.ReachEvidence = rc.Tool, rc.ReachEvidence
-		base.ExpectedRepair = rc.ExpectedRepair
+		applyReferenceCheck(&base, rc)
 		var lim string
 		if !detLocatorKinds[norm] {
 			lim = fmt.Sprintf("evidence %s: kind %q does not name a tool observation; evidence kind was inferred from the locator shape", ev.ID, ev.Kind)
@@ -538,7 +954,7 @@ func (g FactGate) checkEvidence(ctx context.Context, in FindingInput, m Snapshot
 			} else {
 				rc = g.checkFile(ctx, m, ev)
 			}
-			base.Status, base.Reason = rc.Status, rc.Reason
+			applyReferenceCheck(&base, rc)
 			return base, fmt.Sprintf("evidence %s: observation kind %q carries a file locator; evidence kind was inferred from the locator shape", ev.ID, ev.Kind)
 		}
 		base.Status = FactUnavailable
@@ -586,12 +1002,22 @@ func (g FactGate) checkEvidence(ctx context.Context, in FindingInput, m Snapshot
 		}
 	}
 	base.Status, base.Reason = rc.Status, rc.Reason
+	base.QuoteVerified, base.CapturedSpan = rc.QuoteVerified, rc.CapturedSpan
 	if norm != normalizeKind(canon) {
 		lim = joinLimitation(
 			fmt.Sprintf("evidence %s: kind %q is not a canonical evidence kind; evidence kind was inferred from the locator shape", ev.ID, ev.Kind),
 			lim)
 	}
 	return base, lim
+}
+
+// applyReferenceCheck merges a derived check into the evidence-shaped base,
+// including the captured span material the quotation was verified against.
+func applyReferenceCheck(base *ReferenceCheck, rc ReferenceCheck) {
+	base.Status, base.Reason = rc.Status, rc.Reason
+	base.Tool, base.ReachEvidence = rc.Tool, rc.ReachEvidence
+	base.ExpectedRepair = rc.ExpectedRepair
+	base.QuoteVerified, base.CapturedSpan = rc.QuoteVerified, rc.CapturedSpan
 }
 
 // inferEvidenceKind resolves an unrecognized evidence kind by the shape of
@@ -1162,6 +1588,9 @@ func checkFilePinned(m SnapshotManifest, ev EvidenceRef) ReferenceCheck {
 	if decl == nil {
 		return fail(FactInvalid, "file %q is not declared in the snapshot manifest", loc.path)
 	}
+	if hasEvidenceQuote(ev.Quote) {
+		return fail(FactUnavailable, "offline quotation verification needs the recorded captured span; replay without recorded validation cannot re-read the working tree")
+	}
 	if want := strings.TrimSpace(ev.SHA256); want != "" && !hashMatches(want, ev.Quote, decl.SHA256) {
 		return fail(FactConflicting, "declared sha256 %q does not match the snapshot hash of %q", want, decl.Path)
 	}
@@ -1253,7 +1682,78 @@ func verifyFileEntry(ctx context.Context, ev EvidenceRef, decl SnapshotFile, abs
 	if loc.start != 0 && loc.end > lines {
 		return fail(FactInvalid, "lines %d-%d exceed %q which has %d lines", loc.start, loc.end, decl.Path, lines)
 	}
-	return ReferenceCheck{Status: FactValid}
+	if !hasEvidenceQuote(ev.Quote) {
+		return ReferenceCheck{Status: FactValid}
+	}
+	span, status, reason := captureFileSpan(ctx, abs, decl, loc, ev.Quote)
+	if status != FactValid {
+		return fail(status, "%s", reason)
+	}
+	return ReferenceCheck{Status: FactValid, QuoteVerified: true, CapturedSpan: &span}
+}
+
+// captureFileSpan reads the exact cited span and proves the quotation occurs
+// in those bytes. The captured text is retained for offline re-verification;
+// a span larger than the capture bound is reported unavailable instead of
+// being truncated, because a truncated capture could not prove the quotation
+// was inside the cited range. The caller has already verified the whole-file
+// hash and line bounds.
+func captureFileSpan(ctx context.Context, abs string, decl SnapshotFile, loc fileLocator, quote string) (CapturedSourceSpan, FactStatus, string) {
+	if err := ctx.Err(); err != nil {
+		return CapturedSourceSpan{}, FactUnavailable, err.Error()
+	}
+	content, err := os.ReadFile(abs)
+	if err != nil {
+		return CapturedSourceSpan{}, FactUnavailable, fmt.Sprintf("file %q cannot be read: %v", decl.Path, err)
+	}
+	if len(content) > maxCapturedSourceFileBytes {
+		return CapturedSourceSpan{}, FactUnavailable, fmt.Sprintf("file %q is too large to capture exactly; cite a bounded line range", decl.Path)
+	}
+	text, ok := sourceSpanText(content, loc)
+	if !ok {
+		return CapturedSourceSpan{}, FactInvalid, fmt.Sprintf("lines %d-%d cannot be resolved in %q", loc.start, loc.end, decl.Path)
+	}
+	if len(text) > maxCapturedSourceSpanBytes {
+		return CapturedSourceSpan{}, FactUnavailable, fmt.Sprintf("cited span of %q is too large to capture exactly; cite a bounded line range", decl.Path)
+	}
+	if !strings.Contains(string(text), quote) {
+		return CapturedSourceSpan{}, FactInvalid, fmt.Sprintf("quoted text does not occur in the cited span of %q", decl.Path)
+	}
+	return newCapturedSourceSpan(decl.Path, loc.start, loc.end, string(text), string(content), decl.SHA256), FactValid, ""
+}
+
+// sourceSpanText returns the exact bytes of the cited line range. A locator
+// with no line suffix names the whole file. Lines are 1-based and inclusive;
+// a trailing newline is part of the captured line.
+func sourceSpanText(content []byte, loc fileLocator) ([]byte, bool) {
+	if loc.start == 0 {
+		return content, true
+	}
+	start := -1
+	line := 1
+	for i := 0; i <= len(content); i++ {
+		if start < 0 && line == loc.start {
+			start = i
+		}
+		if line == loc.end {
+			if i == len(content) {
+				if start < 0 {
+					return nil, false
+				}
+				return content[start:], true
+			}
+			if content[i] == '\n' {
+				return content[start : i+1], true
+			}
+		}
+		if i < len(content) && content[i] == '\n' {
+			line++
+		}
+	}
+	if start >= 0 && line >= loc.start {
+		return content[start:], true
+	}
+	return nil, false
 }
 
 // hashMatches accepts a declared sha256 when it matches either the pinned

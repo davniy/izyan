@@ -2,6 +2,7 @@ package repository
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -88,6 +89,143 @@ func CaptureContentManifest(root string) ([]byte, error) {
 		writeCanonicalEntry(&buf, e.rel, e.kind, e.mode, e.length, e.payload)
 	}
 	return buf.Bytes(), nil
+}
+
+// ContentManifestLimits bounds a cancellable manifest capture. Every field is
+// mandatory: an unbounded zero value is never interpreted as unlimited.
+type ContentManifestLimits struct {
+	MaxEntries     int
+	MaxFileBytes   int64
+	MaxTotalBytes  int64
+	MaxOutputBytes int
+}
+
+// CaptureContentManifestBounded is the bounded, cancellable variant used by
+// evidence acquisition. It streams every admitted file through a checked
+// reader, never buffers file content, and refuses a tree that exceeds any
+// limit rather than producing a partial manifest.
+func CaptureContentManifestBounded(ctx context.Context, root string, limits ContentManifestLimits) ([]byte, error) {
+	if limits.MaxEntries <= 0 || limits.MaxFileBytes <= 0 || limits.MaxTotalBytes <= 0 || limits.MaxOutputBytes <= 0 {
+		return nil, errors.New("bounded manifest capture requires positive entry, file, total and output limits")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	abs, err = filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "%s\n", contentHashVersion)
+	if buf.Len() > limits.MaxOutputBytes {
+		return nil, fmt.Errorf("manifest output exceeds %d bytes", limits.MaxOutputBytes)
+	}
+	entries := 0
+	var total int64
+	err = filepath.WalkDir(abs, func(name string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel, rerr := filepath.Rel(abs, name)
+		if rerr != nil {
+			return rerr
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == "." {
+			return nil
+		}
+		if d.Name() == ".git" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if err := validateManifestPath(rel); err != nil {
+			return fmt.Errorf("invalid snapshot path %q: %w", rel, err)
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return ierr
+		}
+		entries++
+		if entries > limits.MaxEntries {
+			return fmt.Errorf("manifest entries exceed %d", limits.MaxEntries)
+		}
+		var kind, payload string
+		var length int64
+		switch {
+		case d.IsDir():
+			kind = "dir"
+		case info.Mode()&os.ModeSymlink != 0:
+			target, lerr := os.Readlink(name)
+			if lerr != nil {
+				return lerr
+			}
+			kind, payload, length = "symlink", target, int64(len(target))
+		default:
+			sum, size, herr := hashFileLimited(ctx, name, limits.MaxFileBytes, limits.MaxTotalBytes-total)
+			if herr != nil {
+				return herr
+			}
+			total += size
+			kind, payload, length = "file", sum, size
+		}
+		if buf.Len() > limits.MaxOutputBytes {
+			return fmt.Errorf("manifest output exceeds %d bytes", limits.MaxOutputBytes)
+		}
+		writeCanonicalEntry(&buf, rel, kind, info.Mode(), length, payload)
+		if buf.Len() > limits.MaxOutputBytes {
+			return fmt.Errorf("manifest output exceeds %d bytes", limits.MaxOutputBytes)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func hashFileLimited(ctx context.Context, name string, maxFile, remainingTotal int64) (string, int64, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	bufp := make([]byte, 64<<10)
+	var size int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", 0, err
+		}
+		n, rerr := f.Read(bufp)
+		if n > 0 {
+			size += int64(n)
+			if size > maxFile {
+				return "", 0, fmt.Errorf("file %s exceeds the %d-byte manifest limit", name, maxFile)
+			}
+			if size > remainingTotal {
+				return "", 0, fmt.Errorf("manifest source bytes exceed the total read limit")
+			}
+			if _, werr := h.Write(bufp[:n]); werr != nil {
+				return "", 0, werr
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return "", 0, rerr
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), size, nil
 }
 
 // ValidateContentManifest parses raw manifest bytes, validates framing, path confinement,
@@ -286,8 +424,11 @@ func collectTreeEntries(root string) ([]treeEntry, error) {
 			return nil
 		}
 		// .git administrative metadata is not part of the snapshot content.
-		if d.IsDir() && d.Name() == ".git" {
-			return filepath.SkipDir
+		if d.Name() == ".git" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		// Validate the original filesystem name before t1 framing can reinterpret
 		// tabs/newlines in a name as fields or additional manifest entries.
@@ -380,8 +521,11 @@ func VerifyContained(root string) error {
 			return rerr
 		}
 		rel = filepath.ToSlash(rel)
-		if d.IsDir() && d.Name() == ".git" {
-			return filepath.SkipDir
+		if d.Name() == ".git" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		info, ierr := d.Info()
 		if ierr != nil {

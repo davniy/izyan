@@ -334,6 +334,31 @@ func (w ArtifactWriter) WriteVEXProjection(ctx context.Context, outDir string, p
 // denied projection to the run's append-only audit log. It writes no
 // vex.json; a refusal is a limitation of the optional artifact, never a
 // statement and never an error channel entry.
+// RecordAgentVEXProjectionDenial appends the refusal reason for one
+// decision-package.v6 projection to the run's append-only audit log. The
+// projection boundary always denies a triage answer; a refusal writes no
+// vex.json and is never a statement or a technical failure.
+func (w ArtifactWriter) RecordAgentVEXProjectionDenial(ctx context.Context, runDir string, pkg AgentDecisionPackage, cause error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(runDir) == "" {
+		return errors.New("agenttriage: VEX projection: run directory is required")
+	}
+	stamp := w.now().UTC()
+	return appendAuditLog(ctx, filepath.Join(runDir, "audit", "events.jsonl"), []AuditEvent{{
+		Type:        AuditEventVEXProjection,
+		Timestamp:   stamp,
+		RunID:       pkg.RunID,
+		Status:      "denied",
+		Scope:       pkg.FindingID,
+		Limitations: []string{shortErr(cause.Error())},
+	}}, pkg.RunID, stamp)
+}
+
 func (w ArtifactWriter) RecordVEXProjectionDenial(ctx context.Context, outDir string, pkg DecisionPackage, cause error) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -357,4 +382,22 @@ func (w ArtifactWriter) RecordVEXProjectionDenial(ctx context.Context, outDir st
 		Scope:       pkg.FindingID,
 		Limitations: []string{shortErr(cause.Error())},
 	}}, pkg.RunID, stamp)
+}
+
+// ProjectAgentVEX is the explicit boundary between decision-package.v5/v7
+// triage resolution and the proof-bound VEX projection. A v5 resolution —
+// including an authorized AGENT_AUTO CLOSE — is an operational triage
+// decision, not a deterministic checker proof, so it can never become a
+// not_affected statement. This function always denies; the proof-bound
+// ProjectVEX path above remains the only triage VEX admission and requires
+// deterministic facts. Keeping the denial here makes the boundary callable
+// and testable instead of relying on a type mismatch alone.
+func ProjectAgentVEX(p AgentDecisionPackage) (VEXProjection, error) {
+	if err := p.Validate(); err != nil {
+		return VEXProjection{}, fmt.Errorf("agenttriage: VEX projection: decision package invalid: %w", err)
+	}
+	return VEXProjection{}, fmt.Errorf(
+		"%w: decision-package.v5/v7 outcome %s with authority %s is a triage resolution, not a checker-proved not_affected statement",
+		ErrVEXProjectionDenied, p.Resolution.Outcome, p.Resolution.Authority,
+	)
 }

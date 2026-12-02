@@ -9,6 +9,8 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -56,6 +58,39 @@ func writeBuildManifest(t *testing.T, build map[string]any) string {
 	return path
 }
 
+// Exercise the prepared-input CLI up to the first model request. Stage 0
+// must persist the selected build even when the provider is unavailable.
+func TestTriagePreparedMaterialsUseDeclaredBuild(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	triageEnv(t, srv.URL)
+	repo, err := filepath.Abs(filepath.Join("..", "..", "testdata", "scopelib"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "prepared-materials"
+	input := writeFindings(t, triageFinding(id, repo))
+	build := operatorBuild("linux", "amd64", []string{"netgo"}, false)
+	inputs := writeFindings(t, map[string]any{
+		"schema_version": "investigation-inputs.v1",
+		"build":          build,
+		"release_scope": map[string]any{
+			"target": build, "kind": "library-root", "module_root": ".", "entrypoint": "./liba",
+		},
+	})
+	out := t.TempDir()
+	err = runTriage([]string{"--input", input, "--investigation-inputs", inputs, "--out", out, "--decision-mode", "agent_auto"})
+	wantExit(t, err, triage.ExitCodeError)
+	var materials triage.MaterialSet
+	if err := json.Unmarshal(assertFile(t, filepath.Join(runDir(t, out, id), "materials.json")), &materials); err != nil {
+		t.Fatal(err)
+	}
+	b := materials.PackageBuild
+	if b == nil || b.GOOS != "linux" || b.GOARCH != "amd64" || b.CGOEnabled || strings.Join(b.BuildTags, ",") != "netgo" {
+		t.Fatalf("measured package build = %+v, want linux/amd64, cgo disabled, tags [netgo]", b)
+	}
+}
+
 // recordedMessage is the part of a raw-agent transcript the target tests
 // inspect: role plus the exact content the model saw or the tool returned.
 type recordedMessage struct {
@@ -85,30 +120,41 @@ func readTranscript(t *testing.T, dir string) recordedTranscript {
 // agent actually received from the evidence session.
 func recordedSnapshot(t *testing.T, dir string) domain.ProductSnapshot {
 	t.Helper()
-	for _, msg := range readTranscript(t, dir).Messages {
-		if msg.Role != "tool" {
-			continue
+	var doc struct {
+		Sessions []struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		} `json:"sessions"`
+	}
+	if err := json.Unmarshal(assertFile(t, filepath.Join(dir, "agent-transcripts.json")), &doc); err != nil {
+		t.Fatalf("agent-transcripts.json: %v", err)
+	}
+	for _, session := range doc.Sessions {
+		for _, msg := range session.Messages {
+			if msg.Role != "tool" {
+				continue
+			}
+			var obs triage.ToolObservation
+			if err := json.Unmarshal([]byte(msg.Content), &obs); err != nil {
+				continue
+			}
+			if obs.Tool != "get_product_snapshot" || len(obs.Data) == 0 {
+				continue
+			}
+			var evidence struct {
+				Data json.RawMessage `json:"data"`
+			}
+			if err := json.Unmarshal(obs.Data, &evidence); err != nil || len(evidence.Data) == 0 {
+				t.Fatalf("get_product_snapshot observation payload: %v", err)
+			}
+			var snap domain.ProductSnapshot
+			if err := json.Unmarshal(evidence.Data, &snap); err != nil {
+				t.Fatalf("get_product_snapshot data: %v", err)
+			}
+			return snap
 		}
-		var obs triage.ToolObservation
-		if err := json.Unmarshal([]byte(msg.Content), &obs); err != nil {
-			continue
-		}
-		if obs.Tool != "get_product_snapshot" || len(obs.Data) == 0 {
-			continue
-		}
-		// ToolObservation.Data is the serialized evidence Observation;
-		// its own `data` member carries the product snapshot.
-		var evidence struct {
-			Data json.RawMessage `json:"data"`
-		}
-		if err := json.Unmarshal(obs.Data, &evidence); err != nil || len(evidence.Data) == 0 {
-			t.Fatalf("get_product_snapshot observation payload: %v", err)
-		}
-		var snap domain.ProductSnapshot
-		if err := json.Unmarshal(evidence.Data, &snap); err != nil {
-			t.Fatalf("get_product_snapshot data: %v", err)
-		}
-		return snap
 	}
 	t.Fatal("recorded run has no get_product_snapshot observation")
 	return domain.ProductSnapshot{}
@@ -213,12 +259,24 @@ func TestTriageTargetOverridesHost(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv, _ := fakeTriageLLM(t, detThenAssessment(cliAssessmentDet))
+			srv := fakeAgentAutoLLM(t, func(_, model string, call int) autoReply {
+				if model == "triage-model" {
+					return autoReply{content: cliAgentAutoJSON(t, cliAgentAutoNegative(nil))}
+				}
+				switch call {
+				case 0:
+					return autoReply{content: cliAgentAutoJSON(t, cliAgentAutoNegative(nil))}
+				case 1:
+					return autoReply{toolCalls: cliAgentAutoToolCall("challenge-1", "get_product_snapshot")}
+				default:
+					return autoReply{content: cliAgentAutoJSON(t, cliAgentAutoReview())}
+				}
+			})
 			triageEnv(t, srv.URL)
 			repo := cliFixtureRepo(t)
 			input := tc.input(t, "target-host-1", repo)
 			out := filepath.Join(t.TempDir(), "out")
-			args := []string{"--input", input, "--out", out}
+			args := []string{"--input", input, "--out", out, "--decision-mode", "agent_auto"}
 			if tc.name == "bundle declaration" {
 				args = append(args, "--investigation-inputs", writeBuildManifest(t, operatorBuild("linux", "amd64", []string{"netgo"}, true)))
 			}
@@ -252,16 +310,6 @@ func TestTriageTargetOverridesHost(t *testing.T) {
 			if strings.Contains(msg, `"analysis_context_only":true`) {
 				t.Fatalf("agent data message marks an identified target as analysis context only: %s", msg)
 			}
-
-			events := detToolEvents(t, dir)
-			if len(events) == 0 {
-				t.Fatal("run recorded no det_tools audit event")
-			}
-			lines := buildAuditLines(events)[0]
-			if len(lines) != 1 || !strings.Contains(lines[0], "product build target: linux/amd64") ||
-				!strings.Contains(lines[0], "tags=[netgo]") || !strings.Contains(lines[0], "cgo=true") {
-				t.Fatalf("det_tools audit does not describe the declared build: %v", lines)
-			}
 		})
 	}
 }
@@ -272,7 +320,19 @@ func TestTriageTargetOverridesHost(t *testing.T) {
 // audit keeps the distinction, and build-dependent negative admission still
 // rejects the recorded snapshot.
 func TestTriageMissingTargetRemainsAnalysisContext(t *testing.T) {
-	srv, _ := fakeTriageLLM(t, detThenAssessment(cliAssessmentDet))
+	srv := fakeAgentAutoLLM(t, func(_, model string, call int) autoReply {
+		if model == "triage-model" {
+			return autoReply{content: cliAgentAutoJSON(t, cliAgentAutoPositive())}
+		}
+		switch call {
+		case 0:
+			return autoReply{content: cliAgentAutoJSON(t, cliAgentAutoPositive())}
+		case 1:
+			return autoReply{toolCalls: cliAgentAutoToolCall("challenge-1", "get_product_snapshot")}
+		default:
+			return autoReply{content: cliAgentAutoJSON(t, cliAgentAutoPositiveReview())}
+		}
+	})
 	triageEnv(t, srv.URL)
 	repo := cliFixtureRepo(t)
 	finding := triageFinding("missing-target-1", repo)
@@ -280,7 +340,7 @@ func TestTriageMissingTargetRemainsAnalysisContext(t *testing.T) {
 	finding["target"].(map[string]any)["toolchain"] = "go1.25.8"
 	input := writeFindings(t, finding)
 	out := filepath.Join(t.TempDir(), "out")
-	if err := runTriage([]string{"--input", input, "--out", out}); err != nil {
+	if err := runTriage([]string{"--input", input, "--out", out, "--decision-mode", "agent_auto"}); err != nil {
 		t.Fatalf("triage without a target: %v", err)
 	}
 	dir := runDir(t, out, "missing-target-1")
@@ -310,15 +370,6 @@ func TestTriageMissingTargetRemainsAnalysisContext(t *testing.T) {
 	}
 	if !strings.Contains(msg, `"analysis_context_only":true`) || strings.Contains(msg, `"product_target"`) {
 		t.Fatalf("agent build context does not distinguish host analysis from a product target: %s", msg)
-	}
-
-	events := detToolEvents(t, dir)
-	if len(events) == 0 {
-		t.Fatal("run recorded no det_tools audit event")
-	}
-	lines := buildAuditLines(events)[0]
-	if len(lines) != 1 || !strings.Contains(lines[0], "no product build target was identified") {
-		t.Fatalf("det_tools audit does not record the absent product target: %v", lines)
 	}
 
 	// No target was invented from the finding's claimed toolchain or go.mod.
@@ -380,18 +431,23 @@ func TestTriageTargetConflictRejected(t *testing.T) {
 	}
 }
 
-// TestTriageRetriesKeepBuildIdentity proves one resolved build selection is
-// shared by every stability attempt: each attempt's det_tools audit and its
-// agent-visible data message carry the same target.
+// TestTriageRetriesKeepBuildIdentity: the v7 LLM-first sequence is one fixed
+// investigation/review pass. A configured historical stability_retries value
+// must not add a semantic rerun; the resolved build identity still travels in
+// the invariant investigator prompt.
 func TestTriageRetriesKeepBuildIdentity(t *testing.T) {
-	srv, _ := fakeTriageLLM(t, func(call int) triageReply {
-		if call%2 == 0 {
-			return triageReply{toolCalls: []map[string]any{{
-				"id": "call-1", "type": "function",
-				"function": map[string]any{"name": "get_product_snapshot", "arguments": "{}"},
-			}}}
+	srv := fakeAgentAutoLLM(t, func(_, model string, call int) autoReply {
+		if model == "triage-model" {
+			return autoReply{content: cliAgentAutoJSON(t, cliAgentAutoPositive())}
 		}
-		return triageReply{content: cliAssessmentDet}
+		switch call {
+		case 0:
+			return autoReply{content: cliAgentAutoJSON(t, cliAgentAutoPositive())}
+		case 1:
+			return autoReply{toolCalls: cliAgentAutoToolCall("challenge-1", "get_product_snapshot")}
+		default:
+			return autoReply{content: cliAgentAutoJSON(t, cliAgentAutoPositiveReview())}
+		}
 	})
 	triageEnv(t, srv.URL)
 	config := filepath.Join(t.TempDir(), "triage-site.json")
@@ -400,34 +456,30 @@ func TestTriageRetriesKeepBuildIdentity(t *testing.T) {
 	}
 	input := writeFindings(t, findingWithBuild("retry-target-1", cliFixtureRepo(t), operatorBuild("linux", "amd64", []string{"netgo"}, true)))
 	out := filepath.Join(t.TempDir(), "out")
-	if err := runTriage([]string{"--input", input, "--out", out, "--config", config}); err != nil {
-		t.Fatalf("triage with a stability retry: %v", err)
+	if err := runTriage([]string{"--input", input, "--out", out, "--config", config, "--decision-mode", "agent_auto"}); err != nil {
+		t.Fatalf("triage with a configured stability retry: %v", err)
 	}
 	dir := runDir(t, out, "retry-target-1")
 
-	events := detToolEvents(t, dir)
-	if len(events) != 2 {
-		t.Fatalf("det_tools events = %d, want one per attempt (2)", len(events))
+	pkg, err := triage.DecodeAgentDecisionPackageJSON(assertFile(t, filepath.Join(dir, "decision.json")))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if events[0].Attempt != 0 || events[1].Attempt != 2 {
-		t.Fatalf("det_tools attempts = %d,%d, want 0,2", events[0].Attempt, events[1].Attempt)
+	if pkg.Resolution.Outcome == triage.ResolutionOutcomeFailed ||
+		pkg.Resolution.Outcome == triage.ResolutionOutcomeInputUnavailable {
+		t.Fatalf("resolution = %+v", pkg.Resolution)
 	}
-	lines := buildAuditLines(events)
-	if len(lines) != 2 || len(lines[0]) != 1 || len(lines[1]) != 1 {
-		t.Fatalf("target audit lines = %v; events=%+v", lines, events)
+	msg := promptDataMessage(t, dir)
+	if !strings.Contains(msg, `"product_target":{"goos":"linux","goarch":"amd64"`) {
+		t.Fatalf("investigator data message does not carry the resolved target: %s", msg)
 	}
-	if lines[0][0] != lines[1][0] {
-		t.Fatalf("stability attempts describe different builds:\n  attempt 1: %s\n  retry:     %s", lines[0][0], lines[1][0])
+	var transcripts struct {
+		Sessions []struct{} `json:"sessions"`
 	}
-	if !strings.Contains(lines[0][0], "product build target: linux/amd64") {
-		t.Fatalf("retry audit does not carry the resolved target: %s", lines[0][0])
+	if err := json.Unmarshal(assertFile(t, filepath.Join(dir, "agent-transcripts.json")), &transcripts); err != nil {
+		t.Fatal(err)
 	}
-
-	tr := readTranscript(t, dir)
-	if len(tr.StabilityRuns) != 1 || len(tr.StabilityRuns[0].Messages) == 0 {
-		t.Fatalf("stability retry transcript missing: %+v", tr.StabilityRuns)
-	}
-	if !strings.Contains(tr.StabilityRuns[0].Messages[0].Content, `"product_target":{"goos":"linux","goarch":"amd64"`) {
-		t.Fatalf("retry data message does not carry the resolved target: %s", tr.StabilityRuns[0].Messages[0].Content)
+	if len(transcripts.Sessions) != 3 {
+		t.Fatalf("v5 run sessions = %d, want exactly investigator+blind+challenge", len(transcripts.Sessions))
 	}
 }

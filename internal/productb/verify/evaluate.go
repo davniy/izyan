@@ -2,6 +2,7 @@ package verify
 
 import (
 	"sort"
+	"strings"
 
 	"github.com/davniy/izyan/internal/evidencetools"
 	"github.com/davniy/izyan/internal/productb/claimshape"
@@ -159,6 +160,56 @@ func Evaluate(in Input) Report {
 	rep.SemanticHash, rep.Decisive = computeSurfaces(in, ctx, claims, evals, rep)
 	rep.Hash = rep.computeHash()
 	return rep
+}
+
+// EvaluateClaim evaluates exactly one canonical claim against the supplied
+// observations and returns its claim outcome. It is the narrow, triage-owned
+// assertion path: it never derives a graph decision and never lets a
+// second claim's evidence influence the answer.
+func EvaluateClaim(in Input, c claimshape.CanonicalClaim) ClaimEval {
+	ev, _ := EvaluateClaimWithWitnesses(in, c)
+	return ev
+}
+
+// EvaluateClaimWithWitnesses returns the claim evaluation plus the observation
+// node ids admitted as direct supports/refutes witnesses for it. Callers use
+// the witness list to cite live evidence that the count-based evaluation
+// consumed without an assertion-level evidence id.
+func EvaluateClaimWithWitnesses(in Input, c claimshape.CanonicalClaim) (ClaimEval, []string) {
+	in.Claims = []claimshape.CanonicalClaim{c}
+	in.Challenges = nil
+	rep := Evaluate(in)
+	ev := ClaimEval{
+		ClaimID:      c.ID,
+		Shape:        c.Shape,
+		Outcome:      OutcomeUnknown,
+		Predicate:    PredicateUnknown,
+		RequiredCaps: append([]string(nil), c.RequiredCapabilities...),
+		Reason:       "claim_not_evaluated",
+	}
+	if found := rep.ClaimOutcomeOf(c.ID); found != nil {
+		ev = *found
+	}
+	seen := map[string]bool{}
+	var witnesses []string
+	for _, edge := range rep.Edges {
+		if edge.To != c.ID || (edge.Kind != "supports" && edge.Kind != "refutes") {
+			continue
+		}
+		// Bound observation nodes carry the source id plus internal
+		// "#index#capability" suffixes; callers cite the source record.
+		source := edge.From
+		if i := strings.IndexByte(source, '#'); i > 0 {
+			source = source[:i]
+		}
+		if source == "" || seen[source] {
+			continue
+		}
+		seen[source] = true
+		witnesses = append(witnesses, source)
+	}
+	sort.Strings(witnesses)
+	return ev, witnesses
 }
 
 // mergeClaims appends the normalized challenge claims to the assessment

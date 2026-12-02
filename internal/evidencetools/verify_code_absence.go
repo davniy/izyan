@@ -28,12 +28,12 @@ type VerifyCodeAbsenceArgs struct {
 // context plus the closed/open exception sets. Absence claims admit only
 // when Complete is true and OpenExceptions is empty.
 type ImportClosureReport struct {
-	InventoryReference string `json:"inventory_reference,omitempty"`
-	InventoryRaw string `json:"inventory_raw,omitempty"`
-	InventoryError string `json:"inventory_error,omitempty"`
-	InventoryBuild domain.BuildContext `json:"inventory_build"`
-	InventoryRun domain.PackageListRun `json:"inventory_run"`
-	InventoryScope *BuildContext `json:"inventory_scope,omitempty"`
+	InventoryReference string                `json:"inventory_reference,omitempty"`
+	InventoryRaw       string                `json:"inventory_raw,omitempty"`
+	InventoryError     string                `json:"inventory_error,omitempty"`
+	InventoryBuild     domain.BuildContext   `json:"inventory_build"`
+	InventoryRun       domain.PackageListRun `json:"inventory_run"`
+	InventoryScope     *BuildContext         `json:"inventory_scope,omitempty"`
 	// Complete is the closure's own completeness flag — every member's
 	// import edges were enumerated and no skipped package kept invisible
 	// edges. It is never derived from search results.
@@ -95,21 +95,36 @@ func ValidateCodeAbsenceInventory(c *ImportClosureReport, snapshotHash, buildHas
 	if snapshotHash == "" || build.ContentHash != snapshotHash {
 		return errors.New("inventory snapshot binding mismatch")
 	}
-	b, err := json.Marshal(c.InventoryScope)
-	if err != nil || buildHash == "" || sha256Of(b) != buildHash {
-		return errors.New("inventory effective scope hash mismatch")
+	if buildHash == "" {
+		return errors.New("inventory effective scope hash is missing")
+	}
+	// New records bind the pinned target identity; historical records bound
+	// the full serialized scope. Both are canonical digests of the same
+	// recorded scope, so either is admissible and neither is inferred.
+	scopeIdentity := PinnedBuildContextHash(c.InventoryScope)
+	if scopeIdentity != buildHash {
+		raw, err := json.Marshal(c.InventoryScope)
+		if err != nil || sha256Of(raw) != buildHash {
+			return fmt.Errorf("inventory effective scope hash mismatch: scope %q != recorded %q", scopeIdentity, buildHash)
+		}
 	}
 	if c.InventoryRun.WithTests {
 		return errors.New("shipping absence requires a non-test inventory")
 	}
-	m := affected.PackageInventoryMeasurement{RawStream:c.InventoryRaw, RawSHA256:c.InventoryRun.RawSHA256, RawReference:c.InventoryReference, RawSize:len(c.InventoryRaw), Run:c.InventoryRun, Build:c.InventoryBuild}
+	m := affected.PackageInventoryMeasurement{RawStream: c.InventoryRaw, RawSHA256: c.InventoryRun.RawSHA256, RawReference: c.InventoryReference, RawSize: len(c.InventoryRaw), Run: c.InventoryRun, Build: c.InventoryBuild}
 	inventory, err := m.AdmitBuild(build)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	for _, root := range c.ShippingRoots {
-		if !inventory.Paths[root] { return fmt.Errorf("shipping root %q missing from admitted inventory", root) }
+		if !inventory.Paths[root] {
+			return fmt.Errorf("shipping root %q missing from admitted inventory", root)
+		}
 	}
 	for pkg := range c.SourceHashes {
-		if !inventory.Paths[pkg] { return fmt.Errorf("source-covered package %q missing from admitted inventory", pkg) }
+		if !inventory.Paths[pkg] {
+			return fmt.Errorf("source-covered package %q missing from admitted inventory", pkg)
+		}
 	}
 	return nil
 }
@@ -180,8 +195,12 @@ func (s *Session) verifyCodeAbsence(ctx context.Context, a VerifyCodeAbsenceArgs
 		}
 	}
 
-	if s.toolchainDenied() || s.GoTool == nil { return s.unsupported("verify_code_absence", "a complete package inventory requires the toolchain capability"), nil }
-	if _, err := s.probeSnapshot(ctx); err != nil { return nil, err }
+	if s.toolchainDenied() || s.GoTool == nil {
+		return s.unsupported("verify_code_absence", "a complete package inventory requires the toolchain capability"), nil
+	}
+	if _, err := s.probeSnapshot(ctx); err != nil {
+		return nil, err
+	}
 	measurement := affected.MeasurePackageInventory(ctx, s.GoTool, s.SnapshotRoot, s.Build, false)
 	closure, err := s.Source.EnumerateImportClosureWithInventory(ctx, measurement)
 	if err != nil {
@@ -263,7 +282,7 @@ func (s *Session) verifyCodeAbsence(ctx context.Context, a VerifyCodeAbsenceArgs
 			continue
 		}
 		if closure.InventoryError != "" {
-			limitations = append(limitations, "subject package membership unresolved by the failed inventory: " + subj.Package)
+			limitations = append(limitations, "subject package membership unresolved by the failed inventory: "+subj.Package)
 			states[subj] = subjectUnresolved
 			continue
 		}
@@ -295,7 +314,9 @@ func (s *Session) verifyCodeAbsence(ctx context.Context, a VerifyCodeAbsenceArgs
 	// Skipped and truncated scopes keep the observation open regardless
 	// of what the subject loop resolved: invisible edges can hide an
 	// import of the target package.
-	if closure.InventoryError != "" { limitations = append(limitations, "package inventory: " + closure.InventoryError) }
+	if closure.InventoryError != "" {
+		limitations = append(limitations, "package inventory: "+closure.InventoryError)
+	}
 	if len(closure.Skipped) > 0 {
 		limitations = append(limitations,
 			fmt.Sprintf("package loading skipped part of the product/source universe: %s", strings.Join(closure.Skipped, ", ")))
@@ -345,7 +366,7 @@ func (s *Session) verifyCodeAbsence(ctx context.Context, a VerifyCodeAbsenceArgs
 		InventoryReference: closure.InventoryReference, InventoryRaw: closure.InventoryRaw, InventoryError: closure.InventoryError,
 		InventoryBuild: closure.InventoryBuild, InventoryRun: closure.InventoryRun,
 		InventoryScope: s.buildContext(),
-		Complete: closure.Complete, Hash: closure.Hash, ProductRoots: len(closure.ProductRoots), Packages: len(closure.Packages),
+		Complete:       closure.Complete, Hash: closure.Hash, ProductRoots: len(closure.ProductRoots), Packages: len(closure.Packages),
 		BrokenEdges: append([]string(nil), closure.BrokenEdges...), SkippedUnscanned: append([]string(nil), closure.SkippedUnscanned...),
 		ModuleBindings: closure.ModuleBindings, SourceHashes: closure.SourceHashes, UnhashedSource: append([]string(nil), closure.UnhashedSource...),
 		DynamicRelevance: append([]string(nil), closure.DynamicRelevance...), SubjectImporters: subjectImporters(expected, closure, memberSet),

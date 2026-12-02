@@ -45,6 +45,12 @@ type serverTool func(*mcp.Server, *Session, CheckSpec)
 // vanishing from the MCP surface.
 var serverTools = map[string]serverTool{
 	"package-inventory": func(srv *mcp.Server, s *Session, spec CheckSpec) {
+		if s.ReleaseScope != nil {
+			reg(srv, spec, s, func(ctx context.Context, a ReleasePackageInventoryArgs) (*Observation, error) {
+				return s.releasePackageInventory(ctx, a)
+			})
+			return
+		}
 		reg(srv, spec, s, s.packageInventory)
 	},
 	"get_vulnerability": func(srv *mcp.Server, s *Session, spec CheckSpec) {
@@ -64,6 +70,12 @@ var serverTools = map[string]serverTool{
 		reg(srv, spec, s, s.getFixDiff)
 	},
 
+	RootedOperationCensusTool: func(srv *mcp.Server, s *Session, spec CheckSpec) {
+		reg(srv, spec, s, s.rootedOperationCensus)
+	},
+	RootedLauncherCensusTool: func(srv *mcp.Server, s *Session, spec CheckSpec) {
+		reg(srv, spec, s, s.rootedLauncherCensus)
+	},
 	"get_product_snapshot": func(srv *mcp.Server, s *Session, spec CheckSpec) {
 		reg(srv, spec, s, func(ctx context.Context, _ getProductSnapshotArgs) (*Observation, error) {
 			return s.getProductSnapshot(ctx)
@@ -98,9 +110,17 @@ var serverTools = map[string]serverTool{
 	"find_dep_callers": func(srv *mcp.Server, s *Session, spec CheckSpec) {
 		reg(srv, spec, s, s.findDepCallers)
 	},
+	"trace_call_path": func(srv *mcp.Server, s *Session, spec CheckSpec) {
+		reg(srv, spec, s, s.traceCallPath)
+	},
 	"find_entrypoints": func(srv *mcp.Server, s *Session, spec CheckSpec) {
 		reg(srv, spec, s, func(ctx context.Context, _ struct{}) (*Observation, error) {
 			return s.findEntrypoints(ctx)
+		})
+	},
+	"find_listeners": func(srv *mcp.Server, s *Session, spec CheckSpec) {
+		reg(srv, spec, s, func(ctx context.Context, _ struct{}) (*Observation, error) {
+			return s.findListeners(ctx)
 		})
 	},
 	"read_function": func(srv *mcp.Server, s *Session, spec CheckSpec) {

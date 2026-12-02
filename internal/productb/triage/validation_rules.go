@@ -199,6 +199,11 @@ func resolveClaim(claim string, g *ModuleGraph, adv AdvisoryProjection) (ModuleV
 		if mv, ok := g.moduleAt(claim); ok {
 			return mv, "module_graph", true
 		}
+		if _, namesModule := adv.namesModule(claim); !namesModule {
+			if mv, ok := g.ModulePath(claim); ok {
+				return mv, "module_graph", true
+			}
+		}
 	}
 	// The advisory names the module authoritatively; a claim equal to the
 	// advisory module (or its basename) resolves to that path when present.

@@ -63,7 +63,7 @@ func TestMCPToolCatalog(t *testing.T) {
 		// §6 minimal catalog
 		"get_vulnerability", "get_advisory", "get_fix_references", "get_fix_diff",
 		"get_product_snapshot", "get_dependency_graph", "get_module_version", "run_govulncheck",
-		"find_symbol", "find_references", "find_callers", "find_entrypoints",
+		"find_symbol", "find_references", "find_callers", "trace_call_path", "find_entrypoints",
 		"read_function", "read_source", "search_source",
 		"trace_argument", "find_validations",
 		"scan_dynamic", "interface_dispatch_sites", "gated_refs",
@@ -525,6 +525,7 @@ func TestRegistryDefinitionsDispatchParity(t *testing.T) {
 		"find_may_callers":     EvidenceSiteSet,
 		"module_usage":         EvidenceSiteSet,
 		"dep_invocation_state": EvidenceDepInvocation,
+		"trace_call_path":      EvidenceCallPath,
 		"run_govulncheck":      EvidenceGovulncheck,
 		"find_symbol":          EvidenceNone,
 		"get_module_version":   EvidenceNone,

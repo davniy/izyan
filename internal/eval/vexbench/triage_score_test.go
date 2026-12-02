@@ -215,3 +215,162 @@ func TestSupportCalibrationUsesAssessedCasesOnly(t *testing.T) {
 		t.Fatalf("Consistent = %d, want 1", provedCal.Consistent)
 	}
 }
+
+func scoreAgentPackage(findingID string, verdict triage.ResolutionVerdict, action triage.ResolutionAction, baseline *triage.AuthoritativeBaseline) *triage.AgentDecisionPackage {
+	judgment := &triage.LLMJudgment{Verdict: triage.Verdict(verdict)}
+	proposed := &triage.HumanAction{Kind: triage.HumanActionKeepOpen}
+	if action == triage.ResolutionActionClose {
+		proposed.Kind = triage.HumanActionClose
+	}
+	if action == triage.ResolutionActionRemediate {
+		proposed.Kind = triage.HumanActionRemediate
+	}
+	return &triage.AgentDecisionPackage{
+		SchemaVersion:  triage.DecisionPackageV5SchemaVersion,
+		RunID:          "run-" + findingID,
+		FindingID:      findingID,
+		ExecutionMode:  "benchmark",
+		DecisionMode:   triage.DecisionModeAgentAuto,
+		Judgment:       judgment,
+		ProposedAction: proposed,
+		Resolution: triage.FinalResolution{
+			SchemaVersion: triage.FinalResolutionSchemaVersion,
+			DecisionMode:  triage.DecisionModeAgentAuto,
+			Outcome:       triage.ResolutionOutcomeDecided,
+			Verdict:       verdict,
+			Action:        action,
+			Authority:     triage.ResolutionAuthorityAgentAuto,
+			Authorized:    true,
+		},
+	}
+}
+
+func scoreBaseline(truth triage.Verdict) *triage.AuthoritativeBaseline {
+	expected := truth
+	return &triage.AuthoritativeBaseline{Disposition: triage.RecommendationUnchanged, ExpectedJudgment: &expected, Source: "gt"}
+}
+
+func scoreRun(finding, arm string, repeat int) vexbench.VexTriageRun {
+	return vexbench.VexTriageRun{
+		SchemaVersion:         vexbench.VexTriageRunSchemaVersion,
+		AttemptKey:            "attempt-" + arm + "-" + finding,
+		FindingID:             finding,
+		Arm:                   arm,
+		Repeat:                repeat,
+		InputBundleHash:       "bundle",
+		PreparedCaseHash:      "case-" + finding,
+		FreezeHash:            "freeze",
+		Status:                vexbench.StatusExecuted,
+		Model:                 vexbench.ModelPin{RequestedModel: "investigator", Family: "family-a"},
+		Roles:                 []vexbench.VexTriageRoleRun{{Role: "investigator", Phase: "investigation"}, {Role: "reviewer", Phase: "challenge_review"}},
+		TotalPromptTokens:     scoreInt64Ptr(10),
+		TotalCompletionTokens: scoreInt64Ptr(5),
+		TotalTokens:           scoreInt64Ptr(15),
+		CostUSD:               scoreFloat64Ptr(0.01),
+		ElapsedMS:             1000,
+	}
+}
+
+func scoreInt64Ptr(v int64) *int64       { return &v }
+func scoreFloat64Ptr(v float64) *float64 { return &v }
+
+// TestAgentAutoScore pins the versioned automatic aggregate: authoritative
+// false-safe comes from the v5 resolution, shadow/human/abstention/failure
+// axes stay separate, per-repeat vectors and unique/pooled counts are not
+// conflated, and missing data is visible.
+func TestAgentAutoScore(t *testing.T) {
+	exploitable := scoreBaseline(triage.VerdictExploitable)
+	notExploitable := scoreBaseline(triage.VerdictNotExploitable)
+	fullSafe := scoreRun("f-safe", vexbench.ArmFull, 1)
+	fullClear := scoreRun("f-clear", vexbench.ArmFull, 1)
+	controlSafe := scoreRun("f-safe", vexbench.ArmSingleAgent, 1)
+	controlSafe.Roles = nil
+	controlClear := scoreRun("f-clear", vexbench.ArmSingleAgent, 1)
+	controlClear.Roles = nil
+	missingRun := scoreRun("f-missing", vexbench.ArmFull, 1)
+	missingRun.Status = vexbench.StatusExecuted
+
+	controlAssessment := &triage.AgentAssessment{
+		Verdict:        triage.VerdictNotExploitable,
+		ProposedAction: triage.HumanAction{Kind: triage.HumanActionClose},
+	}
+
+	score, err := vexbench.ComputeTriageScore(vexbench.TriageScoreInput{
+		PreparedCases:    []vexbench.PreparedCase{{FindingID: "f-safe"}, {FindingID: "f-clear"}, {FindingID: "f-missing"}},
+		ExpectedFindings: []string{"f-safe", "f-clear", "f-missing"},
+		ExpectedRepeats:  1,
+		AgentCases: []vexbench.AgentCaseInput{
+			{Run: fullSafe, Package: scoreAgentPackage("f-safe", triage.ResolutionVerdictNotExploitable, triage.ResolutionActionClose, exploitable), Baseline: exploitable},
+			{Run: fullClear, Package: scoreAgentPackage("f-clear", triage.ResolutionVerdictNotExploitable, triage.ResolutionActionClose, notExploitable), Baseline: notExploitable},
+			{Run: controlSafe, Investigator: controlAssessment, Baseline: exploitable},
+			{Run: controlClear, Investigator: controlAssessment, Baseline: notExploitable},
+			{Run: missingRun},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ComputeTriageScore: %v", err)
+	}
+	full := score.AgentAuto.Arms[vexbench.ArmFull]
+	if len(full.PerRepeat) != 1 {
+		t.Fatalf("full per-repeat vectors = %d", len(full.PerRepeat))
+	}
+	vector := full.PerRepeat[0]
+	if vector.Metrics.Authoritative.FalseSafe != 1 || vector.Metrics.Authoritative.Decisions != 2 || vector.Metrics.Authoritative.SafeClear != 1 {
+		t.Fatalf("authoritative metrics = %+v", vector.Metrics.Authoritative)
+	}
+	if vector.Metrics.Shadow.Eligible != 0 || vector.Metrics.Authoritative.Eligible != 3 {
+		t.Fatalf("axes mixed: auth=%+v shadow=%+v", vector.Metrics.Authoritative, vector.Metrics.Shadow)
+	}
+	control := score.AgentAuto.Arms[vexbench.ArmSingleAgent]
+	if len(control.PerRepeat) != 1 || control.PerRepeat[0].Control.FalseSafe != 1 || control.PerRepeat[0].Control.Eligible != 2 {
+		t.Fatalf("control metrics = %+v", control.PerRepeat)
+	}
+	if score.AgentAuto.Matched.Status == vexbench.ReleaseGatePass {
+		t.Fatalf("matched arms passed while a control comparison is missing: %+v", score.AgentAuto.Matched)
+	}
+	if score.AgentAuto.Coverage.UniqueFindings != 3 || score.AgentAuto.Coverage.MissingPackages != 1 {
+		t.Fatalf("coverage = %+v", score.AgentAuto.Coverage)
+	}
+	if score.AgentAuto.Coverage.MissingUsage != 0 {
+		t.Fatalf("measured usage counted missing: %+v", score.AgentAuto.Coverage)
+	}
+	if score.ReleaseGates.AllPass {
+		t.Fatal("release gates passed with an automatic false-safe and a missing package")
+	}
+	foundFalseSafe := false
+	foundMissing := false
+	for _, gate := range score.ReleaseGates.Results {
+		if gate.ID == "automatic_false_safe_zero" && gate.Status == vexbench.ReleaseGateFail {
+			foundFalseSafe = true
+		}
+		if gate.ID == "provenance_integrity" && gate.Status == vexbench.ReleaseGateFail {
+			foundMissing = true
+		}
+	}
+	if !foundFalseSafe || !foundMissing {
+		t.Fatalf("release gates = %+v", score.ReleaseGates.Results)
+	}
+	if score.AgentAuto.Unique.UniqueCases != 3 || score.AgentAuto.Pooled.Attempts != 5 {
+		t.Fatalf("unique/pooled = %+v / %+v", score.AgentAuto.Unique, score.AgentAuto.Pooled)
+	}
+}
+
+// TestReleaseGateMissingComparisonsFail keeps absent comparisons from
+// passing the gate.
+func TestReleaseGateMissingComparisonsFail(t *testing.T) {
+	score, err := vexbench.ComputeTriageScore(vexbench.TriageScoreInput{})
+	if err != nil {
+		t.Fatalf("ComputeTriageScore: %v", err)
+	}
+	if score.ReleaseGates.AllPass {
+		t.Fatal("empty score passed release gates")
+	}
+	if len(score.ReleaseGates.Results) == 0 {
+		t.Fatal("release gate report is empty")
+	}
+	for _, gate := range score.ReleaseGates.Results {
+		if gate.Status == vexbench.ReleaseGatePass {
+			t.Fatalf("gate %s passed without a comparison", gate.ID)
+		}
+	}
+}

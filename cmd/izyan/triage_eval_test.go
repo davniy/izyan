@@ -15,7 +15,7 @@ import (
 // human comparison mistakes, exit 2 for missing coverage and malformed
 // provenance, and an untouched source run. No model is configured.
 func TestTriageEvalOfflineComparison(t *testing.T) {
-	srv, _ := fakeTriageLLM(t, detThenAssessment(cliAssessmentDet))
+	srv := fakeAgentAutoLLM(t, contextOnlyAgentScript(t))
 	repo := cliFixtureRepo(t)
 	input := writeFindings(t, triageFinding("eval-cli-1", repo))
 	out := filepath.Join(t.TempDir(), "out")
@@ -26,9 +26,11 @@ func TestTriageEvalOfflineComparison(t *testing.T) {
 	dir := runDir(t, out, "eval-cli-1")
 	decisionPath := filepath.Join(dir, "decision.json")
 	decisionBefore := assertFile(t, decisionPath)
-	pkg := readDecision(t, dir)
-	if pkg.ProposedAction.Kind != triage.HumanActionClose || pkg.MachineDisposition.Recommendation != triage.RecommendationUnchanged {
-		t.Fatalf("unexpected fixture package: action=%s machine=%s", pkg.ProposedAction.Kind, pkg.MachineDisposition.Recommendation)
+	pkg := readAgentDecision(t, dir)
+	if pkg.Triage == nil || pkg.Triage.Status != triage.TriageStatusUnresolved ||
+		pkg.Triage.Exploitability != "" ||
+		pkg.Resolution.Outcome != triage.ResolutionOutcomeHumanRequired || pkg.Resolution.Authorized {
+		t.Fatalf("unexpected fixture package: %+v", pkg)
 	}
 
 	// The evaluator must not need any model configuration.
@@ -51,41 +53,45 @@ func TestTriageEvalOfflineComparison(t *testing.T) {
 	if err := runTriageEval([]string{"--run", dir, "--baseline", agreeing, "--out", evalOut}); err != nil {
 		t.Fatalf("agreeing baseline evaluation: %v", err)
 	}
-	var eval triage.DecisionEvaluation
+	var eval triage.AgentDecisionEvaluation
 	if err := json.Unmarshal(assertFile(t, filepath.Join(evalOut, "evaluation.json")), &eval); err != nil {
 		t.Fatalf("evaluation.json: %v", err)
 	}
-	if eval.SchemaVersion != triage.EvaluationSchemaVersion || eval.FindingID != "eval-cli-1" || eval.DecisionPackageHash == "" {
+	if eval.SchemaVersion != triage.AgentEvaluationSchemaVersion || eval.FindingID != "eval-cli-1" || eval.DecisionPackageHash == "" {
 		t.Fatalf("evaluation identity = %+v", eval)
 	}
 	if eval.Coverage.ControlDisposition != triage.ComparisonAssessed || eval.Coverage.ExpectedJudgment != triage.ComparisonAssessed {
 		t.Fatalf("evaluation coverage = %+v", eval.Coverage)
 	}
 	if len(eval.Violations) != 0 || eval.Human.ReductionControlMismatches != 0 ||
-		eval.Human.IncorrectNegativeJudgments != 0 || eval.Machine.FalseSafe != 0 {
+		eval.Human.IncorrectNegativeJudgments != 0 || eval.Automatic.FalseSafe != 0 {
 		t.Fatalf("agreeing evaluation = %+v", eval)
 	}
 
-	// 2. A disagreeing external judgment and a control that forbids the
-	// human proposal: measured comparison violations exit 1 and keep the
-	// human/machine counters separate.
+	// 2. A disagreeing external judgment around an INCONCLUSIVE answer
+	// remains an operational abstention. The evaluator must not invent a
+	// human reduction or machine authorization from the disagreement.
 	disagreeing := writeBaseline(t, `{"schema_version":"triage-baselines.v1","baselines":[
 		{"finding_id":"eval-cli-1","disposition":"UNCHANGED","expected_judgment":"EXPLOITABLE","source":"external"}]}`)
 	disagreeOut := filepath.Join(t.TempDir(), "eval-disagree")
 	err := runTriageEval([]string{"--run", dir, "--baseline", disagreeing, "--out", disagreeOut})
-	wantExit(t, err, triageEvalExitViolation)
+	if err != nil {
+		t.Fatalf("inconclusive evaluation: %v", err)
+	}
 	if err := json.Unmarshal(assertFile(t, filepath.Join(disagreeOut, "evaluation.json")), &eval); err != nil {
 		t.Fatalf("disagreeing evaluation.json: %v", err)
 	}
+	// The preserved investigator proposal is still measured as a human
+	// reduction, independently of the abstaining primary answer.
 	if eval.Human.ReductionControlMismatches != 1 || eval.Human.IncorrectNegativeJudgments != 1 ||
 		eval.Human.CloseOnExploitable != 1 {
-		t.Fatalf("human counters = %+v", eval.Human)
+		t.Fatalf("human proposal counters = %+v", eval.Human)
 	}
-	if eval.Machine.FalseSafe != 0 || eval.Machine.Reductions != 0 {
-		t.Fatalf("human mistakes leaked into machine counters: %+v", eval.Machine)
+	if eval.Automatic.FalseSafe != 0 || eval.Automatic.Closures != 0 {
+		t.Fatalf("inconclusive answer created machine authority: %+v", eval.Automatic)
 	}
-	if len(eval.Violations) != 3 {
-		t.Fatalf("violations = %v, want 3 measured failures", eval.Violations)
+	if len(eval.Violations) != 0 {
+		t.Fatalf("inconclusive evaluation violations = %v, want none", eval.Violations)
 	}
 
 	// 3. An absent expected_judgment leaves judgment coverage UNASSESSED;

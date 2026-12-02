@@ -236,11 +236,15 @@ type Index struct {
 	// in-progress index builds: nested candidate resolution consults
 	// existing indexes only — starting another package's build mid-build
 	// recurses across the package graph (grpc-scale cones never return).
-	fvIdx        map[*packages.Package]*fvPkgIndex
-	fvIdxGen     int
-	fvBuildDepth int
-	callersIn    map[callerKey]bool
-	extrasGen    int
+	fvIdx    map[*packages.Package]*fvPkgIndex
+	fvIdxGen int
+	// ifaceCallIdx caches per-package interface-method call indexes so
+	// anonymous-interface discovery does not rescan every call per target.
+	ifaceCallIdx    map[*packages.Package][]ifaceCallSite
+	ifaceCallIdxGen int
+	fvBuildDepth    int
+	callersIn       map[callerKey]bool
+	extrasGen       int
 	// lastFreeOS throttles the post-eviction FreeOSMemory sweep — it is
 	// a full GC plus madvise, far too expensive to run per load.
 	lastFreeOS time.Time
@@ -1524,6 +1528,112 @@ func (ix *Index) scanFileForCalls(pkg *packages.Package, f *ast.File, ref domain
 	return out
 }
 
+// findCallSitesInMany enumerates call sites for several target symbols in
+// one pass over the caller files. It returns one slice per ref, in the same
+// order, with the same per-ref sites as calling findCallSitesIn separately;
+// only the AST walk is shared. Targets in the same package — the batched
+// trace case — cost one file scan instead of one per symbol.
+func (ix *Index) findCallSitesInMany(pkgs []*packages.Package, refs []domain.SymbolRef) [][]CallSiteRef {
+	type fileJob struct {
+		pkg  *packages.Package
+		file *ast.File
+	}
+	var jobs []fileJob
+	for _, pkg := range pkgs {
+		if pkg.TypesInfo == nil {
+			continue
+		}
+		for _, f := range pkg.Syntax {
+			jobs = append(jobs, fileJob{pkg, f})
+		}
+	}
+	// Index the targets by package and bare function name once; the per-call
+	// matcher then resolves the callee object once and only compares names.
+	byPkg := map[string]map[string][]int{}
+	for i, ref := range refs {
+		_, name := splitSymbol(ref.Symbol)
+		if byPkg[ref.Package] == nil {
+			byPkg[ref.Package] = map[string][]int{}
+		}
+		byPkg[ref.Package][name] = append(byPkg[ref.Package][name], i)
+	}
+	type hit struct {
+		ref  int
+		site CallSiteRef
+	}
+	perFile := make([][]hit, len(jobs))
+	workers := runtime.GOMAXPROCS(0)
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+	scan := func(j fileJob) []hit {
+		var out []hit
+		inspectDecls(j.file, func(n ast.Node, enc *ast.FuncDecl) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			fn, ok := calleeObject(j.pkg.TypesInfo, call.Fun).(*types.Func)
+			if !ok || fn.Pkg() == nil {
+				return true
+			}
+			candidates := byPkg[fn.Pkg().Path()][fn.Name()]
+			if len(candidates) == 0 {
+				return true
+			}
+			sig, _ := fn.Type().(*types.Signature)
+			recv := ""
+			if sig != nil && sig.Recv() != nil {
+				recv = recvTypeName(sig.Recv().Type())
+			}
+			site := CallSiteRef{
+				Site:      ix.siteOf(j.pkg, enc, call),
+				call:      call,
+				enclosing: enc,
+				pkg:       j.pkg,
+			}
+			for _, i := range candidates {
+				typeName, _ := splitSymbol(refs[i].Symbol)
+				if typeName != "" && recv != typeName {
+					continue
+				}
+				out = append(out, hit{ref: i, site: site})
+			}
+			return true
+		})
+		return out
+	}
+	if workers > 1 {
+		var wg sync.WaitGroup
+		next := make(chan int, workers)
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range next {
+					perFile[i] = scan(jobs[i])
+				}
+			}()
+		}
+		for i := range jobs {
+			next <- i
+		}
+		close(next)
+		wg.Wait()
+	} else {
+		for i, j := range jobs {
+			perFile[i] = scan(j)
+		}
+	}
+	out := make([][]CallSiteRef, len(refs))
+	for _, hits := range perFile {
+		for _, h := range hits {
+			out[h.ref] = append(out[h.ref], h.site)
+		}
+	}
+	return out
+}
+
 // FindDepCallers locates call sites of the symbol inside the dependency
 // packages themselves — for unexported subjects that product code cannot
 // name (peer-driven library internals). The subject's package is loaded on
@@ -2245,7 +2355,19 @@ var callerSettleHook func(*Index)
 var importerLoadHook func(*Index, string)
 
 func (ix *Index) callersOf(pkg *packages.Package, ref domain.SymbolRef) []CallSiteRef {
-	dep := !ix.isProductPkg(pkg)
+	return ix.callersOfScope(pkg, ref, false)
+}
+
+// callersOfTrace selects the caller scope for trace_call_path. The direct
+// phase keeps the historical per-package scope; the may-call/closure phase
+// scans every loaded package, so a dependency callback into a product
+// function is never invisible to a closed-graph measurement.
+func (ix *Index) callersOfTrace(pkg *packages.Package, ref domain.SymbolRef, wide bool) []CallSiteRef {
+	return ix.callersOfScope(pkg, ref, wide)
+}
+
+func (ix *Index) callersOfScope(pkg *packages.Package, ref domain.SymbolRef, wide bool) []CallSiteRef {
+	dep := wide || !ix.isProductPkg(pkg)
 	key := callerKey{ref: ref, dep: dep}
 	if c, ok := ix.callerCache[key]; ok && (!dep || c.gen == ix.extrasGen) {
 		// A frozen cache entry satisfies a re-entrant lookup too —
@@ -2271,7 +2393,7 @@ func (ix *Index) callersOf(pkg *packages.Package, ref domain.SymbolRef) []CallSi
 			extraBefore[pattern] = true
 		}
 		ix.callersIn[key] = true
-		passRefs := ix.callerScan(pkg, ref)
+		passRefs := ix.callerScanScope(pkg, ref, ix.callerScanPackages(pkg, wide))
 		delete(ix.callersIn, key)
 		if callerSettleHook != nil {
 			hook := callerSettleHook
@@ -2362,20 +2484,66 @@ func (ix *Index) callersOf(pkg *packages.Package, ref domain.SymbolRef) []CallSi
 	}
 }
 
-// callerScan is a single may-call enumeration pass over pkg's caller
+// callerScan is a single may-call enumeration pass over the selected caller
 // scope: static call sites, interface-dispatch sites, then function-value
 // sites. An extras-generation change during the pass is detected by the
 // callersOf wrapper — callerScan itself only records what it saw.
-func (ix *Index) callerScan(pkg *packages.Package, ref domain.SymbolRef) []CallSiteRef {
-	scope := ix.callerScope(pkg)
-	refs := ix.findCallSitesIn(scope, ref)
+func (ix *Index) callerScanPackages(pkg *packages.Package, wide bool) []*packages.Package {
+	if wide {
+		return append(append([]*packages.Package{}, ix.allExtras()...), ix.pkgs...)
+	}
+	return ix.callerScope(pkg)
+}
+
+func (ix *Index) callerScanScope(pkg *packages.Package, ref domain.SymbolRef, scope []*packages.Package) []CallSiteRef {
+	refs := ix.findCallSitesIn(directCallScope(scope, ref), ref)
+	return ix.callerScanAdditions(scope, ref, refs)
+}
+
+// directCallScope narrows a direct-call scan for an unexported symbol. A
+// direct call expression naming an unexported package-scoped identifier can
+// only be type-checked inside its defining package: no other package can
+// resolve the object. Dynamic dispatch and function values are added
+// separately from the full scope, so this narrowing never hides a caller
+// that can actually invoke the symbol.
+func directCallScope(scope []*packages.Package, ref domain.SymbolRef) []*packages.Package {
+	_, name := splitSymbol(ref.Symbol)
+	if name == "" || ast.IsExported(name) {
+		return scope
+	}
+	for _, pkg := range scope {
+		if pkg.PkgPath == ref.Package {
+			return []*packages.Package{pkg}
+		}
+	}
+	return scope
+}
+
+// interfaceCallScope narrows interface-dispatch scans for an unexported
+// method. Go method identity for an unexported name is package-qualified, so
+// an interface declared in another package can never dispatch to it.
+func interfaceCallScope(scope []*packages.Package, ref domain.SymbolRef) []*packages.Package {
+	_, name := splitSymbol(ref.Symbol)
+	if name == "" || ast.IsExported(name) {
+		return scope
+	}
+	return directCallScope(scope, ref)
+}
+
+// callerScanAdditions extends a static call-site set with the dynamic caller
+// relations of one ref: interface dispatch, anonymous interfaces and
+// function values. It is separated from callerScanScope so a multi-target
+// scan can share the static file pass while keeping each ref's dynamic
+// additions exact.
+func (ix *Index) callerScanAdditions(scope []*packages.Package, ref domain.SymbolRef, refs []CallSiteRef) []CallSiteRef {
+	ifaceScope := interfaceCallScope(scope, ref)
 	// A caller of an interface method is a caller of every implementation:
 	// `g.GetFile(...)` where g is a Getter invokes GitGetter.GetFile even
 	// though no call site names it. Dispatch through registries
 	// (go-getter's getters map, amqp's reader iface) is invisible to a
 	// concrete-method-only scan.
 	for _, iref := range ix.ifaceCallerRefs(ref) {
-		for _, r := range ix.findCallSitesIn(scope, iref) {
+		for _, r := range ix.findCallSitesIn(ifaceScope, iref) {
 			// An interface-dispatch site counts only when it can actually
 			// dispatch to ref's impl: `g := registry[key]` with an
 			// evaluable key reaches just the registered impls at the key's
@@ -2388,6 +2556,14 @@ func (ix *Index) callerScan(pkg *packages.Package, ref domain.SymbolRef) []CallS
 			if !dupCallSite(refs, r) {
 				refs = append(refs, r)
 			}
+		}
+	}
+	// Anonymous interfaces are not package-scope named types; a call through
+	// `var x interface{ M() }` is invisible to the named-interface scan and
+	// would otherwise leave a real dispatch outside the caller enumeration.
+	for _, r := range ix.anonymousInterfaceCallSites(ifaceScope, ref) {
+		if !dupCallSite(refs, r) {
+			refs = append(refs, r)
 		}
 	}
 	// Function-value dispatch sites: `f(...)` where f is a func-typed
@@ -2454,9 +2630,12 @@ func (ix *Index) ifaceCallerRefs(ref domain.SymbolRef) []domain.SymbolRef {
 		!inst[namedKey(T)] {
 		return nil
 	}
+	// An interface with the same unexported method spelling in another
+	// package is a different method identity and can never dispatch here.
+	exportedMethod := ast.IsExported(method)
 	var out []domain.SymbolRef
 	for _, p := range append(ix.allExtras(), ix.pkgs...) {
-		if p.Types == nil {
+		if p.Types == nil || (!exportedMethod && p.PkgPath != ref.Package) {
 			continue
 		}
 		for _, name := range p.Types.Scope().Names() {
@@ -2814,9 +2993,12 @@ func (ix *Index) FindEntrypoints(ctx context.Context) ([]domain.Entrypoint, erro
 
 func entrypointKind(pkg *packages.Package, fn *ast.FuncDecl) string {
 	switch {
-	case pkg.Name == "main" && fn.Name.Name == "main":
+	case fn.Recv == nil && pkg.Name == "main" && fn.Name.Name == "main":
 		return "main"
-	case fn.Name.Name == "init":
+	case fn.Recv == nil && fn.Name.Name == "init":
+		// A method named init is an ordinary method, not package
+		// initialization; only the top-level declaration runs as an
+		// entrypoint.
 		return "init"
 	case isHTTPHandler(pkg, fn):
 		return "http"

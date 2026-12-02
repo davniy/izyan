@@ -1631,3 +1631,245 @@ func TestFactGateOutsideLocator(t *testing.T) {
 		}
 	})
 }
+
+// TestQuoteBinding pins the exact-bytes contract: a quotation is confirmed by
+// the captured span, never by a self-consistent hash of invented text. It also
+// exercises offline replay of captured spans; the archive round trip lives in
+// TestQuoteBindingObservationArchive.
+func TestQuoteBinding(t *testing.T) {
+	ctx := context.Background()
+	in, manifest := repoFixture(t)
+	fileSHA := fileHash(t, manifest, "main.go")
+	quoteHash := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:])
+	}
+	reference := func(v FactValidation, id string) ReferenceCheck {
+		t.Helper()
+		for _, rc := range v.References {
+			if rc.EvidenceID == id {
+				return rc
+			}
+		}
+		t.Fatalf("validation has no reference for %q: %+v", id, v.References)
+		return ReferenceCheck{}
+	}
+	validEvidence := EvidenceRef{ID: "ev-q", Kind: "source_span", Locator: "main.go:1-2", Quote: "line 1"}
+	validAssessment := gateAssessment([]Claim{refClaim("c1", "ev-q")}, []EvidenceRef{validEvidence})
+
+	t.Run("captured quote verified", func(t *testing.T) {
+		v := FactGate{}.Validate(ctx, in, manifest, validAssessment)
+		rc := reference(v, "ev-q")
+		if rc.Status != FactValid || !rc.QuoteVerified {
+			t.Fatalf("valid quote not verified: %+v", rc)
+		}
+		if rc.CapturedSpan == nil {
+			t.Fatal("valid quote has no captured span")
+		}
+		if rc.CapturedSpan.Text != "line 1\nline 2\n" {
+			t.Fatalf("captured text = %q, want exact cited lines", rc.CapturedSpan.Text)
+		}
+		if rc.CapturedSpan.SHA256 != quoteHash(rc.CapturedSpan.Text) {
+			t.Fatal("captured span digest does not match its exact text")
+		}
+		if rc.CapturedSpan.FileSHA256 != fileSHA {
+			t.Fatal("captured span is not bound to the snapshot file hash")
+		}
+	})
+
+	t.Run("invented quote with self-consistent hash is invalid", func(t *testing.T) {
+		invented := "line 999"
+		ev := validEvidence
+		ev.Quote = invented
+		ev.SHA256 = quoteHash(invented)
+		a := gateAssessment([]Claim{refClaim("c1", "ev-q")}, []EvidenceRef{ev})
+		rc := reference(FactGate{}.Validate(ctx, in, manifest, a), "ev-q")
+		if rc.Status != FactInvalid {
+			t.Fatalf("invented quote = %q/%+v, want INVALID", rc.Status, rc)
+		}
+		if rc.QuoteVerified {
+			t.Fatal("invented quote marked verified")
+		}
+		if rc.CapturedSpan != nil {
+			t.Fatal("invalid quote retained captured material")
+		}
+	})
+
+	t.Run("quote outside cited lines is invalid", func(t *testing.T) {
+		ev := validEvidence
+		ev.Locator = "main.go:1-1"
+		ev.Quote = "line 2"
+		a := gateAssessment([]Claim{refClaim("c1", "ev-q")}, []EvidenceRef{ev})
+		rc := reference(FactGate{}.Validate(ctx, in, manifest, a), "ev-q")
+		if rc.Status != FactInvalid {
+			t.Fatalf("quote outside cited lines = %+v, want INVALID", rc)
+		}
+	})
+
+	t.Run("reflowed multi-line quote is invalid", func(t *testing.T) {
+		ev := validEvidence
+		ev.Locator = "main.go:1-2"
+		ev.Quote = "line 1 line 2" // joined across the newline
+		a := gateAssessment([]Claim{refClaim("c1", "ev-q")}, []EvidenceRef{ev})
+		rc := reference(FactGate{}.Validate(ctx, in, manifest, a), "ev-q")
+		if rc.Status != FactInvalid || rc.QuoteVerified {
+			t.Fatalf("reflowed quote = %+v, want INVALID and unverified", rc)
+		}
+		if !strings.Contains(rc.Reason, "quoted text does not occur") {
+			t.Fatalf("reflowed quote reason = %q", rc.Reason)
+		}
+
+		exact := validEvidence
+		exact.Locator = "main.go:1-2"
+		exact.Quote = "line 1\nline 2\n"
+		a = gateAssessment([]Claim{refClaim("c1", "ev-q")}, []EvidenceRef{exact})
+		rc = reference(FactGate{}.Validate(ctx, in, manifest, a), "ev-q")
+		if rc.Status != FactValid || !rc.QuoteVerified {
+			t.Fatalf("exact multi-line quote = %+v, want VALID", rc)
+		}
+	})
+
+	t.Run("offline without capture is unavailable", func(t *testing.T) {
+		v := FactGate{Offline: true}.Validate(ctx, in, manifest, validAssessment)
+		if rc := reference(v, "ev-q"); rc.Status != FactUnavailable {
+			t.Fatalf("offline uncaptured quote = %+v, want UNAVAILABLE", rc)
+		}
+	})
+
+	t.Run("offline replay revalidates captured bytes", func(t *testing.T) {
+		live := FactGate{}.Validate(ctx, in, manifest, validAssessment)
+		replayed := FactGate{Offline: true, Recorded: &live}.Validate(ctx, in, manifest, validAssessment)
+		rc := reference(replayed, "ev-q")
+		if rc.Status != FactValid || !rc.QuoteVerified || rc.CapturedSpan == nil {
+			t.Fatalf("recorded captured quote did not replay: %+v", rc)
+		}
+
+		tampered := live
+		tampered.References = append([]ReferenceCheck(nil), live.References...)
+		span := *live.References[0].CapturedSpan
+		span.Text = "line 9\n"
+		span.SHA256 = quoteHash(span.Text)
+		tampered.References[0].CapturedSpan = &span
+		bad := FactGate{Offline: true, Recorded: &tampered}.Validate(ctx, in, manifest, validAssessment)
+		if rc := reference(bad, "ev-q"); rc.Status != FactInvalid {
+			t.Fatalf("mutated captured span = %+v, want INVALID", rc)
+		}
+
+		missing := live
+		missing.References = append([]ReferenceCheck(nil), live.References...)
+		missing.References[0].CapturedSpan = nil
+		bad = FactGate{Offline: true, Recorded: &missing}.Validate(ctx, in, manifest, validAssessment)
+		if rc := reference(bad, "ev-q"); rc.Status != FactInvalid {
+			t.Fatalf("missing captured span = %+v, want INVALID", rc)
+		}
+	})
+
+	t.Run("contextual evidence quote replays unchanged", func(t *testing.T) {
+		ev := EvidenceRef{ID: "ev-a", Kind: "advisory", Locator: "CVE-2025-1234", Quote: "upstream advisory text"}
+		a := gateAssessment([]Claim{refClaim("c1", "ev-a")}, []EvidenceRef{ev})
+		live := FactGate{}.Validate(ctx, in, manifest, a)
+		if live.Status != ValidationComplete {
+			t.Fatalf("live contextual validation = %q, want COMPLETE (%+v)", live.Status, live.References)
+		}
+		replayed := FactGate{Offline: true, Recorded: &live}.Validate(ctx, in, manifest, a)
+		if replayed.Status != ValidationComplete {
+			t.Fatalf("replayed contextual validation = %q, want COMPLETE (%+v)", replayed.Status, replayed.References)
+		}
+		if rc := reference(replayed, "ev-a"); rc.Status != FactValid {
+			t.Fatalf("contextual evidence replay = %+v, want VALID", rc)
+		}
+	})
+
+	t.Run("offline capture from another file is invalid", func(t *testing.T) {
+		live := FactGate{}.Validate(ctx, in, manifest, validAssessment)
+		tampered := live
+		tampered.References = append([]ReferenceCheck(nil), live.References...)
+		otherFile := "line 1\nline 2\n"
+		span := newCapturedSourceSpan("main.go", 1, 2, otherFile, otherFile, quoteHash(otherFile))
+		tampered.References[0].CapturedSpan = &span
+		bad := FactGate{Offline: true, Recorded: &tampered}.Validate(ctx, in, manifest, validAssessment)
+		if rc := reference(bad, "ev-q"); rc.Status != FactInvalid {
+			t.Fatalf("manifest-unbound capture = %+v, want INVALID", rc)
+		}
+	})
+
+	t.Run("shared validator rejects invented quote", func(t *testing.T) {
+		span := newCapturedSourceSpan("main.go", 1, 2, "line 1\nline 2\n", linedFile(60), fileSHA)
+		invented := "line 999"
+		ev := EvidenceRef{ID: "ev-q", Locator: "main.go:1-2", Quote: invented, SHA256: quoteHash(invented)}
+		rc, err := ValidateEvidenceSpan(ctx, manifest, ev, []CapturedSourceSpan{span}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rc.Status != FactInvalid || rc.QuoteVerified {
+			t.Fatalf("shared validator accepted invented quote: %+v", rc)
+		}
+		ev.Quote = "line 2"
+		ev.SHA256 = ""
+		rc, err = ValidateEvidenceSpan(ctx, manifest, ev, []CapturedSourceSpan{span}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rc.Status != FactValid || !rc.QuoteVerified {
+			t.Fatalf("shared validator rejected captured quote: %+v", rc)
+		}
+	})
+}
+
+// TestQuoteBindingExactWhitespace pins the quote contract the blind model
+// context now states: tabs and leading indentation are part of the source
+// bytes, while a line-number prefix is never part of a quote.
+func TestQuoteBindingExactWhitespace(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "tabs.go"), "if cond {\n\tcall()\n}\n")
+	in := snapshotInput(t, Target{Repository: dir})
+	manifest, err := LocalSnapshotBuilder{}.Build(ctx, in)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	check := func(quote string) ReferenceCheck {
+		t.Helper()
+		ev := EvidenceRef{ID: "ev-tab", Kind: "source_span", Locator: "tabs.go:2-2", Quote: quote}
+		a := gateAssessment([]Claim{refClaim("c1", "ev-tab")}, []EvidenceRef{ev})
+		v := FactGate{}.Validate(ctx, in, manifest, a)
+		for _, rc := range v.References {
+			if rc.EvidenceID == "ev-tab" {
+				return rc
+			}
+		}
+		t.Fatalf("no reference for ev-tab: %+v", v.References)
+		return ReferenceCheck{}
+	}
+
+	if rc := check("\tcall()"); rc.Status != FactValid || !rc.QuoteVerified {
+		t.Fatalf("exact tab quote = %+v, want VALID and verified", rc)
+	}
+	if rc := check("2: \tcall()"); rc.Status != FactInvalid || rc.QuoteVerified {
+		t.Fatalf("line-prefixed quote = %+v, want INVALID", rc)
+	}
+	if rc := check("    call()"); rc.Status != FactInvalid || rc.QuoteVerified {
+		t.Fatalf("re-indented quote = %+v, want INVALID", rc)
+	}
+	// Trimming the interior leading tab from a multi-line quote changes the
+	// bytes after the newline, so the trimmed text is not a substring.
+	multi := func(quote string) ReferenceCheck {
+		t.Helper()
+		ev := EvidenceRef{ID: "ev-tab", Kind: "source_span", Locator: "tabs.go:1-2", Quote: quote}
+		a := gateAssessment([]Claim{refClaim("c1", "ev-tab")}, []EvidenceRef{ev})
+		v := FactGate{}.Validate(ctx, in, manifest, a)
+		for _, rc := range v.References {
+			if rc.EvidenceID == "ev-tab" {
+				return rc
+			}
+		}
+		t.Fatalf("no reference for ev-tab: %+v", v.References)
+		return ReferenceCheck{}
+	}
+	if rc := multi("if cond {\ncall()"); rc.Status != FactInvalid || rc.QuoteVerified {
+		t.Fatalf("trimmed multi-line quote = %+v, want INVALID", rc)
+	}
+	if rc := multi("if cond {\n\tcall()"); rc.Status != FactValid || !rc.QuoteVerified {
+		t.Fatalf("exact multi-line quote = %+v, want VALID and verified", rc)
+	}
+}

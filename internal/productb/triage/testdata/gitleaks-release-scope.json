@@ -1,0 +1,15 @@
+{
+  "target": {
+    "goos": "linux",
+    "goarch": "amd64",
+    "build_tags": [],
+    "cgo_enabled": false,
+    "source": "operator-declared",
+    "scope": "operator"
+  },
+  "recipe_ref": "Dockerfile",
+  "recipe_sha256": "fd02956f306224ab483dc9c0ad53cd25ff4cde9e1313c7654024582820c0af29",
+  "recipe_build_id": "docker-build",
+  "module_root": ".",
+  "entrypoint": "."
+}

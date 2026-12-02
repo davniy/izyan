@@ -12,8 +12,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-
-	"github.com/davniy/izyan/internal/domain"
 )
 
 // Task is one VEX-Bench JSONL record. It is control-plane data:
@@ -122,6 +120,6 @@ func (t Task) ControlJoin() ControlJoin {
 
 // PrepareTriageCase delegates to PrepareTriageCase using the task's label-free fields:
 // RepoURL, CommitSHA and CVEID. Labels (GroundTruth, GroundTruthCategory, PRURL) are excluded.
-func (t Task) PrepareTriageCase(reposDir, frozenAdvisoryDir, bundleDir string, buildTarget *domain.ProductTarget) (PreparedCase, error) {
-	return PrepareTriageCase(t.CVEID, t.RepoURL, t.CommitSHA, reposDir, frozenAdvisoryDir, bundleDir, buildTarget)
+func (t Task) PrepareTriageCase(reposDir, frozenAdvisoryDir, bundleDir string, opts PrepareTriageOptions) (PreparedCase, error) {
+	return PrepareTriageCase(t.CVEID, t.RepoURL, t.CommitSHA, reposDir, frozenAdvisoryDir, bundleDir, opts)
 }

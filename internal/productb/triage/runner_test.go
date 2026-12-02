@@ -18,6 +18,10 @@ type scriptedChat struct {
 }
 
 func (s *scriptedChat) Chat(_ context.Context, _ llm.ModelRole, _ string, _ []llm.ChatMessage, _ []llm.ToolDefinition) (llm.ChatMessage, string, error) {
+	if len(s.responses) == 0 {
+		s.calls++
+		return llm.ChatMessage{}, "", errors.New("llm test: no scripted response")
+	}
 	if s.calls >= len(s.responses) {
 		// The script ran out but the runner still asks — the budget
 		// finalization call is one such path. Answer like a model stuck on
@@ -110,7 +114,7 @@ func countNudges(messages []llm.ChatMessage) int {
 }
 
 func validAssessment() string {
-	return `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"f","verdict":"INCONCLUSIVE","summary":"unknown",` +
+	return `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"f","verdict":"INCONCLUSIVE","summary":"unknown",` +
 		`"claims":[{"id":"c1","statement":"the captured material does not establish exploitability","basis":"INTERPRETED","subject":"exploitability of the affected path","scope":"captured product snapshot","decision_relevant":true}],` +
 		`"proposed_action":{"kind":"OBTAIN_EVIDENCE","instruction":"capture the deployment configuration for the affected module","rationale":"reachability of the affected path depends on uncaptured configuration","scope":"affected deployment configuration","decisive_claim_ids":["c1"],"reconsider_when":["deployment configuration is captured"]}}`
 }
@@ -135,7 +139,7 @@ func TestAgentRetryTransientThenSuccess(t *testing.T) {
 
 func TestAgentRetryExhausted(t *testing.T) {
 	boom := func() error { return errors.New("llm status 500: boom") }
-	client := &erringChat{errs: []error{boom(), boom(), boom(), boom()}}
+	client := &erringChat{errs: []error{boom(), boom(), boom(), boom(), boom(), boom(), boom()}}
 	runner := AgentRunner{Client: client, Limits: AgentLimits{MaxSteps: 4}, Sleep: noSleep}
 	run, err := runner.Run(context.Background(), FindingInput{Finding: Finding{FindingID: "f"}}, SnapshotManifest{FindingID: "f"})
 	if err == nil {
@@ -236,7 +240,7 @@ func TestAgentNudgeSentOnce(t *testing.T) {
 // which is exactly what WriteFailure persists.
 func TestAgentPartialStateOnError(t *testing.T) {
 	boom := func() error { return errors.New("llm status 500: boom") }
-	client := &erringChat{errs: []error{boom(), boom(), boom()}}
+	client := &erringChat{errs: []error{boom(), boom(), boom(), boom(), boom(), boom(), boom()}}
 	runner := AgentRunner{Client: client, Tools: staticTools{}, Limits: AgentLimits{MaxSteps: 4}, Sleep: noSleep}
 	run, err := runner.Run(context.Background(), FindingInput{Finding: Finding{FindingID: "f"}}, SnapshotManifest{FindingID: "f"})
 	if err == nil {
@@ -278,7 +282,7 @@ func TestAgentBudget(t *testing.T) {
 }
 
 func TestAgentRunnerRejectsMissingFindingID(t *testing.T) {
-	bad := `{"schema_version":"`+AssessmentSchemaVersion+`","verdict":"INCONCLUSIVE","summary":"unknown"}`
+	bad := `{"schema_version":"` + AssessmentSchemaVersion + `","verdict":"INCONCLUSIVE","summary":"unknown"}`
 	client := &scriptedChat{responses: []llm.ChatMessage{{Role: "assistant", Content: bad}, {Role: "assistant", Content: bad}}}
 	_, err := (AgentRunner{Client: client, Limits: AgentLimits{MaxSteps: 3}}).Run(context.Background(), FindingInput{Finding: Finding{FindingID: "f"}}, SnapshotManifest{FindingID: "f"})
 	if err == nil {
@@ -287,7 +291,7 @@ func TestAgentRunnerRejectsMissingFindingID(t *testing.T) {
 }
 
 func TestAgentRunnerRejectsForeignFindingID(t *testing.T) {
-	bad := `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"other","verdict":"INCONCLUSIVE","summary":"unknown"}`
+	bad := `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"other","verdict":"INCONCLUSIVE","summary":"unknown"}`
 	client := &scriptedChat{responses: []llm.ChatMessage{{Role: "assistant", Content: bad}, {Role: "assistant", Content: bad}}}
 	_, err := (AgentRunner{Client: client, Limits: AgentLimits{MaxSteps: 3}}).Run(context.Background(), FindingInput{Finding: Finding{FindingID: "f"}}, SnapshotManifest{FindingID: "f"})
 	if err == nil {
@@ -300,7 +304,7 @@ func TestAgentRunnerRejectsForeignFindingID(t *testing.T) {
 // failed to decode and restate the exact assessment.v2 shape, without
 // echoing the raw response back.
 func TestAgentRepairTurnCarriesDecodeErrorAndSchema(t *testing.T) {
-	bad := `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"f","verdict":"VULNERABLE","summary":"x"}`
+	bad := `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"f","verdict":"VULNERABLE","summary":"x"}`
 	client := &scriptedChat{responses: []llm.ChatMessage{
 		{Role: "assistant", Content: bad},
 		{Role: "assistant", Content: validAssessment()},
@@ -321,9 +325,9 @@ func TestAgentRepairTurnCarriesDecodeErrorAndSchema(t *testing.T) {
 	repair := repairs[0]
 	for _, want := range []string{
 		"did not decode", `invalid verdict "VULNERABLE"`,
-		"claims is an array of objects {id, statement, basis, subject, scope, decision_relevant, evidence_refs, depends_on, binding, owner, reason, conflicts_with}",
-		"evidence is an array of objects {id, kind, locator, quote, sha256}",
-		`schema_version="`+AssessmentSchemaVersion+`"`,
+		"claims is an array of objects {id, statement, basis, subject (string), scope (string), decision_relevant, evidence_refs, depends_on, binding, owner, reason, conflicts_with}",
+		"evidence is an array of objects {id, kind, locator, quote (required for source_span), sha256}",
+		`schema_version="` + AssessmentSchemaVersion + `"`,
 		"proposed_action",
 		"EXPLOITABLE, NOT_EXPLOITABLE, INCONCLUSIVE",
 	} {
@@ -340,7 +344,7 @@ func TestAgentRepairTurnCarriesDecodeErrorAndSchema(t *testing.T) {
 // evidence id is a decode error, not a gate INVALID — the single repair
 // turn names the offending claim and id so the model can fix the structure.
 func TestAgentRepairTurnForDanglingEvidenceRef(t *testing.T) {
-	bad := `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"f","verdict":"NOT_EXPLOITABLE","summary":"x","claims":[{"id":"c1","statement":"safe","basis":"INTERPRETED","subject":"reachability","scope":"captured snapshot","decision_relevant":true,"evidence_refs":["e-ghost"]}],"evidence":[{"id":"e1","kind":"file","locator":"main.go"}],"proposed_action":{"kind":"CLOSE","instruction":"close","rationale":"no reachable path","scope":"captured build","decisive_claim_ids":["c1"],"reconsider_when":["new evidence"]}}`
+	bad := `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"f","verdict":"NOT_EXPLOITABLE","summary":"x","claims":[{"id":"c1","statement":"safe","basis":"INTERPRETED","subject":"reachability","scope":"captured snapshot","decision_relevant":true,"evidence_refs":["e-ghost"]}],"evidence":[{"id":"e1","kind":"file","locator":"main.go"}],"proposed_action":{"kind":"CLOSE","instruction":"close","rationale":"no reachable path","scope":"captured build","decisive_claim_ids":["c1"],"reconsider_when":["new evidence"]}}`
 	client := &scriptedChat{responses: []llm.ChatMessage{
 		{Role: "assistant", Content: bad},
 		{Role: "assistant", Content: validAssessment()},
@@ -396,10 +400,10 @@ func TestDecodeAssessmentRejectsDanglingRefs(t *testing.T) {
 // kind-less-evidence handling stay unchanged.
 func TestDecodeAssessmentStrictShapes(t *testing.T) {
 	for name, content := range map[string]string{
-		"bare string claim": `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"scanner-123","verdict":"INCONCLUSIVE","summary":"s","claims":["the dep is unused"]}`,
-		"removed claim status": `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"scanner-123","verdict":"INCONCLUSIVE","summary":"s",` +
+		"bare string claim": `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"scanner-123","verdict":"INCONCLUSIVE","summary":"s","claims":["the dep is unused"]}`,
+		"removed claim status": `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"scanner-123","verdict":"INCONCLUSIVE","summary":"s",` +
 			`"claims":[{"id":"c1","statement":"real","status":"supported","basis":"INTERPRETED","subject":"s","scope":"sc","decision_relevant":true}]}`,
-		"missing claim basis": `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"scanner-123","verdict":"INCONCLUSIVE","summary":"s",` +
+		"missing claim basis": `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"scanner-123","verdict":"INCONCLUSIVE","summary":"s",` +
 			`"claims":[{"id":"c1","statement":"real","subject":"s","scope":"sc","decision_relevant":true}],` +
 			`"proposed_action":{"kind":"KEEP_OPEN","instruction":"i","rationale":"r","scope":"sc","decisive_claim_ids":["c1"],"reconsider_when":["x"]}}`,
 	} {
@@ -434,7 +438,7 @@ func TestDecodeAssessmentStrictShapes(t *testing.T) {
 
 	// Verdict synonyms are rejected, never mapped.
 	for _, v := range []string{`"exploitable"`, `"NOT_AFFECTED"`, `"VULNERABLE"`} {
-		body := `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"scanner-123","verdict":` + v + `,"summary":"s"}`
+		body := `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"scanner-123","verdict":` + v + `,"summary":"s"}`
 		if _, err := decodeAssessment(body, "scanner-123"); err == nil {
 			t.Fatalf("verdict %s must be rejected", v)
 		}
@@ -496,7 +500,7 @@ func gateRunFixture(t *testing.T) (FindingInput, SnapshotManifest) {
 }
 
 func gateAssessmentJSON(claims, evidence string) string {
-	return `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"scanner-123","verdict":"NOT_EXPLOITABLE","summary":"s"` +
+	return `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"scanner-123","verdict":"NOT_EXPLOITABLE","summary":"s"` +
 		`,"claims":` + claims + `,"evidence":` + evidence +
 		`,"proposed_action":{"kind":"CLOSE","instruction":"close the ticket as not exploitable","rationale":"the recorded facts do not establish an exploitable path","scope":"captured product snapshot","decisive_claim_ids":["c1"],"reconsider_when":["new reachability evidence is captured"]}}`
 }
@@ -651,7 +655,7 @@ func TestRepairLoopMalformedReplyIsError(t *testing.T) {
 // reference, never an entry to prune, and the valid spelling is an
 // explicit depends_on relation.
 func TestDecodeAssessmentClaimIDIsNotEvidence(t *testing.T) {
-	body := `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"f-1","verdict":"NOT_EXPLOITABLE",` +
+	body := `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"f-1","verdict":"NOT_EXPLOITABLE",` +
 		`"summary":"s",` +
 		`"claims":[` +
 		`{"id":"claim-1","statement":"a","basis":"INTERPRETED","subject":"s1","scope":"sc","decision_relevant":true,"evidence_refs":["e1"]},` +
@@ -664,7 +668,7 @@ func TestDecodeAssessmentClaimIDIsNotEvidence(t *testing.T) {
 	}
 
 	// The explicit dependency form decodes and preserves both namespaces.
-	valid := `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"f-1","verdict":"NOT_EXPLOITABLE",` +
+	valid := `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"f-1","verdict":"NOT_EXPLOITABLE",` +
 		`"summary":"s",` +
 		`"claims":[` +
 		`{"id":"claim-1","statement":"a","basis":"INTERPRETED","subject":"s1","scope":"sc","decision_relevant":true,"evidence_refs":["e1"]},` +
@@ -691,7 +695,7 @@ func TestDecodeAssessmentClaimIDIsNotEvidence(t *testing.T) {
 // ("evidence reference is not owned by claim"), so a det: ref the claim
 // does not own still decodes.
 func TestDecodeAssessmentProposalEvidenceBinding(t *testing.T) {
-	head := `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"f-1","verdict":"NOT_EXPLOITABLE","summary":"s",` +
+	head := `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"f-1","verdict":"NOT_EXPLOITABLE","summary":"s",` +
 		`"claims":[{"id":"c1","statement":"x","basis":"INTERPRETED","subject":"s","scope":"sc","decision_relevant":true,"evidence_refs":["e1"]}],` +
 		`"evidence":[{"id":"e1","kind":"observation","locator":"det:det-0001"},` +
 		`{"id":"e2","kind":"file","locator":"go.mod"},` +
@@ -736,7 +740,7 @@ func TestDecodeAssessmentProposalEvidenceBinding(t *testing.T) {
 // falsifierAssessment returns a valid assessment with one extra summary
 // marker so tests can tell which accepted assessment survived.
 func falsifierAssessment(summary string) string {
-	return `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"scanner-123","verdict":"NOT_EXPLOITABLE","summary":"` + summary + `",` +
+	return `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"scanner-123","verdict":"NOT_EXPLOITABLE","summary":"` + summary + `",` +
 		`"claims":[{"id":"c1","statement":"bounded read","basis":"INTERPRETED","subject":"bounded read","scope":"main.go","decision_relevant":true,"evidence_refs":["e1"]}],` +
 		`"evidence":[{"id":"e1","kind":"file","locator":"main.go:1-5"}],` +
 		`"proposed_action":{"kind":"CLOSE","instruction":"close as not exploitable","rationale":"no reachable vulnerable code was found in the captured build","scope":"captured build","decisive_claim_ids":["c1"],"reconsider_when":["a reachable path is captured"]}}`
@@ -1098,7 +1102,7 @@ func countAssessmentFeedback(messages []llm.ChatMessage) int {
 // assessment object itself.
 func TestDecodeAssessmentSalvage(t *testing.T) {
 	body := validAssessment()
-	fencedInsideString := `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"f","verdict":"INCONCLUSIVE","summary":"see ` + "```go\\nfunc f() {}\\n```" + ` in main.go",` +
+	fencedInsideString := `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"f","verdict":"INCONCLUSIVE","summary":"see ` + "```go\\nfunc f() {}\\n```" + ` in main.go",` +
 		`"claims":[{"id":"c1","statement":"source read","basis":"INTERPRETED","subject":"main.go","scope":"captured snapshot","decision_relevant":true,"evidence_refs":["e1"]}],` +
 		`"evidence":[{"id":"e1","kind":"file","locator":"main.go"}],` +
 		`"proposed_action":{"kind":"KEEP_OPEN","instruction":"i","rationale":"r","scope":"sc","decisive_claim_ids":["c1"],"reconsider_when":["x"]}}`
@@ -1120,7 +1124,7 @@ func TestDecodeAssessmentSalvage(t *testing.T) {
 		"truncated":        body[:len(body)-len(body)/2],
 		"truncated fenced": "```json\n" + body[:len(body)-len(body)/2],
 		"prefix then truncation": `{"note":"x"} ` +
-			`{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"f","verdict":"INCONCLUSIVE","summary":"un`,
+			`{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"f","verdict":"INCONCLUSIVE","summary":"un`,
 		"no object": "the component looks safe to me",
 	} {
 		if _, err := decodeAssessment(content, "f"); err == nil {

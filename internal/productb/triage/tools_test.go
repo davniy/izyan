@@ -102,7 +102,7 @@ func TestReadOnlyToolDefinitions(t *testing.T) {
 		names = append(names, d.Function.Name)
 	}
 	want := []string{
-		"git_metadata", "list_files", "lookup_advisory", "read_binary_metadata",
+		"check_dependency_applicability", "git_metadata", "list_files", "lookup_advisory", "read_binary_metadata",
 		"read_file", "read_manifest", "read_material", "read_sbom", "search_text",
 	}
 	if !reflect.DeepEqual(names, want) {
@@ -360,6 +360,135 @@ func TestReadOnlyToolReadFileLineRange(t *testing.T) {
 	sum := sha256.Sum256(obs.Data)
 	if obs.DataSHA256 != hex.EncodeToString(sum[:]) {
 		t.Fatalf("data_sha256 does not match data hash")
+	}
+}
+
+// TestReadOnlyToolReadFileLineAnchors proves the model-facing view exposes
+// absolute file line numbers as a separate number list while the exact source
+// bytes, hash and byte count remain the raw file content.
+func TestReadOnlyToolReadFileLineAnchors(t *testing.T) {
+	rt, _ := toolsFixture(t)
+	obs := callTool(t, &rt, context.Background(), "read_file",
+		map[string]any{"path": "main.go", "start_line": 3, "end_line": 3})
+	if obs.Status != ToolStatusOK {
+		t.Fatalf("status = %q, limitations = %v", obs.Status, obs.Limitations)
+	}
+	d := obsData(t, obs)
+	if d["content"] != "func main() {}\n" {
+		t.Fatalf("raw content = %q", d["content"])
+	}
+	if _, ok := d["content_numbered"]; ok {
+		t.Fatal("read_file still returns a prefixed numbered view")
+	}
+	anchors, ok := d["line_anchors"].([]any)
+	if !ok || len(anchors) != 1 || anchors[0].(float64) != 3 {
+		t.Fatalf("line anchors = %v, want the absolute line 3 anchor", d["line_anchors"])
+	}
+	note, ok := d["line_anchors_note"].(string)
+	if !ok || !strings.Contains(note, "never file bytes") {
+		t.Fatalf("presentation note missing: %v", d["line_anchors_note"])
+	}
+	if d["bytes"].(float64) != float64(len("func main() {}\n")) {
+		t.Fatalf("bytes = %v, want raw content length", d["bytes"])
+	}
+
+	full := callTool(t, &rt, context.Background(), "read_file", map[string]any{"path": "main.go"})
+	fd := obsData(t, full)
+	if fd["content"] != "package main\n\nfunc main() {}\n" {
+		t.Fatalf("full raw content = %q", fd["content"])
+	}
+	if _, ok := fd["content_numbered"]; ok {
+		t.Fatal("full read still returns a prefixed numbered view")
+	}
+	anchors, ok = fd["line_anchors"].([]any)
+	if !ok || len(anchors) != 3 || anchors[0].(float64) != 1 || anchors[2].(float64) != 3 {
+		t.Fatalf("full line anchors = %v, want 1..3", fd["line_anchors"])
+	}
+	message := toolObservationMessage(full)
+	if strings.Contains(message, `"content_numbered"`) {
+		t.Fatalf("model context still carries the numbered view:\n%s", message)
+	}
+	var view struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(message), &view); err != nil {
+		t.Fatalf("model-context view does not parse: %v", err)
+	}
+	if view.Data["content"] != "package main\n\nfunc main() {}\n" {
+		t.Fatalf("model-context content is not the exact raw bytes: %v", view.Data["content"])
+	}
+}
+
+// TestReadOnlyToolReadFileTabbedContentHasNoPrefix proves tabs survive in
+// exact `content` and the model context carries no numbered prefix that a
+// model could copy into a `source_span` quote.
+func TestReadOnlyToolReadFileTabbedContentHasNoPrefix(t *testing.T) {
+	rt, root := toolsFixture(t)
+	content := "if cond {\n\tcall()\n}\n"
+	writeFile(t, filepath.Join(root, "tabs.go"), content)
+	sum, size, err := hashFileSHA256(filepath.Join(root, "tabs.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Snapshot.Files = append(rt.Snapshot.Files, SnapshotFile{Path: "tabs.go", SHA256: sum, Size: size})
+
+	obs := callTool(t, &rt, context.Background(), "read_file", map[string]any{"path": "tabs.go"})
+	d := obsData(t, obs)
+	if d["content"] != content {
+		t.Fatalf("content = %q, want exact tabbed bytes", d["content"])
+	}
+	anchors, ok := d["line_anchors"].([]any)
+	if !ok || len(anchors) != 3 || anchors[1].(float64) != 2 {
+		t.Fatalf("line anchors = %v, want 1..3", d["line_anchors"])
+	}
+	message := toolObservationMessage(obs)
+	for _, banned := range []string{`"content_numbered"`, `1: if cond`, `2: \tcall()`} {
+		if strings.Contains(message, banned) {
+			t.Fatalf("model context carries a numbered prefix %q:\n%s", banned, message)
+		}
+	}
+}
+
+// TestReadFileAnchorsDoNotCompactCompleteContent proves the presentation-only
+// anchor list is bounded so it cannot push an otherwise complete raw read over
+// the model-context cap. The exact content survives; anchors are omitted with
+// an explicit note and start_line/end_line still identify the range.
+func TestReadFileAnchorsDoNotCompactCompleteContent(t *testing.T) {
+	rt, root := toolsFixture(t)
+	content := strings.Repeat("abcd\n", 2000)
+	writeFile(t, filepath.Join(root, "large.txt"), content)
+	sum, size, err := hashFileSHA256(filepath.Join(root, "large.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Snapshot.Files = append(rt.Snapshot.Files, SnapshotFile{Path: "large.txt", SHA256: sum, Size: size})
+
+	obs := callTool(t, &rt, context.Background(), "read_file", map[string]any{"path": "large.txt"})
+	if obs.Status != ToolStatusOK {
+		t.Fatalf("status = %q, limitations = %v", obs.Status, obs.Limitations)
+	}
+	d := obsData(t, obs)
+	if _, ok := d["line_anchors"]; ok {
+		t.Fatal("oversized anchor list was included")
+	}
+	note, _ := d["line_anchors_note"].(string)
+	if !strings.Contains(note, "omitted") {
+		t.Fatalf("anchor omission note missing: %v", d["line_anchors_note"])
+	}
+	var view struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(toolObservationMessage(obs)), &view); err != nil {
+		t.Fatalf("model-context view does not parse: %v", err)
+	}
+	if view.Data["truncated"] == true {
+		t.Fatalf("complete raw read was compacted: %v", view.Data)
+	}
+	if view.Data["content"] != content {
+		t.Fatalf("model-context content is not the exact raw bytes")
+	}
+	if _, ok := view.Data["content_numbered"]; ok {
+		t.Fatal("model-context view still carries a prefixed numbered view")
 	}
 }
 

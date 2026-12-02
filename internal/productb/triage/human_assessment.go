@@ -13,11 +13,11 @@ import (
 type HumanActionKind string
 
 const (
-	HumanActionClose          HumanActionKind = "CLOSE"
-	HumanActionLowerPriority  HumanActionKind = "LOWER_PRIORITY"
-	HumanActionRemediate      HumanActionKind = "REMEDIATE"
-	HumanActionKeepOpen       HumanActionKind = "KEEP_OPEN"
-	HumanActionObtainEvidence HumanActionKind = "OBTAIN_EVIDENCE"
+	HumanActionClose                         HumanActionKind = "CLOSE"
+	HumanActionLowerPriority                 HumanActionKind = "LOWER_PRIORITY"
+	HumanActionRemediate                     HumanActionKind = "REMEDIATE"
+	HumanActionKeepOpen                      HumanActionKind = "KEEP_OPEN"
+	HumanActionObtainEvidence                HumanActionKind = "OBTAIN_EVIDENCE"
 	HumanActionAcceptEnvironmentalMitigation HumanActionKind = "ACCEPT_ENVIRONMENTAL_MITIGATION"
 )
 
@@ -422,21 +422,69 @@ func validateActionFields(act HumanAction) error {
 	return nil
 }
 
+// decisiveClaimSet is the shared decisive-claim authority: it validates the
+// action's own fields and decisive ids and returns the complete premise
+// closure. Assessment support, reviewer coverage and the final resolution all
+// reason about this one set; none may recompute a different closure.
+func decisiveClaimSet(act HumanAction, claims map[string]*Claim) (map[string]bool, error) {
+	if err := validateActionFields(act); err != nil {
+		return nil, err
+	}
+	for _, id := range act.DecisiveClaimIDs {
+		if _, ok := claims[id]; !ok {
+			return nil, fmt.Errorf("proposed_action cites undeclared decisive claim id %q", id)
+		}
+	}
+	return decisiveClaimClosure(act, claims), nil
+}
+
+// validateDecisiveClaimCoverage checks that a reviewer's reviewed claim ids
+// are exactly the decision action's decisive closure. It is shared so an
+// adversarial review cannot cover a narrower or wider set than the assessment
+// contract itself considers decisive.
+func validateDecisiveClaimCoverage(act HumanAction, claims map[string]*Claim, reviewed []string) error {
+	closure, err := decisiveClaimSet(act, claims)
+	if err != nil {
+		return err
+	}
+	expected := sortedIDs(closure)
+	if sameStringSetList(reviewed, expected) {
+		return nil
+	}
+	covered := make(map[string]bool, len(reviewed))
+	for _, id := range reviewed {
+		covered[id] = true
+	}
+	var missing, foreign []string
+	for _, id := range expected {
+		if !covered[id] {
+			missing = append(missing, id)
+		}
+	}
+	for _, id := range reviewed {
+		if !closure[id] {
+			foreign = append(foreign, id)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("adversarial review omits decisive claim ids %s", strings.Join(missing, ", "))
+	}
+	if len(foreign) > 0 {
+		return fmt.Errorf("adversarial review cites non-decisive claim ids %s", strings.Join(foreign, ", "))
+	}
+	return fmt.Errorf("adversarial review reviewed_claim_ids must be the complete decisive claim closure without duplicates")
+}
+
 // validateHumanAction checks the proposed action and computes the decisive
 // premise closure: the action's decisive claims plus every claim they
 // depend on. The closure must account for all decision-relevant claims —
 // both directions are enforced so a support computation can never silently
 // ignore a premise the action rests on.
 func validateHumanAction(act HumanAction, claims map[string]*Claim) error {
-	if err := validateActionFields(act); err != nil {
+	closure, err := decisiveClaimSet(act, claims)
+	if err != nil {
 		return err
 	}
-	for _, id := range act.DecisiveClaimIDs {
-		if _, ok := claims[id]; !ok {
-			return fmt.Errorf("proposed_action cites undeclared decisive claim id %q", id)
-		}
-	}
-	closure := decisiveClaimClosure(act, claims)
 	for _, id := range sortedIDs(closure) {
 		if !claims[id].DecisionRelevant {
 			return fmt.Errorf("decisive claim %q must be decision-relevant", id)

@@ -189,7 +189,7 @@ func TestResearchPublicationCorpusInputContracts(t *testing.T) {
 		{"--corpus-digest", digest},
 		{"--osv-feed", "offline", "--corpus-digest", digest},
 		{"--osv-feed", "offline", "--record-pin", "GO-X=bad"},
-		{"--osv-feed", "offline", "--record-pin", "GO-X="+digest, "--record-pin", "GO-X="+strings.Repeat("cd", 32)},
+		{"--osv-feed", "offline", "--record-pin", "GO-X=" + digest, "--record-pin", "GO-X=" + strings.Repeat("cd", 32)},
 	} {
 		o, _ := parseFeedFlags(t, args...)
 		feed, err := feedOptionsFromFlags(o)

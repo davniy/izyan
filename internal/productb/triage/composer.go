@@ -61,9 +61,12 @@ type Composer struct {
 	// run; empty RunID falls back to a deterministic finding-bound id.
 	RunID         string
 	ExecutionMode string
-	RulesetHash   string
-	Limits        BudgetConfig
-	BudgetResult  string
+	// EffectiveBuildHash is the independently pinned analysis build bound
+	// into the prerequisite scope and the v7 acquisition record.
+	EffectiveBuildHash string
+	RulesetHash        string
+	Limits             BudgetConfig
+	BudgetResult       string
 	// StabilityResult stamps a precomputed stability_result verbatim —
 	// replay uses it to reproduce a recorded package whose stability
 	// document is absent. A live run leaves it empty and supplies the
@@ -85,6 +88,19 @@ type Composer struct {
 	// reduction. A configured fallback is never recorded as derived
 	// evidence — the package names its source and carries the limitation.
 	DefaultBaselineSeverity string
+	// DecisionMode is the runtime policy mode for the LLM-first
+	// decision-package.v5 path. The legacy decision-package.v4 composer
+	// ignores it. The zero value is invalid for ComposeAgentDecision: a
+	// caller must choose shadow or agent_auto explicitly.
+	DecisionMode DecisionMode
+	// ProofOverrideRuleID and ProofOverrideRuleVersion are the trusted
+	// mandatory-condition rule identity the deterministic falsifier source
+	// mints its certificates under. ComposeAgentDecision may hand the
+	// resolution gate only a checker-minted certificate naming both values;
+	// the expected identity is never read from the certificate itself. Empty
+	// values leave the override path inert.
+	ProofOverrideRuleID      string
+	ProofOverrideRuleVersion string
 	// historicalReplay is set only by the version-specific replay adapter.
 	historicalReplay bool
 }
@@ -133,10 +149,78 @@ type EvidenceInput struct {
 	SelectedAttempt int
 }
 
-// ComposeWithEvidence composes one decision package from the full evidence
-// set: it preserves the model judgment, bounds the published human action,
-// computes the machine disposition from the deterministic path and derives
-// support from the decisive premise graph. Human readiness grants no authority.
+// AgentEvidenceInput is the complete LLM-first evidence set for one
+// decision-package.v5 composition. The embedded EvidenceInput feeds the
+// deterministic diagnostic path; the blind assessment, adversarial review
+// and verification report feed the pure resolution gate. None of them is
+// optional for a substantive decision, and none is supplied by the
+// investigator model.
+type AgentEvidenceInput struct {
+	EvidenceInput
+
+	// BlindAssessment is the sealed blind-reviewer assessment. It is
+	// required unless the resolution is a terminal technical failure or
+	// missing-input outcome.
+	BlindAssessment *AgentAssessment
+	// Review is the mandatory adversarial challenge report.
+	Review *AdversarialReview
+	// Verification is the deterministic verifier's code-owned report.
+	Verification VerificationReport
+	// BlindObservations and ChallengeObservations are the other roles'
+	// recorded evidence archives. The primary answer reads the same three
+	// archives live and offline; the investigator archive alone is not the
+	// complete evidence set.
+	BlindObservations     []RecordedObservation
+	ChallengeObservations []RecordedObservation
+	// InvestigatorSessionID and BlindReviewerSessionID identify the
+	// isolated role sessions that own the role-local evidence namespaces.
+	InvestigatorSessionID  string
+	BlindReviewerSessionID string
+	// BuildContext pins the verification report to the recorded build.
+	BuildContext string
+	// EvidenceIntegrityValid reports successful exact quote/span binding.
+	EvidenceIntegrityValid bool
+	// ArtifactsPersisted reports durable persistence of every required
+	// artifact.
+	ArtifactsPersisted bool
+	// ReviewerConfigured reports the approved independent reviewer pairing.
+	ReviewerConfigured bool
+	// ClosureCapReached withholds dispatch without relabelling the decided
+	// outcome as uncertain.
+	ClosureCapReached bool
+	// UnresolvedPremises and the two explicit failure reasons carry runtime
+	// state into the pure resolver.
+	UnresolvedPremises     []string
+	InputUnavailableReason string
+	TechnicalFailureReason string
+	// Scope is a fallback binding for terminal failure/input-unavailable
+	// compositions that cannot run the deterministic path. A successful
+	// deterministic composition always pins its own recorded scope.
+	Scope DecisionScope
+	// Acquisition is the bounded acquisition record produced before
+	// composition. It is persisted in decision-package.v7 and replayed
+	// without re-running any probe.
+	Acquisition *EvidenceAcquisition
+	// MandatoryCondition is the Task 1 binding of the reviewed mandatory
+	// operation. The admitted proposal-bound proof reduces exactly its Key
+	// in the V7 prerequisite evaluation; nil leaves the reduction inert.
+	MandatoryCondition *MandatoryConditionBinding
+	// RootedCensus is the private two-pass rooted admission. It is never
+	// serialized; replay rederives it.
+	RootedCensus *RootedCensusAdmission
+	// AdvisorySummary and AdvisoryDetails are the frozen advisory text used
+	// only to select a generic acquisition mechanism class.
+	AdvisorySummary string
+	AdvisoryDetails string
+}
+
+// ComposeWithEvidence composes one historical decision-package.v4 from the
+// full evidence set: it preserves the model judgment, bounds the published
+// human action, computes the machine disposition from the deterministic path
+// and derives support from the decisive premise graph. Human readiness grants
+// no authority. It remains the frozen v4/replay API; LLM-first composition
+// uses ComposeAgentDecision, which publishes decision-package.v5 and the one
+// code-owned resolution.
 func (c Composer) ComposeWithEvidence(
 	ctx context.Context,
 	s0 Stage0Result,
@@ -169,7 +253,9 @@ func (c Composer) ComposeWithEvidence(
 		return fail("assessment finding_id %q does not match stage0 finding %q", a, findingID)
 	}
 	assessmentVersion := AssessmentSchemaVersion
-	if c.historicalReplay { assessmentVersion = "assessment.v2" }
+	if c.historicalReplay {
+		assessmentVersion = "assessment.v2"
+	}
 	if assessment.SchemaVersion != "" && assessment.SchemaVersion != assessmentVersion {
 		return fail("assessment schema_version %q is not %s", assessment.SchemaVersion, assessmentVersion)
 	}
@@ -461,7 +547,9 @@ func (c Composer) ComposeWithEvidence(
 			Observations: evidence.Observations, Facts: facts, Falsifiers: evidence.Falsifiers,
 			SelectedAttempt: evidence.SelectedAttempt, Stability: c.Stability,
 		}}, support)
-		if rerr != nil { return fail("human review plan: %w", rerr) }
+		if rerr != nil {
+			return fail("human review plan: %w", rerr)
+		}
 		reviewPlan = &plan
 		if plan.Readiness == string(HumanBranchNotDecisionReady) {
 			publishedAction = conservativeBranchAction(publishedAction)
@@ -518,7 +606,7 @@ func (c Composer) ComposeWithEvidence(
 		Counterarguments: assessment.Counterarguments,
 		Unknowns:         assessment.Unknowns,
 		Support:          support.Support,
-		HumanReviewPlan: reviewPlan,
+		HumanReviewPlan:  reviewPlan,
 		TechnicalAssessment: TechnicalAssessment{
 			Status:          techStatus,
 			FactValidation:  string(validation.Status),
@@ -573,12 +661,327 @@ func (c Composer) ComposeWithEvidence(
 			},
 		},
 	}
-	if c.historicalReplay { pkg.SchemaVersion = "decision-package.v3" }
+	if c.historicalReplay {
+		pkg.SchemaVersion = "decision-package.v3"
+	}
 	pkg.MachineDisposition.Automation = EvaluateMachineAutomation(pkg.MachineDisposition, validation.Status)
 	if err := pkg.validateSchema(pkg.SchemaVersion); err != nil {
 		return pkg, fmt.Errorf("compose decision: assembled package violates the contract: %w", err)
 	}
 	return pkg, nil
+}
+
+// ComposeAgentDecision composes exactly one decision-package.v5: the
+// investigator's preserved judgment and proposed human action, the
+// deterministic recommendation as a non-authoritative diagnostic, and the one
+// code-owned FinalResolution produced by ResolveAgentDecision from the sealed
+// blind assessment, adversarial review and verification report.
+//
+// The deterministic composer is deliberately not a gate. Its output supplies
+// support, premises, facts and a diagnostic recommendation, but it cannot
+// authorize, veto or rewrite the resolution. A negative agent conclusion is
+// publishable even when no falsifier/catalog exists and even when the
+// deterministic rules record no reduction or a divergence.
+//
+// When the runtime reports a technical failure or missing exact inputs, the
+// method still publishes the terminal resolution even though the deterministic
+// diagnostic path may not run; the v5 failure shape permits partial artifacts.
+func (c Composer) ComposeAgentDecision(
+	ctx context.Context,
+	s0 Stage0Result,
+	investigator AgentAssessment,
+	validation FactValidation,
+	evidence AgentEvidenceInput,
+) (AgentDecisionPackage, error) {
+	if !c.DecisionMode.Valid() {
+		return AgentDecisionPackage{}, fmt.Errorf("compose agent decision: decision mode %q is invalid", c.DecisionMode)
+	}
+	findingID := s0.Input.Finding.FindingID
+	if strings.TrimSpace(findingID) == "" {
+		return AgentDecisionPackage{}, fmt.Errorf("compose agent decision: stage0 result carries no finding_id")
+	}
+	if a := strings.TrimSpace(investigator.FindingID); a != "" && a != findingID {
+		return AgentDecisionPackage{}, fmt.Errorf("compose agent decision: investigator finding %q does not match stage0 finding %q", a, findingID)
+	}
+
+	terminal := strings.TrimSpace(evidence.TechnicalFailureReason) != "" ||
+		strings.TrimSpace(evidence.InputUnavailableReason) != ""
+	var deterministic DecisionPackage
+	deterministicOK := false
+	if !terminal {
+		var err error
+		deterministic, err = c.ComposeWithEvidence(ctx, s0, legacyAssessmentFromAgent(investigator), validation, evidence.EvidenceInput)
+		if err != nil {
+			return AgentDecisionPackage{}, fmt.Errorf("compose agent decision: deterministic diagnostics: %w", err)
+		}
+		deterministicOK = true
+	}
+
+	scope := evidence.Scope
+	if deterministicOK {
+		scope = deterministic.Scope
+	} else if decisionScopePresent(scope) {
+		// A terminal failure may be published before a complete scope was
+		// derived. A partially populated scope is not a valid package
+		// binding, so publish no scope rather than an invalid one.
+		if err := validateDecisionScope(scope); err != nil {
+			scope = DecisionScope{}
+		}
+	}
+	// The primary answer and the resolution are built from the same facts
+	// and the same target selection. Build the answer first, then hand it to
+	// the resolver so an uncovered target cannot authorize an action.
+	releaseScope := cloneReleasePackageScope(s0.Investigation.ReleaseScope)
+	snapshotHash := firstNonEmpty(scope.SnapshotHash, s0.Snapshot.ContentHash)
+	canonicalBuildHash := s0.Materials.PrerequisiteBuildHash(snapshotHash)
+	resolutionBuildContext := evidence.BuildContext
+	if canonicalBuildHash != "" && evidence.Verification.BuildContext == canonicalBuildHash {
+		// The resolution binds its verification report to one build context.
+		// When the report was issued against the canonical Stage 0 build
+		// identity, the resolution uses that identity; the certificate's
+		// override path below can then never fall back to the recorded
+		// evidence.BuildContext string.
+		resolutionBuildContext = canonicalBuildHash
+	}
+	proofOverride := c.proofOverrideFromEvidence(s0, investigator, evidence.Falsifiers, snapshotHash, canonicalBuildHash, evidence.MandatoryCondition)
+	if proofOverride != nil && resolutionBuildContext != canonicalBuildHash {
+		// The report is not bound to the canonical build identity, so the
+		// certificate cannot be tied to the resolution. The ordinary gate
+		// stays in charge.
+		proofOverride = nil
+	}
+	resolutionInput := ResolutionInput{
+		Mode: c.DecisionMode, FindingID: findingID, Scope: scope,
+		BuildContext: resolutionBuildContext, ReleaseScope: releaseScope,
+		InvestigatorSessionID: evidence.InvestigatorSessionID, BlindReviewerSessionID: evidence.BlindReviewerSessionID,
+		Investigator: investigator, BlindAssessment: evidence.BlindAssessment, Review: evidence.Review, Verification: evidence.Verification,
+		EvidenceIntegrityValid: evidence.EvidenceIntegrityValid, ArtifactsPersisted: evidence.ArtifactsPersisted, ReviewerConfigured: evidence.ReviewerConfigured,
+		ClosureCapReached: evidence.ClosureCapReached, UnresolvedPremises: evidence.UnresolvedPremises,
+		InputUnavailableReason: evidence.InputUnavailableReason, TechnicalFailureReason: evidence.TechnicalFailureReason,
+	}
+	qualified, err := ResolveAgentDecision(resolutionInput)
+	if err != nil {
+		return AgentDecisionPackage{}, fmt.Errorf("compose agent decision: resolution qualification: %w", err)
+	}
+	var factBinding *PrerequisiteRequirementBinding
+	if evidence.Acquisition != nil && acquisitionSchemaIsV4(evidence.Acquisition.SchemaVersion) {
+		factBinding = s0.Investigation.RequirementBinding
+	}
+	factInput := ReachabilityFactInput{
+		FindingID:             findingID,
+		Scope:                 scope,
+		SnapshotHash:          snapshotHash,
+		ProfileDigest:         profileDigestOf(s0.Investigation.Profile),
+		ReleaseScope:          releaseScope,
+		ReleaseScopeBinding:   s0.Investigation.ReleaseScopeBinding,
+		MeasuredBuildHash:     s0.Materials.PrerequisiteBuildHash(snapshotHash),
+		EffectiveBuildHash:    c.EffectiveBuildHash,
+		EntryModulePolicy:     evidenceAcquisitionPolicy(evidence.Acquisition),
+		Dependency:            s0.Dependency,
+		AdvisorySymbols:       advisorySymbolsFromResolution(s0.Resolution),
+		RequirementBinding:    factBinding,
+		AffectedSymbols:       s0.Investigation.AffectedSymbols,
+		Observations:          evidence.Observations,
+		BlindObservations:     evidence.BlindObservations,
+		ChallengeObservations: evidence.ChallengeObservations,
+		Verification:          &evidence.Verification,
+		Assessment:            &investigator,
+	}
+	triageFacts := BuildReachabilityFacts(factInput)
+	if evidence.Acquisition != nil {
+		triageFacts = ReplaceEntryModuleFacts(triageFacts, factInput, evidence.Acquisition.WitnessPayloads)
+	}
+	answerInput := TriageAnswerV7Input{
+		TriageAnswerInput: TriageAnswerInput{
+			FindingID: findingID, Scope: scope, SnapshotHash: snapshotHash, ReleaseScope: releaseScope,
+			Dependency: s0.Dependency, AdvisoryDigest: s0.Advisory.SHA256,
+			AffectedEntry: dependencyAffectedEntry(s0.Dependency), Profile: s0.Investigation.Profile,
+			EffectiveBuildHash: c.EffectiveBuildHash,
+			MeasuredBuildHash:  s0.Materials.PrerequisiteBuildHash(snapshotHash),
+			Requirements:       s0.Investigation.Requirements,
+			AdvisorySymbols:    advisorySymbolsFromResolution(s0.Resolution),
+			AffectedSymbols:    s0.Investigation.AffectedSymbols, Observations: evidence.Observations,
+			BlindObservations: evidence.BlindObservations, ChallengeObservations: evidence.ChallengeObservations,
+			Verification: &evidence.Verification, InvestigatorAssessment: investigator,
+			BlindAssessment: evidence.BlindAssessment, Review: evidence.Review, ReachabilityFacts: triageFacts,
+			reviewedVerdict: qualified.Verdict, RequestedTarget: requestedDeploymentTarget(s0.Input.Finding.Target),
+			TechnicalFailureReason: evidence.TechnicalFailureReason, InputUnavailableReason: evidence.InputUnavailableReason,
+		},
+		RequirementBinding: s0.Investigation.RequirementBinding,
+		Acquisition:        evidence.Acquisition,
+		RootedCensus:       evidence.RootedCensus,
+		ProofOverride:      proofOverride,
+		AdvisorySummary:    evidence.AdvisorySummary,
+		AdvisoryDetails:    evidence.AdvisoryDetails,
+	}
+	triageAnswer, triageErr := BuildTriageAnswerV7(answerInput)
+	// Acquisition may establish the answer even when the model/verifier
+	// qualification is terminal. ANSWERED is the headline and must not be
+	// overwritten by NOT_ASSESSED merely because the resolution is
+	// INPUT_UNAVAILABLE/FAILED. The resolution remains the authority and
+	// stays non-decided.
+	if (qualified.Outcome == ResolutionOutcomeFailed ||
+		qualified.Outcome == ResolutionOutcomeInputUnavailable) &&
+		triageAnswer.Status != TriageStatusAnswered {
+		answerInput.TerminalOutcome = qualified.Outcome
+		answerInput.TerminalReason = strings.Join(qualified.ReasonCodes, ", ")
+		triageAnswer, triageErr = BuildTriageAnswerV7(answerInput)
+	}
+	if triageErr != nil {
+		return AgentDecisionPackage{}, fmt.Errorf("compose agent decision: triage answer: %w", triageErr)
+	}
+	resolutionInput.Triage = &triageAnswer
+	// The admitted proof feeds the V7 prerequisite reduction (it blocks only
+	// the bound mandatory key) and the final resolution's reviewer-pairing
+	// override. It never derives the resolution polarity by itself: the
+	// resolver still requires a SUPPORTED/COVERED negative answer first.
+	resolutionInput.ProofOverride = proofOverride
+	resolution, err := ResolveAgentDecision(resolutionInput)
+	if err != nil {
+		return AgentDecisionPackage{}, fmt.Errorf("compose agent decision: resolution: %w", err)
+	}
+
+	runID := c.RunID
+	if deterministicOK {
+		runID = deterministic.RunID
+	} else if runID == "" {
+		runID = composeRunID(findingID, s0.Raw.TicketHash)
+	}
+	executionMode := c.ExecutionMode
+	if deterministicOK {
+		executionMode = deterministic.ExecutionMode
+	} else if executionMode == "" {
+		executionMode = "ci"
+	}
+
+	pkg := AgentDecisionPackage{
+		SchemaVersion: DecisionPackageV7SchemaVersion,
+		RunID:         runID,
+		FindingID:     findingID,
+		ExecutionMode: executionMode,
+		DecisionMode:  c.DecisionMode,
+		Scope:         scope,
+		ReleaseScope:  releaseScope,
+		Triage:        &triageAnswer,
+		Acquisition:   evidence.Acquisition,
+		Resolution:    resolution,
+	}
+	if deterministicOK {
+		pkg.Judgment = &deterministic.Judgment
+		// Decision-package.v5 preserves the investigator's proposed human
+		// action verbatim. The legacy composer may conservatively rewrite it
+		// to KEEP_OPEN when the human first-screen presentation limit is
+		// exceeded; that presentation constraint must not rewrite the
+		// automatic decision or disagree with the code-owned resolution.
+		action := investigator.ProposedAction
+		pkg.ProposedAction = &action
+		pkg.Premises = deterministic.Premises
+		pkg.Counterarguments = deterministic.Counterarguments
+		pkg.Unknowns = deterministic.Unknowns
+		pkg.Support = &deterministic.Support
+		pkg.HumanReviewPlan = deterministic.HumanReviewPlan
+		pkg.TechnicalAssessment = deterministic.TechnicalAssessment
+		pkg.DeterministicAssessment = deterministicAssessmentFromMachine(deterministic.MachineDisposition)
+		pkg.Facts = deterministic.Facts
+		pkg.FalsifierProofs = deterministic.FalsifierProofs
+		pkg.Audit = deterministic.Audit
+	}
+	if err := pkg.Validate(); err != nil {
+		return AgentDecisionPackage{}, fmt.Errorf("compose agent decision: assembled package violates the contract: %w", err)
+	}
+	return pkg, nil
+}
+
+// proofOverrideFromEvidence selects the verified mandatory
+// locus-function-absent certificate the resolution gate may consider. It uses
+// the same candidate-admission contract as the resolver: a proposal-bound
+// certificate must answer exactly one sealed investigator proposal (id,
+// decisive claim, condition, kind and subjects), while a checker-minted
+// certificate is admitted only under the exact reviewed mandatory-condition
+// binding (condition, locus subjects, snapshot and measured build). The
+// certificate must also bind the same snapshot and canonical Stage 0 build
+// and be re-admitted by the independent Stage 0. The resolver re-runs the
+// same contract before it authorizes anything, so this selection can never
+// turn a model claim into an override.
+func (c Composer) proofOverrideFromEvidence(
+	s0 Stage0Result,
+	investigator AgentAssessment,
+	report *FalsifierReport,
+	snapshotHash, buildHash string,
+	binding *MandatoryConditionBinding,
+) *ProofOverrideInput {
+	if report == nil || buildHash == "" ||
+		strings.TrimSpace(c.ProofOverrideRuleID) == "" ||
+		strings.TrimSpace(c.ProofOverrideRuleVersion) == "" {
+		return nil
+	}
+	proofs := append([]FalsifierProof(nil), report.Proofs...)
+	sort.Slice(proofs, func(i, j int) bool { return proofs[i].ID < proofs[j].ID })
+	for _, proof := range proofs {
+		if proof.Status != FalsifierVerified ||
+			!proof.Mandatory ||
+			proof.Kind != FalsifierLocusFunctionAbsent ||
+			proof.RuleID != c.ProofOverrideRuleID ||
+			proof.RuleVersion != c.ProofOverrideRuleVersion ||
+			proof.Coverage.SnapshotHash != snapshotHash ||
+			proof.Coverage.BuildContextHash != buildHash {
+			continue
+		}
+		if !proofOverrideCandidateAdmitted(proof, investigator, s0, binding,
+			c.ProofOverrideRuleID, c.ProofOverrideRuleVersion, snapshotHash, buildHash) {
+			continue
+		}
+		return &ProofOverrideInput{
+			Proof:       proof,
+			Binding:     binding,
+			Stage0:      s0,
+			RuleID:      c.ProofOverrideRuleID,
+			RuleVersion: c.ProofOverrideRuleVersion,
+			RuleSetHash: c.RulesetHash,
+		}
+	}
+	return nil
+}
+
+// advisorySymbolsFromResolution reads the frozen advisory's exact affected
+// symbols. They are data, never an exploitability fact.
+func advisorySymbolsFromResolution(res *AdvisoryResolution) []string {
+	if res == nil || res.Vulnerability == nil {
+		return nil
+	}
+	var out []string
+	for _, symbol := range res.Vulnerability.AffectedSymbols {
+		name := symbol.Symbol
+		if symbol.Package != "" && name != "" {
+			name = symbol.Package + "." + name
+		}
+		if strings.TrimSpace(name) != "" {
+			out = append(out, name)
+		}
+	}
+	return mergeAdvisorySymbols(out)
+}
+
+// legacyAssessmentFromAgent adapts the assessment.v4 inference contract to
+// the deterministic composer's assessment.v3-shaped input. The v4-only
+// confidence, negative argument and claim-check requests are consumed by the
+// resolution gate; they have no deterministic-composer meaning.
+func legacyAssessmentFromAgent(a AgentAssessment) Assessment {
+	return Assessment{
+		FindingID:            a.FindingID,
+		Verdict:              a.Verdict,
+		VerdictSubtype:       a.VerdictSubtype,
+		Summary:              a.Summary,
+		Mechanism:            a.Mechanism,
+		Claims:               a.Claims,
+		Evidence:             a.Evidence,
+		Unknowns:             a.Unknowns,
+		Counterarguments:     a.Counterarguments,
+		FalsifierProposals:   a.FalsifierProposals,
+		ProposedAction:       a.ProposedAction,
+		EnvironmentVariables: a.EnvironmentVariables,
+		ConditionalActions:   a.ConditionalActions,
+	}
 }
 
 // composeBaseline derives the authoritative baseline: severity comes from

@@ -90,7 +90,7 @@ policy:
     - public-hostile
     - internal-service
   fail_on:
-    - unchanged
+    - human-required
   on_drift: error
   stability_retries: 2
 budgets:
@@ -130,7 +130,7 @@ const siteConfigJSON = `{
   "snapshot": {"root": "${TRIAGE_WORKSPACE}/triage-snapshots", "immutable": true, "hash_algorithm": "sha256", "require_contained_paths": true},
   "toolchain": {"rules": [{"ecosystem": "go", "require_release_toolchain_for_stdlib": true, "allow_local_toolchain_fallback": false}]},
   "deployment": {"paths": ["${TRIAGE_WORKSPACE}/deploy", "${TRIAGE_WORKSPACE}/manifests"], "allow_external_sources": false},
-  "policy": {"profiles": ["public-hostile", "internal-service"], "fail_on": ["unchanged"], "on_drift": "error", "stability_retries": 2},
+  "policy": {"profiles": ["public-hostile", "internal-service"], "fail_on": ["human-required"], "on_drift": "error", "stability_retries": 2},
   "budgets": {"max_llm_steps": 32, "max_tool_calls": 128, "max_source_bytes": 1048576, "max_advisory_bytes": 524288, "timeout_seconds": 900, "max_output_tokens": 24000}
 }`
 
@@ -202,7 +202,7 @@ func TestSiteConfigLoadYAML(t *testing.T) {
 		t.Fatalf("snapshot decoded wrong: %+v", cfg.Snapshot)
 	}
 	if cfg.Policy.OnDrift != "error" || cfg.Policy.StabilityRetries != 2 ||
-		!reflect.DeepEqual(cfg.Policy.FailOn, []string{"unchanged"}) {
+		!reflect.DeepEqual(cfg.Policy.FailOn, []string{"human-required"}) {
 		t.Fatalf("policy decoded wrong: %+v", cfg.Policy)
 	}
 	if cfg.Budgets.MaxLLMSteps != 32 || cfg.Budgets.MaxToolCalls != 128 ||
@@ -571,5 +571,85 @@ func TestSiteConfigFrozenDirOptional(t *testing.T) {
 	}
 	if cfg.Sources.Advisory.FrozenDir != "" {
 		t.Fatalf("absent frozen_dir = %q, want empty", cfg.Sources.Advisory.FrozenDir)
+	}
+}
+
+// TestSiteConfigReviewerAndFindingBudget covers the Task 2 configuration
+// surface: the reviewer pairing is strict, same-family review needs the
+// explicit opt-in, and the finding-wide exchange/attempt caps plus the
+// failure-visible reviewer requirement feed the session budget.
+func TestSiteConfigReviewerAndFindingBudget(t *testing.T) {
+	reviewerBody := `schema_version: triage-site.v1
+reviewer:
+  investigator_model: investigator-model
+  investigator_family: family-a
+  reviewer_model: reviewer-model
+  reviewer_family: family-b
+  allow_correlated_review: false
+budgets:
+  max_llm_exchanges: 48
+  max_provider_attempts: 80
+  max_tool_calls: 160
+  max_source_bytes: 2097152
+  timeout_seconds: 600
+  max_output_tokens: 12000
+`
+	cfg, _, err := LoadSiteConfig(writeSiteConfig(t, reviewerBody))
+	if err != nil {
+		t.Fatalf("reviewer config load: %v", err)
+	}
+	if cfg.Reviewer.InvestigatorModel != "investigator-model" || cfg.Reviewer.ReviewerFamily != "family-b" ||
+		cfg.Reviewer.AllowCorrelatedReview {
+		t.Fatalf("reviewer config decoded wrong: %+v", cfg.Reviewer)
+	}
+	if err := cfg.ValidateForMode(DecisionModeAgentAuto); err != nil {
+		t.Fatalf("agent_auto reviewer pairing rejected: %v", err)
+	}
+	limits := cfg.Budgets.FindingBudget().Limits()
+	if limits.MaxExchanges != 48 || limits.MaxProviderAttempts != 80 || limits.MaxToolCalls != 160 ||
+		limits.MaxSourceBytes != 2097152 || limits.Deadline.Seconds() != 600 || limits.MaxOutputTokens != 12000 {
+		t.Fatalf("finding budget limits = %+v", limits)
+	}
+
+	// Missing reviewer infrastructure fails agent_auto mode explicitly.
+	absent, _, err := LoadSiteConfig(writeSiteConfig(t, "schema_version: triage-site.v1\n"))
+	if err != nil {
+		t.Fatalf("legacy config load: %v", err)
+	}
+	if err := absent.ValidateForMode(DecisionModeAgentAuto); err == nil {
+		t.Fatal("agent_auto accepted a site config without a reviewer")
+	}
+	if err := absent.ValidateForMode(DecisionModeShadow); err != nil {
+		t.Fatalf("shadow config without reviewer rejected: %v", err)
+	}
+	if limits := absent.Budgets.FindingBudget().Limits(); limits.MaxExchanges != MaxFindingExchanges ||
+		limits.MaxProviderAttempts != MaxFindingProviderAttempts || limits.MaxToolCalls != MaxFindingToolCalls ||
+		limits.MaxSourceBytes != MaxFindingSourceBytes || limits.MaxOutputTokens != MaxSessionOutputTokens ||
+		limits.Deadline != DefaultFindingDeadline {
+		t.Fatalf("default finding budget limits = %+v", limits)
+	}
+
+	sameFamily := strings.Replace(reviewerBody, "reviewer_family: family-b", "reviewer_family: family-a", 1)
+	if _, _, err := LoadSiteConfig(writeSiteConfig(t, sameFamily)); err == nil {
+		t.Fatal("same-family reviewer pairing accepted without opt-in")
+	}
+	optedIn := strings.Replace(sameFamily, "allow_correlated_review: false", "allow_correlated_review: true", 1)
+	if _, _, err := LoadSiteConfig(writeSiteConfig(t, optedIn)); err != nil {
+		t.Fatalf("explicit correlated review rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"partial reviewer block", "schema_version: triage-site.v1\nreviewer:\n  reviewer_model: r\n"},
+		{"same model without opt-in", "schema_version: triage-site.v1\nreviewer:\n  investigator_model: m\n  investigator_family: a\n  reviewer_model: m\n  reviewer_family: b\n"},
+		{"negative exchanges", "schema_version: triage-site.v1\nbudgets:\n  max_llm_exchanges: -1\n"},
+		{"negative attempts", "schema_version: triage-site.v1\nbudgets:\n  max_provider_attempts: -1\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := LoadSiteConfig(writeSiteConfig(t, tc.body)); err == nil {
+				t.Fatal("expected config rejection")
+			}
+		})
 	}
 }

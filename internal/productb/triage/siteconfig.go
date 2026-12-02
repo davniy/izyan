@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -34,6 +35,10 @@ type SiteConfig struct {
 	Policy        PolicyConfig     `json:"policy" yaml:"policy"`
 	Baseline      BaselineConfig   `json:"baseline" yaml:"baseline"`
 	Budgets       BudgetConfig     `json:"budgets" yaml:"budgets"`
+	// Reviewer is the adversarial-review model pairing. It may be absent in
+	// legacy/shadow-only documents, but any configured block is validated
+	// strictly and agent_auto requires it before live execution.
+	Reviewer ReviewerConfig `json:"reviewer" yaml:"reviewer"`
 
 	// SourceHash is sha256 of the canonical document before environment
 	// expansion: the identity of the config file itself, identical for the
@@ -121,6 +126,11 @@ type PolicyConfig struct {
 	FailOn           []string `json:"fail_on,omitempty" yaml:"fail_on,omitempty"`
 	OnDrift          string   `json:"on_drift" yaml:"on_drift"`
 	StabilityRetries int      `json:"stability_retries" yaml:"stability_retries"`
+	// MaxAuthorizedClosures is the rollout closure cap: the maximum number
+	// of dispatchable authorized actions one batch may queue. Nil selects
+	// the initial rollout default; an explicit zero withholds every
+	// automatic closure without relabelling a decided result as uncertain.
+	MaxAuthorizedClosures *int `json:"max_authorized_closures,omitempty" yaml:"max_authorized_closures,omitempty"`
 }
 
 // BaselineConfig is the `baseline` block: the configured severity the
@@ -145,10 +155,32 @@ type BudgetConfig struct {
 	MaxSourceBytes   int64 `json:"max_source_bytes" yaml:"max_source_bytes"`
 	MaxAdvisoryBytes int64 `json:"max_advisory_bytes" yaml:"max_advisory_bytes"`
 	TimeoutSeconds   int   `json:"timeout_seconds" yaml:"timeout_seconds"`
+	// MaxLLMExchanges bounds the finding-wide logical model exchanges
+	// across Stage 0, investigator, blind reviewer and challenge. Zero
+	// means the design default (64); values above the design cap are
+	// clamped by FindingBudget rather than silently raising the cap.
+	MaxLLMExchanges int `json:"max_llm_exchanges" yaml:"max_llm_exchanges"`
+	// MaxProviderAttempts counts transient wire retries separately from
+	// logical exchanges. Zero means the design default (96).
+	MaxProviderAttempts int `json:"max_provider_attempts" yaml:"max_provider_attempts"`
 	// MaxOutputTokens bounds the LLM response size for the triage agent.
 	// Zero falls back to the CLI default; an explicit LLM_MAX_TOKENS
 	// environment override wins over the config value.
 	MaxOutputTokens int `json:"max_output_tokens" yaml:"max_output_tokens"`
+}
+
+// FindingBudget builds the finding-wide session budget from this block.
+// Zero-valued caps keep the design defaults; configured caps are clamped to
+// the rollout maxima and the end-to-end deadline is never extended.
+func (b BudgetConfig) FindingBudget() *FindingBudget {
+	return NewFindingBudgetWithLimits(FindingBudgetLimits{
+		MaxExchanges:        b.MaxLLMExchanges,
+		MaxProviderAttempts: b.MaxProviderAttempts,
+		MaxToolCalls:        b.MaxToolCalls,
+		MaxSourceBytes:      b.MaxSourceBytes,
+		MaxOutputTokens:     b.MaxOutputTokens,
+		Deadline:            time.Duration(b.TimeoutSeconds) * time.Second,
+	})
 }
 
 // Catalog builds the bounded source catalog admitted by this config:
@@ -324,7 +356,7 @@ var (
 	siteArtifactKinds = map[string]bool{"filesystem": true, "nexus": true, "http": true, "oci": true}
 	siteRefKinds      = map[string]bool{"commit": true, "tag": true, "branch": true, "release": true}
 	siteAdvisoryKinds = map[string]bool{"ticket": true, "frozen_osv": true, "osv_api": true}
-	siteFailOnKinds   = map[string]bool{"unchanged": true, "low-support": true, "conditional": true, "unverified-disposition": true}
+	siteFailOnKinds   = map[string]bool{"human-required": true, "unauthorized": true, "exploitable": true, "not-decided": true}
 	siteEcosystems    = map[string]bool{"go": true, "npm": true, "maven": true, "pypi": true, "cargo": true, "gem": true, "nuget": true, "deb": true, "rpm": true, "generic": true}
 )
 
@@ -416,7 +448,7 @@ func ValidateSiteConfig(cfg SiteConfig) error {
 	}
 	for i, f := range cfg.Policy.FailOn {
 		if !siteFailOnKinds[f] {
-			return fmt.Errorf("policy.fail_on[%d] = %q, want unchanged|low-support|conditional|unverified-disposition", i, f)
+			return fmt.Errorf("policy.fail_on[%d] = %q, want human-required|unauthorized|exploitable|not-decided", i, f)
 		}
 	}
 	switch cfg.Policy.OnDrift {
@@ -426,6 +458,9 @@ func ValidateSiteConfig(cfg SiteConfig) error {
 	}
 	if cfg.Policy.StabilityRetries < 0 {
 		return fmt.Errorf("policy.stability_retries must be >= 0, got %d", cfg.Policy.StabilityRetries)
+	}
+	if cfg.Policy.MaxAuthorizedClosures != nil && *cfg.Policy.MaxAuthorizedClosures < 0 {
+		return fmt.Errorf("policy.max_authorized_closures must be >= 0, got %d", *cfg.Policy.MaxAuthorizedClosures)
 	}
 	b := cfg.Budgets
 	for _, nb := range []struct {
@@ -437,13 +472,42 @@ func ValidateSiteConfig(cfg SiteConfig) error {
 		{"budgets.max_source_bytes", b.MaxSourceBytes},
 		{"budgets.max_advisory_bytes", b.MaxAdvisoryBytes},
 		{"budgets.timeout_seconds", int64(b.TimeoutSeconds)},
+		{"budgets.max_llm_exchanges", int64(b.MaxLLMExchanges)},
+		{"budgets.max_provider_attempts", int64(b.MaxProviderAttempts)},
 		{"budgets.max_output_tokens", int64(b.MaxOutputTokens)},
 	} {
 		if nb.value < 0 {
 			return fmt.Errorf("%s must be >= 0, got %d", nb.field, nb.value)
 		}
 	}
+	if !cfg.Reviewer.IsZero() {
+		if err := cfg.Reviewer.Validate(); err != nil {
+			return fmt.Errorf("reviewer: %w", err)
+		}
+	}
 	return nil
+}
+
+// ValidateForMode is ValidateSiteConfig plus the decision-mode prerequisite:
+// agent_auto requires an explicitly configured reviewer pairing, and any
+// configured pairing must pass the different-family/correlated-review rules.
+// ClosureCapLimit returns the configured rollout cap, or the initial
+// rollout default when policy.max_authorized_closures is absent.
+func (p PolicyConfig) ClosureCapLimit() int {
+	if p.MaxAuthorizedClosures == nil {
+		return DefaultMaxAuthorizedClosures
+	}
+	return *p.MaxAuthorizedClosures
+}
+
+func (c SiteConfig) ValidateForMode(mode DecisionMode) error {
+	if !mode.Valid() {
+		return fmt.Errorf("invalid decision mode %q", mode)
+	}
+	if err := c.Reviewer.ValidateForMode(mode); err != nil {
+		return fmt.Errorf("reviewer: %w", err)
+	}
+	return ValidateSiteConfig(c)
 }
 
 // validateSiteEntry checks one catalog entry: known kind for its list,

@@ -98,10 +98,10 @@ type HumanDecisionRecord struct {
 	Actor               string        `json:"actor"`
 	Reason              string        `json:"reason"`
 	RecordedAt          time.Time     `json:"recorded_at"`
-	BranchID string `json:"branch_id,omitempty"`
-	ProjectionHash string `json:"projection_hash,omitempty"`
-	AssertionIDs []string `json:"assertion_ids,omitempty"`
-	ReasonCode string `json:"reason_code,omitempty"`
+	BranchID            string        `json:"branch_id,omitempty"`
+	ProjectionHash      string        `json:"projection_hash,omitempty"`
+	AssertionIDs        []string      `json:"assertion_ids,omitempty"`
+	ReasonCode          string        `json:"reason_code,omitempty"`
 }
 
 // UnmarshalJSON strictly rejects unknown fields: a record carrying any
@@ -116,9 +116,13 @@ func (r *HumanDecisionRecord) UnmarshalJSON(data []byte) error {
 	}
 	if x.SchemaVersion == "human-decision.v1" {
 		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(data, &fields); err != nil { return err }
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return err
+		}
 		for _, key := range []string{"branch_id", "projection_hash", "assertion_ids", "reason_code"} {
-			if _, exists := fields[key]; exists { return fmt.Errorf("historical human-decision.v1: unknown field %q", key) }
+			if _, exists := fields[key]; exists {
+				return fmt.Errorf("historical human-decision.v1: unknown field %q", key)
+			}
 		}
 	}
 	*r = HumanDecisionRecord(x)
@@ -157,31 +161,171 @@ func validateHumanDecisionPackage(pkg DecisionPackage) error {
 	return nil
 }
 
+// reviewBinding is the exact published package a human review record binds
+// to: its schema, identity, canonical package hash and prepared plan. It
+// carries no verdict, proof or authority of its own, and it is never
+// serialized.
+type reviewBinding struct {
+	SchemaVersion string
+	RunID         string
+	FindingID     string
+	PackageHash   string
+	Plan          *HumanReviewPlan
+	// HumanRequired marks a v5 HUMAN_REQUIRED package. Such a package may be
+	// published without a prepared branch plan; its human handoff is then
+	// the conservative package-only KEEP_OPEN projection, never a fabricated
+	// environment question or reduction.
+	HumanRequired bool
+	// Base is the package-level projection before any environment answer.
+	// Binding it here keeps the review projection hash stable for both
+	// decision-package.v4 and decision-package.v5 records.
+	Base HumanReviewProjection
+}
+
+func reviewBindingFromDecisionPackage(pkg DecisionPackage) (reviewBinding, error) {
+	if err := validateHumanDecisionPackage(pkg); err != nil {
+		return reviewBinding{}, err
+	}
+	return reviewBinding{
+		SchemaVersion: pkg.SchemaVersion,
+		RunID:         pkg.RunID,
+		FindingID:     pkg.FindingID,
+		PackageHash:   canonicalDecisionHash(pkg),
+		Plan:          pkg.HumanReviewPlan,
+		Base: HumanReviewProjection{
+			Judgment: pkg.Judgment,
+			Action:   pkg.ProposedAction,
+			Support:  pkg.Support,
+			Status:   HumanBranchAwaitingInput,
+		},
+	}, nil
+}
+
+func reviewBindingFromAgentDecisionPackage(pkg AgentDecisionPackage) (reviewBinding, error) {
+	if err := pkg.Validate(); err != nil {
+		return reviewBinding{}, fmt.Errorf("decision package is invalid: %w", err)
+	}
+	base := HumanReviewProjection{Status: HumanBranchAwaitingInput}
+	if pkg.Judgment != nil {
+		base.Judgment = *pkg.Judgment
+	}
+	if pkg.ProposedAction != nil {
+		base.Action = *pkg.ProposedAction
+	}
+	if pkg.Support != nil {
+		base.Support = *pkg.Support
+	}
+	return reviewBinding{
+		SchemaVersion: pkg.SchemaVersion,
+		RunID:         pkg.RunID,
+		FindingID:     pkg.FindingID,
+		PackageHash:   CanonicalAgentDecisionPackageHash(pkg),
+		Plan:          pkg.HumanReviewPlan,
+		HumanRequired: pkg.Resolution.Outcome == ResolutionOutcomeHumanRequired,
+		Base:          base,
+	}, nil
+}
+
+// decisionReviewBinding is deliberately permissive for historical replay:
+// a decision-package.v3 package has no prepared plan, and replay must still
+// read its empty review collection without upgrading the package.
+func decisionReviewBinding(pkg DecisionPackage) reviewBinding {
+	return reviewBinding{
+		SchemaVersion: pkg.SchemaVersion,
+		RunID:         pkg.RunID,
+		FindingID:     pkg.FindingID,
+		PackageHash:   canonicalDecisionHash(pkg),
+		Plan:          pkg.HumanReviewPlan,
+		Base: HumanReviewProjection{
+			Judgment: pkg.Judgment,
+			Action:   pkg.ProposedAction,
+			Support:  pkg.Support,
+			Status:   HumanBranchAwaitingInput,
+		},
+	}
+}
+
+// loadReviewBinding reads the one live decision.json an operator review
+// addresses. decision-package.v3 is history-only and is never admitted as a
+// current human-review binding.
+func loadReviewBinding(runDir string) (reviewBinding, error) {
+	dir := strings.TrimSpace(runDir)
+	if dir == "" {
+		return reviewBinding{}, errors.New("empty run directory")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "decision.json"))
+	if err != nil {
+		return reviewBinding{}, fmt.Errorf("decision.json is required: %w", err)
+	}
+	var head struct {
+		SchemaVersion string `json:"schema_version"`
+	}
+	if err := json.Unmarshal(data, &head); err != nil {
+		return reviewBinding{}, fmt.Errorf("decision.json does not parse: %w", err)
+	}
+	switch head.SchemaVersion {
+	case DecisionPackageSchemaVersion:
+		pkg, err := ValidateDecisionPackageJSON(data)
+		if err != nil {
+			return reviewBinding{}, fmt.Errorf("decision.json is invalid: %w", err)
+		}
+		return reviewBindingFromDecisionPackage(pkg)
+	case DecisionPackageV7SchemaVersion, DecisionPackageV6SchemaVersion, DecisionPackageV5SchemaVersion:
+		pkg, err := DecodeAgentDecisionPackageJSON(data)
+		if err != nil {
+			return reviewBinding{}, fmt.Errorf("decision.json is invalid: %w", err)
+		}
+		return reviewBindingFromAgentDecisionPackage(pkg)
+	default:
+		return reviewBinding{}, unsupportedLiveSchema("decision.json", head.SchemaVersion,
+			DecisionPackageSchemaVersion+" or "+DecisionPackageV5SchemaVersion)
+	}
+}
+
 func (r HumanDecisionRecord) validate(pkg DecisionPackage) error {
+	if pkg.SchemaVersion == "decision-package.v3" {
+		return r.validateBinding(decisionReviewBinding(pkg))
+	}
+	binding, err := reviewBindingFromDecisionPackage(pkg)
+	if err != nil {
+		return err
+	}
+	return r.validateBinding(binding)
+}
+
+func (r HumanDecisionRecord) validateBinding(binding reviewBinding) error {
 	if r.SchemaVersion != HumanDecisionSchemaVersion && r.SchemaVersion != "human-decision.v1" {
 		return fmt.Errorf("unsupported human decision schema %q", r.SchemaVersion)
 	}
-	switch pkg.SchemaVersion {
-	case DecisionPackageSchemaVersion:
-		if r.SchemaVersion != HumanDecisionSchemaVersion { return errors.New("current decision package requires human-decision.v2 projection binding") }
+	switch binding.SchemaVersion {
+	case DecisionPackageSchemaVersion, DecisionPackageV7SchemaVersion, DecisionPackageV6SchemaVersion, DecisionPackageV5SchemaVersion:
+		if r.SchemaVersion != HumanDecisionSchemaVersion {
+			return errors.New("current decision package requires human-decision.v2 projection binding")
+		}
 	case "decision-package.v3":
-		if r.SchemaVersion != "human-decision.v1" { return errors.New("historical decision-package.v3 requires human-decision.v1") }
+		if r.SchemaVersion != "human-decision.v1" {
+			return errors.New("historical decision-package.v3 requires human-decision.v1")
+		}
 	default:
-		return fmt.Errorf("unsupported review package schema %q", pkg.SchemaVersion)
+		return fmt.Errorf("unsupported review package schema %q", binding.SchemaVersion)
 	}
-	if r.SchemaVersion == "human-decision.v1" && (r.BranchID != "" || r.ProjectionHash != "" || len(r.AssertionIDs) != 0 || r.ReasonCode != "") { return errors.New("historical v1 record carries later branch semantics") }
-	if r.SchemaVersion == HumanDecisionSchemaVersion && (r.ProjectionHash == "" || r.ReasonCode != "HUMAN_"+string(r.Decision)) { return errors.New("invalid v2 projection binding or reason code") }
+	if r.SchemaVersion == "human-decision.v1" && (r.BranchID != "" || r.ProjectionHash != "" || len(r.AssertionIDs) != 0 || r.ReasonCode != "") {
+		return errors.New("historical v1 record carries later branch semantics")
+	}
+	if r.SchemaVersion == HumanDecisionSchemaVersion && (r.ProjectionHash == "" || r.ReasonCode != "HUMAN_"+string(r.Decision)) {
+		return errors.New("invalid v2 projection binding or reason code")
+	}
 	if strings.TrimSpace(r.ID) == "" || r.ID != humanDecisionRecordID(r) {
 		return fmt.Errorf("record id %q does not match the canonical record content", r.ID)
 	}
-	if r.RunID == "" || r.RunID != pkg.RunID {
-		return fmt.Errorf("record run_id %q does not match the decision package run %q", r.RunID, pkg.RunID)
+	if r.RunID == "" || r.RunID != binding.RunID {
+		return fmt.Errorf("record run_id %q does not match the decision package run %q", r.RunID, binding.RunID)
 	}
-	if r.FindingID == "" || r.FindingID != pkg.FindingID {
-		return fmt.Errorf("record finding_id %q does not match the decision package finding %q", r.FindingID, pkg.FindingID)
+	if r.FindingID == "" || r.FindingID != binding.FindingID {
+		return fmt.Errorf("record finding_id %q does not match the decision package finding %q", r.FindingID, binding.FindingID)
 	}
-	if want := canonicalDecisionHash(pkg); r.DecisionPackageHash != want {
-		return fmt.Errorf("record decision_package_hash %q does not match the decision package hash %q", r.DecisionPackageHash, want)
+	if r.DecisionPackageHash != binding.PackageHash {
+		return fmt.Errorf("record decision_package_hash %q does not match the decision package hash %q", r.DecisionPackageHash, binding.PackageHash)
 	}
 	if !r.Decision.Valid() {
 		return fmt.Errorf("record decision %q is not %q or %q", r.Decision, HumanDecisionAccept, HumanDecisionReject)
@@ -218,12 +362,37 @@ func readHumanDecisionFiles(runDir string, pkg DecisionPackage) ([]humanDecision
 
 // readHumanDecisionFilesSchema is replay-only for original historical bytes.
 func readHumanDecisionFilesSchema(runDir string, pkg DecisionPackage, schemaVersion string) ([]humanDecisionFile, error) {
+	if err := pkg.validateSchema(schemaVersion); err != nil {
+		return nil, fmt.Errorf("human decision: %w", err)
+	}
+	binding := decisionReviewBinding(pkg)
+	binding.SchemaVersion = schemaVersion
+	if schemaVersion != "decision-package.v3" {
+		var err error
+		binding, err = reviewBindingFromDecisionPackage(pkg)
+		if err != nil {
+			return nil, fmt.Errorf("human decision: %w", err)
+		}
+	}
+	return readHumanDecisionFilesForBinding(runDir, binding)
+}
+
+// readAgentHumanDecisionFiles reads the review collection of one current
+// decision-package.v5. The record schema is still human-decision.v2: the
+// projection fields and package hash bind it to the exact v5 package, while
+// the record itself remains a human artifact with no machine authority.
+func readAgentHumanDecisionFiles(runDir string, pkg AgentDecisionPackage) ([]humanDecisionFile, error) {
+	binding, err := reviewBindingFromAgentDecisionPackage(pkg)
+	if err != nil {
+		return nil, fmt.Errorf("human decision: %w", err)
+	}
+	return readHumanDecisionFilesForBinding(runDir, binding)
+}
+
+func readHumanDecisionFilesForBinding(runDir string, binding reviewBinding) ([]humanDecisionFile, error) {
 	dir := strings.TrimSpace(runDir)
 	if dir == "" {
 		return nil, errors.New("human decision: empty run directory")
-	}
-	if err := pkg.validateSchema(schemaVersion); err != nil {
-		return nil, fmt.Errorf("human decision: %w", err)
 	}
 	recordsDir := filepath.Join(dir, humanDecisionsDirName)
 	if _, statErr := os.Stat(recordsDir); statErr != nil {
@@ -246,8 +415,10 @@ func readHumanDecisionFilesSchema(runDir string, pkg DecisionPackage, schemaVers
 		return nil, fmt.Errorf("human decision: lock review collection %s: %w", lockPath, err)
 	}
 	defer unlock()
-	assertionFiles, assertionErr := readEnvironmentAssertionFilesUnlocked(dir, pkg)
-	if assertionErr != nil { return nil, assertionErr }
+	assertionFiles, assertionErr := readEnvironmentAssertionFilesUnlockedForBinding(dir, binding)
+	if assertionErr != nil {
+		return nil, assertionErr
+	}
 	entries, err := os.ReadDir(recordsDir)
 	if err != nil {
 		return nil, fmt.Errorf("human decision: read %s: %w", recordsDir, err)
@@ -269,11 +440,13 @@ func readHumanDecisionFilesSchema(runDir string, pkg DecisionPackage, schemaVers
 		if err := json.Unmarshal(data, &rec); err != nil {
 			return nil, fmt.Errorf("human decision: %s does not parse: %w", name, err)
 		}
-		if err := rec.validate(pkg); err != nil {
+		if err := rec.validateBinding(binding); err != nil {
 			return nil, fmt.Errorf("human decision: %s: %w", name, err)
 		}
 		if rec.SchemaVersion == HumanDecisionSchemaVersion {
-			if err := validateReviewProjection(rec, pkg, assertionFiles); err != nil { return nil, fmt.Errorf("human decision: %s: %w", name, err) }
+			if err := validateReviewProjectionForBinding(rec, binding, assertionFiles); err != nil {
+				return nil, fmt.Errorf("human decision: %s: %w", name, err)
+			}
 		}
 		if want := rec.ID + ".json"; name != want {
 			return nil, fmt.Errorf("human decision: file name %q does not match record id %q", name, rec.ID)
@@ -296,6 +469,25 @@ func readHumanDecisionFilesSchema(runDir string, pkg DecisionPackage, schemaVers
 // the machine disposition or the package.
 func ReadHumanDecisions(runDir string, pkg DecisionPackage) ([]HumanDecisionRecord, error) {
 	files, err := readHumanDecisionFiles(runDir, pkg)
+	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		return nil, nil
+	}
+	out := make([]HumanDecisionRecord, len(files))
+	for i, f := range files {
+		out[i] = f.Record
+	}
+	return out, nil
+}
+
+// ReadAgentHumanDecisions returns the verified append-only Accept/Reject
+// history of one decision-package.v5. The records remain human artifacts:
+// reading them never changes the package resolution, creates a proof or
+// authorizes an action.
+func ReadAgentHumanDecisions(runDir string, pkg AgentDecisionPackage) ([]HumanDecisionRecord, error) {
+	files, err := readAgentHumanDecisionFiles(runDir, pkg)
 	if err != nil {
 		return nil, err
 	}
@@ -342,36 +534,50 @@ func (w ArtifactWriter) WriteHumanDecision(ctx context.Context, runDir string, i
 	}
 	reason := strings.TrimSpace(in.Reason)
 	// The optional reason is a comment, not a request for technical research.
-	pkg, err := loadCurrentDecisionPackage(dir)
+	binding, err := loadReviewBinding(dir)
 	if err != nil {
 		return rec, "", fmt.Errorf("agenttriage: human decision: %w", err)
 	}
 	stamp := w.now().UTC()
 	rec = HumanDecisionRecord{
 		SchemaVersion:       HumanDecisionSchemaVersion,
-		RunID:               pkg.RunID,
-		FindingID:           pkg.FindingID,
-		DecisionPackageHash: canonicalDecisionHash(pkg),
+		RunID:               binding.RunID,
+		FindingID:           binding.FindingID,
+		DecisionPackageHash: binding.PackageHash,
 		Decision:            decision,
 		Actor:               actor,
 		Reason:              reason,
 		RecordedAt:          stamp,
 	}
 	unlockProjection, err := flock.Exclusive(filepath.Join(dir, humanDecisionsLockName), 0o600)
-	if err != nil { return rec, "", err }
+	if err != nil {
+		return rec, "", err
+	}
 	defer unlockProjection()
-	assertionFiles, err := readEnvironmentAssertionFilesUnlocked(dir, pkg)
-	if err != nil { return rec, "", err }
+	assertionFiles, err := readEnvironmentAssertionFilesUnlockedForBinding(dir, binding)
+	if err != nil {
+		return rec, "", err
+	}
 	var assertions []EnvironmentAssertion
-	for _, file := range assertionFiles { assertions = append(assertions, file.Assertion) }
-	projection, err := ApplyEnvironmentAssertions(pkg, assertions)
-	if err != nil { return rec, "", err }
-	if in.ProjectionHash != "" && in.ProjectionHash != projection.ProjectionHash { return rec, "", errors.New("human review projection changed since branch selection") }
-	if projection.Status == HumanBranchAwaitingInput { return rec, "", errors.New("environment answers are required before Accept/Reject") }
+	for _, file := range assertionFiles {
+		assertions = append(assertions, file.Assertion)
+	}
+	projection, err := applyEnvironmentAssertionsToBinding(binding, assertions)
+	if err != nil {
+		return rec, "", err
+	}
+	if in.ProjectionHash != "" && in.ProjectionHash != projection.ProjectionHash {
+		return rec, "", errors.New("human review projection changed since branch selection")
+	}
+	if projection.Status == HumanBranchAwaitingInput {
+		return rec, "", errors.New("environment answers are required before Accept/Reject")
+	}
 	rec.BranchID, rec.ProjectionHash, rec.AssertionIDs = projection.BranchID, projection.ProjectionHash, projection.AssertionIDs
 	rec.ReasonCode = "HUMAN_" + string(decision)
 	rec.ID = humanDecisionRecordID(rec)
-	if err := validateReviewProjection(rec, pkg, assertionFiles); err != nil { return rec, "", err }
+	if err := validateReviewProjectionForBinding(rec, binding, assertionFiles); err != nil {
+		return rec, "", err
+	}
 	if rec.ID == "" {
 		return rec, "", errors.New("agenttriage: human decision: cannot derive a record id")
 	}
@@ -381,7 +587,9 @@ func (w ArtifactWriter) WriteHumanDecision(ctx context.Context, runDir string, i
 	}
 
 	path, err := w.appendReviewRecord(ctx, dir, humanDecisionsDirName, rec.ID, data)
-	if err != nil { return rec, path, err }
+	if err != nil {
+		return rec, path, err
+	}
 
 	// The immutable record is already persisted. An audit failure is
 	// reported with the record path; it never deletes the decision and is

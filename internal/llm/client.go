@@ -68,6 +68,7 @@ type ChatExchange struct {
 	Usage               *TokenUsage   `json:"usage,omitempty"`
 	Duration            time.Duration `json:"duration_ms"`
 	StatusCode          int           `json:"status_code,omitempty"`
+	RetryAfterMS        int64         `json:"retry_after_ms,omitempty"`
 	FinishReason        string        `json:"finish_reason,omitempty"`
 	Error               string        `json:"error,omitempty"`
 }
@@ -184,6 +185,11 @@ func (c *Client) modelFor(role ModelRole) string {
 	return c.cfg.AnalyzeModel
 }
 
+// EffectiveModel returns the model this client will request for role. Session
+// preflight uses it to bind a declared model identity to the actual provider
+// request before any traffic; a nil client has no effective model.
+func (c *Client) EffectiveModel(role ModelRole) string { return c.modelFor(role) }
+
 // ToolDefinition defines a function tool available to the model.
 type ToolDefinition struct {
 	Type     string       `json:"type"` // "function"
@@ -236,10 +242,10 @@ type chatUsageResponse struct {
 }
 
 type chatResponse struct {
-	ID                string             `json:"id"`
-	Model             string             `json:"model"`
-	SystemFingerprint string             `json:"system_fingerprint"`
-	Choices []struct {
+	ID                string `json:"id"`
+	Model             string `json:"model"`
+	SystemFingerprint string `json:"system_fingerprint"`
+	Choices           []struct {
 		Message      ChatMessage `json:"message"`
 		FinishReason string      `json:"finish_reason"`
 	} `json:"choices"`
@@ -266,8 +272,30 @@ func (c *Client) CompleteMessages(ctx context.Context, role ModelRole, system st
 
 // Chat runs a chat completion with full message history and optional native tools.
 func (c *Client) Chat(ctx context.Context, role ModelRole, system string, messages []ChatMessage, tools []ToolDefinition) (ChatMessage, string, error) {
+	msg, finish, _, err := c.ChatExchange(ctx, role, system, messages, tools)
+	return msg, finish, err
+}
+
+// ChatExchange is Chat plus the complete exchange metadata of the attempt:
+// requested and returned model, provider fingerprint, usage availability and
+// the redacted error. It never carries credentials. Each call is one wire
+// attempt; the caller owns retry accounting.
+func (c *Client) ChatExchange(ctx context.Context, role ModelRole, system string, messages []ChatMessage, tools []ToolDefinition) (ChatMessage, string, ChatExchange, error) {
+	return c.chatExchange(ctx, role, system, messages, tools, 0)
+}
+
+// ChatExchangeWithMaxTokens is ChatExchange with a caller-supplied response
+// token ceiling. The effective request ceiling is the lower of the client's
+// configured MaxTokens and the caller's limit; zero keeps the configured
+// value. Passing the session cap here enforces it in the provider request even
+// when the provider omits usage telemetry from the response.
+func (c *Client) ChatExchangeWithMaxTokens(ctx context.Context, role ModelRole, system string, messages []ChatMessage, tools []ToolDefinition, maxTokens int) (ChatMessage, string, ChatExchange, error) {
+	return c.chatExchange(ctx, role, system, messages, tools, maxTokens)
+}
+
+func (c *Client) chatExchange(ctx context.Context, role ModelRole, system string, messages []ChatMessage, tools []ToolDefinition, maxOutputTokens int) (ChatMessage, string, ChatExchange, error) {
 	if c == nil {
-		return ChatMessage{}, "", fmt.Errorf("llm client is nil")
+		return ChatMessage{}, "", ChatExchange{}, fmt.Errorf("llm client is nil")
 	}
 	var allMessages []ChatMessage
 	if system != "" {
@@ -275,11 +303,15 @@ func (c *Client) Chat(ctx context.Context, role ModelRole, system string, messag
 	}
 	allMessages = append(allMessages, messages...)
 	requestedModel := c.modelFor(role)
+	maxTokens := c.cfg.MaxTokens
+	if maxOutputTokens > 0 && (maxTokens <= 0 || maxOutputTokens < maxTokens) {
+		maxTokens = maxOutputTokens
+	}
 	req := chatRequest{
 		Model:       requestedModel,
 		Messages:    allMessages,
 		Temperature: 0,
-		MaxTokens:   c.cfg.MaxTokens,
+		MaxTokens:   maxTokens,
 		Tools:       tools,
 	}
 	if len(tools) > 0 {
@@ -289,7 +321,7 @@ func (c *Client) Chat(ctx context.Context, role ModelRole, system string, messag
 	url := strings.TrimRight(c.cfg.BaseURL, "/") + "/chat/completions"
 	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return ChatMessage{}, "", err
+		return ChatMessage{}, "", ChatExchange{}, err
 	}
 	hreq.Header.Set("Content-Type", "application/json")
 	if c.cfg.APIKey != "" {
@@ -314,7 +346,7 @@ func (c *Client) Chat(ctx context.Context, role ModelRole, system string, messag
 	if err != nil {
 		ex.Error = RedactSecrets(err.Error())
 		emitExchange()
-		return ChatMessage{}, "", fmt.Errorf("llm request: %w", err)
+		return ChatMessage{}, "", ex, fmt.Errorf("llm request: %w", err)
 	}
 	defer resp.Body.Close()
 	ex.StatusCode = resp.StatusCode
@@ -323,19 +355,20 @@ func (c *Client) Chat(ctx context.Context, role ModelRole, system string, messag
 	if err != nil {
 		ex.Error = RedactSecrets(err.Error())
 		emitExchange()
-		return ChatMessage{}, "", fmt.Errorf("llm read: %w", err)
+		return ChatMessage{}, "", ex, fmt.Errorf("llm read: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		ex.RetryAfterMS = retryAfterMilliseconds(resp.Header.Get("Retry-After"))
 		redactedBody := RedactSecrets(string(raw))
 		ex.Error = fmt.Sprintf("llm status %d: %.300s", resp.StatusCode, redactedBody)
 		emitExchange()
-		return ChatMessage{}, "", fmt.Errorf("llm status %d: %.300s", resp.StatusCode, raw)
+		return ChatMessage{}, "", ex, fmt.Errorf("llm status %d: %.300s", resp.StatusCode, raw)
 	}
 	var out chatResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
 		ex.Error = RedactSecrets(err.Error())
 		emitExchange()
-		return ChatMessage{}, "", fmt.Errorf("llm decode: %w", err)
+		return ChatMessage{}, "", ex, fmt.Errorf("llm decode: %w", err)
 	}
 
 	ex.RequestID = out.ID
@@ -354,17 +387,17 @@ func (c *Client) Chat(ctx context.Context, role ModelRole, system string, messag
 	if out.Error != nil {
 		ex.Error = RedactSecrets(out.Error.Message)
 		emitExchange()
-		return ChatMessage{}, "", fmt.Errorf("llm error: %s", out.Error.Message)
+		return ChatMessage{}, "", ex, fmt.Errorf("llm error: %s", out.Error.Message)
 	}
 	if len(out.Choices) == 0 {
 		ex.Error = "llm: empty choices"
 		emitExchange()
-		return ChatMessage{}, "", fmt.Errorf("llm: empty choices")
+		return ChatMessage{}, "", ex, fmt.Errorf("llm: empty choices")
 	}
 
 	ex.FinishReason = out.Choices[0].FinishReason
 	emitExchange()
-	return out.Choices[0].Message, out.Choices[0].FinishReason, nil
+	return out.Choices[0].Message, out.Choices[0].FinishReason, ex, nil
 }
 
 // ExtractJSON pulls the first JSON object/array out of an LLM response,
@@ -424,19 +457,22 @@ var refusalMarkers = []string{
 // response so the failure is diagnosable from the report alone.
 func DescribeBadOutput(content, finishReason string) string {
 	low := strings.ToLower(content)
+	trimmed := strings.TrimSpace(content)
 	reason := "non-JSON output"
 	switch {
 	case finishReason == "content_filter" || finishReason == "safety":
 		reason = "provider refusal (finish_reason=" + finishReason + ")"
-	case strings.TrimSpace(content) == "":
+	case trimmed == "":
 		reason = "empty output"
 		if finishReason != "" && finishReason != "stop" {
 			reason += " (finish_reason=" + finishReason + ")"
 		}
-	case hasRefusalMarker(low):
-		reason = "provider refusal (content filter)"
 	case finishReason == "length":
 		reason = "truncated output (finish_reason=length)"
+	case strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "["):
+		reason = "truncated or malformed JSON output"
+	case hasRefusalMarker(low):
+		reason = "provider refusal (content filter)"
 	}
 	if snip := outputSnippet(content, 160); snip != "" {
 		return reason + ": " + snip
@@ -450,6 +486,12 @@ func DescribeBadOutput(content, finishReason string) string {
 func IsRefusal(content, finishReason string) bool {
 	if finishReason == "content_filter" || finishReason == "safety" {
 		return true
+	}
+	trimmed := strings.TrimSpace(content)
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		// A JSON-shaped answer is a malformed or truncated assessment, not a
+		// policy refusal, even when its prose contains words such as "blocked by".
+		return false
 	}
 	return hasRefusalMarker(strings.ToLower(content))
 }
@@ -498,6 +540,35 @@ func RecordAnalysisGap(c *domain.AnalysisCase, gap domain.AnalysisGap) {
 		}
 	}
 	c.AnalysisGaps = append(c.AnalysisGaps, gap)
+}
+
+// retryAfterMilliseconds parses the two Retry-After forms providers emit:
+// delay-seconds and an HTTP date. Zero means no usable hint.
+func retryAfterMilliseconds(value string) int64 {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if seconds <= 0 {
+			return 0
+		}
+		if seconds > 300 {
+			seconds = 300
+		}
+		return seconds * 1000
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		d := time.Until(when)
+		if d <= 0 {
+			return 0
+		}
+		if d > 300*time.Second {
+			d = 300 * time.Second
+		}
+		return d.Milliseconds()
+	}
+	return 0
 }
 
 // RecordAnalysisBudget names an exhausted model or tool budget as an analysis

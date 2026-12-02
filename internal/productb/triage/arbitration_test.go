@@ -130,3 +130,28 @@ func TestArbitrationLoweringRequiresAgreement(t *testing.T) {
 		t.Fatalf("diverging lowering = %s/%s", pkg.MachineDisposition.Recommendation, pkg.TechnicalAssessment.Status)
 	}
 }
+
+// TestArbitrationDiagnosticDoesNotVetoResolution pins the authority cutover:
+// a deterministic DIVERGE_HUMAN/NEEDS_ARBITRATION diagnostic is preserved for
+// audit but cannot veto the one code-owned agent resolution.
+func TestArbitrationDiagnosticDoesNotVetoResolution(t *testing.T) {
+	s0, candidate, evidence := agentCompositionFixture(t)
+	pkg, err := Composer{DecisionMode: DecisionModeAgentAuto}.ComposeAgentDecision(
+		context.Background(), s0, candidate, completeValidation(), evidence)
+	if err != nil {
+		t.Fatalf("ComposeAgentDecision: %v", err)
+	}
+	if pkg.TechnicalAssessment.Status != TechStatusNeedsArbitration {
+		t.Fatalf("deterministic diagnostic status = %s, want %s",
+			pkg.TechnicalAssessment.Status, TechStatusNeedsArbitration)
+	}
+	if pkg.DeterministicAssessment == nil ||
+		pkg.DeterministicAssessment.Arbitration != ArbitrationDivergeHuman {
+		t.Fatalf("deterministic diagnostic = %+v", pkg.DeterministicAssessment)
+	}
+	if pkg.Resolution.Outcome != ResolutionOutcomeDecided ||
+		pkg.Resolution.Authority != ResolutionAuthorityAgentAuto ||
+		!pkg.Resolution.Authorized {
+		t.Fatalf("deterministic divergence vetoed the agent resolution: %+v", pkg.Resolution)
+	}
+}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/davniy/izyan/internal/productb/affected"
 	domain "github.com/davniy/izyan/internal/productb/domain"
+	canonicalrepository "github.com/davniy/izyan/internal/repository"
 )
 
 // fakeGoTool injects deterministic go list output without subprocesses.
@@ -738,11 +739,15 @@ func TestMaterialsClassifyTestOnlyDependency(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(root, "go.mod")); statErr != nil {
 		t.Skipf("fixture missing: %v", statErr)
 	}
+	contentHash, err := canonicalrepository.ContentHash(root)
+	if err != nil {
+		t.Fatalf("fixture content hash: %v", err)
+	}
 	set, err := CollectMaterials(context.Background(), SnapshotManifest{
 		SchemaVersion: SnapshotSchemaVersion,
 		FindingID:     "finding-test-only",
 		Repository:    root,
-		ContentHash:   "test-only-fixture",
+		ContentHash:   contentHash,
 	}, SiteConfig{}, affected.ExecGoTool{})
 	if err != nil {
 		t.Fatalf("CollectMaterials: %v", err)
@@ -757,8 +762,12 @@ func TestMaterialsClassifyTestOnlyDependency(t *testing.T) {
 		t.Fatalf("uuid not classified test-only: %+v", set.ModuleGraph.TestOnly)
 	}
 
+	if set.PackageBuild == nil || set.PackageBuild.ContentHash == "" {
+		t.Fatalf("package build identity not admitted: %+v", set.Limitations)
+	}
 	s0 := versionRangeStage0(CheckAffectedRange)
 	s0.Materials = set
+	s0.Snapshot.ContentHash = set.PackageBuild.ContentHash
 	s0.PackageCheck.ResolvedPath = "github.com/google/uuid"
 	f := testOnlyFact(s0)
 	if f == nil || f.Status != ObsSupports {
@@ -767,21 +776,79 @@ func TestMaterialsClassifyTestOnlyDependency(t *testing.T) {
 }
 
 func TestPackageInventoryMaterialsRejectsPartialGraph(t *testing.T) {
-	tool := fakeGoTool{modules: []affected.Module{{Path:"inventory.test/product", Main:true}}, packages: []affected.Package{{ImportPath:"inventory.test/product", Name:"main", Deps:[]string{"missing"}}}}
+	tool := fakeGoTool{modules: []affected.Module{{Path: "inventory.test/product", Main: true}}, packages: []affected.Package{{ImportPath: "inventory.test/product", Name: "main", Deps: []string{"missing"}}}}
 	g, mats, lims := collectModuleGraph(context.Background(), t.TempDir(), tool, domain.ProductSnapshot{})
-	if g == nil || !g.Complete { t.Fatal("package failure must not erase independent module graph") }
-	if len(g.Linked) != 0 || g.PackageInventory != nil || len(lims) == 0 { t.Fatalf("partial package graph admitted: %+v %v", g, lims) }
-	for _, m := range mats { if m.Kind == MaterialBuildGraph { t.Fatal("partial graph published as available build material") } }
+	if g == nil || !g.Complete {
+		t.Fatal("package failure must not erase independent module graph")
+	}
+	if len(g.Linked) != 0 || g.PackageInventory != nil || len(lims) == 0 {
+		t.Fatalf("partial package graph admitted: %+v %v", g, lims)
+	}
+	for _, m := range mats {
+		if m.Kind == MaterialBuildGraph {
+			t.Fatal("partial graph published as available build material")
+		}
+	}
 	tool.packages[0].Deps = nil
 	g, _, _ = collectModuleGraph(context.Background(), t.TempDir(), tool, domain.ProductSnapshot{})
-	if !g.Linked["inventory.test/product"] || g.PackageInventory == nil || g.PackageInventory.RawReference != "sha256:"+sha256hex([]byte(g.PackageInventory.RawStream)) { t.Fatalf("complete inventory binding missing: %+v", g) }
+	if !g.Linked["inventory.test/product"] || g.PackageInventory == nil || g.PackageInventory.RawReference != "sha256:"+sha256hex([]byte(g.PackageInventory.RawStream)) {
+		t.Fatalf("complete inventory binding missing: %+v", g)
+	}
 }
 
 func TestPackageInventoryTestOnlyRequiresClosedGraphs(t *testing.T) {
-	g := &ModuleGraph{Modules:[]ModuleVersion{{Path:"inventory.test/product"}}}
+	g := &ModuleGraph{Modules: []ModuleVersion{{Path: "inventory.test/product"}}}
 	valid := []byte(`{"ImportPath":"inventory.test/product"}`)
 	for _, raw := range [][]byte{[]byte(`{"ImportPath":"inventory.test/product"} {`), []byte(`{"ImportPath":"inventory.test/product","Error":{"Err":"load failed"}}`), []byte(`{"ImportPath":"inventory.test/product"} {"ImportPath":"inventory.test/product"}`)} {
-		if _, err := testOnlyModules(g, raw, valid); err == nil { t.Fatal("partial test graph admitted") }
-		if _, err := testOnlyModules(g, valid, raw); err == nil { t.Fatal("partial product graph admitted") }
+		if _, err := testOnlyModules(g, raw, valid); err == nil {
+			t.Fatal("partial test graph admitted")
+		}
+		if _, err := testOnlyModules(g, valid, raw); err == nil {
+			t.Fatal("partial product graph admitted")
+		}
+	}
+}
+
+func TestCollectMaterialsForTargetMeasuresExactBuild(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.org/service\n\ngo 1.23\n")
+	writeFile(t, filepath.Join(root, "main.go"), "package main\n\nfunc main() {}\n")
+	m := materialManifest(t, root)
+	target := &domain.ProductTarget{
+		GOOS: "linux", GOARCH: "amd64", BuildTags: []string{"netgo"}, CGOEnabled: false,
+		Source: domain.ProductTargetSourceOperatorDeclared, Scope: domain.ProductTargetScopeOperator,
+	}
+	set, err := CollectMaterialsForTarget(context.Background(), m, SiteConfig{}, affected.ExecGoTool{}, target)
+	if err != nil {
+		t.Fatalf("CollectMaterialsForTarget: %v", err)
+	}
+	if set.PackageBuild == nil {
+		t.Fatalf("target-aware collection produced no package build: limitations=%v", set.Limitations)
+	}
+	if set.PackageBuild.GOOS != target.GOOS || set.PackageBuild.GOARCH != target.GOARCH ||
+		set.PackageBuild.CGOEnabled != target.CGOEnabled ||
+		!sameBuildTags(set.PackageBuild.BuildTags, target.BuildTags) {
+		t.Fatalf("package build %+v does not match the requested target %+v", *set.PackageBuild, *target)
+	}
+	if set.PackageBuild.ContentHash != m.ContentHash {
+		t.Fatalf("package build snapshot %q != manifest %q", set.PackageBuild.ContentHash, m.ContentHash)
+	}
+	if got, want := set.PrerequisiteBuildHash(m.ContentHash), hashCanonical(*set.PackageBuild); got == "" || got != want {
+		t.Fatalf("prerequisite build hash %q != %q", got, want)
+	}
+
+	other := &domain.ProductTarget{
+		GOOS: "windows", GOARCH: "arm64", CGOEnabled: false,
+		Source: domain.ProductTargetSourceOperatorDeclared, Scope: domain.ProductTargetScopeOperator,
+	}
+	otherSet, err := CollectMaterialsForTarget(context.Background(), m, SiteConfig{}, affected.ExecGoTool{}, other)
+	if err != nil {
+		t.Fatalf("CollectMaterialsForTarget(other): %v", err)
+	}
+	if otherSet.PackageBuild == nil || otherSet.PackageBuild.GOOS != other.GOOS || otherSet.PackageBuild.GOARCH != other.GOARCH {
+		t.Fatalf("second target measured %+v, want %s/%s", otherSet.PackageBuild, other.GOOS, other.GOARCH)
+	}
+	if hashCanonical(*set.PackageBuild) == hashCanonical(*otherSet.PackageBuild) {
+		t.Fatal("two different product targets produced one package-build identity")
 	}
 }

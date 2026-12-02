@@ -250,16 +250,16 @@ type analyzeOpts struct {
 	attributionMaterials map[string]string
 	// Corpus discovery source configuration. --osv-url is deliberately absent:
 	// it stays the single-record OSV API base and is never a dump source.
-	osvFeed          string
-	osvCacheDir      string
-	osvDumpTTL       time.Duration
-	osvNoProxy       bool
-	corpusDigest     string
-	corpusCapturedAt string
-	recordPins       stringList
-	attributionFile  string
- fixSourceCaptures string
- sourceCaptures *rootcause.SourceCaptureSet
+	osvFeed           string
+	osvCacheDir       string
+	osvDumpTTL        time.Duration
+	osvNoProxy        bool
+	corpusDigest      string
+	corpusCapturedAt  string
+	recordPins        stringList
+	attributionFile   string
+	fixSourceCaptures string
+	sourceCaptures    *rootcause.SourceCaptureSet
 }
 
 // parseCGO turns the --cgo selector into the tri-state the resolver needs:
@@ -305,7 +305,7 @@ func commonFlags(fs *flag.FlagSet, o *analyzeOpts) {
 	fs.StringVar(&o.repo, "repo", "", "path to Go repository")
 	fs.StringVar(&o.osvURL, "osv-url", "", "OSV API base URL for single-record resolution and scan queries (never a corpus dump source)")
 	advisorySourceFlags(fs, o)
- fs.StringVar(&o.fixSourceCaptures,"fix-source-captures","","strict fix-source-captures.v1 local manifest (captured-only artifacts)")
+	fs.StringVar(&o.fixSourceCaptures, "fix-source-captures", "", "strict fix-source-captures.v1 local manifest (captured-only artifacts)")
 	fs.StringVar(&o.caseDir, "case-dir", ".izyan", "case state directory")
 	fs.StringVar(&o.goos, "goos", "", "target GOOS")
 	fs.StringVar(&o.goarch, "goarch", "", "target GOARCH")
@@ -452,7 +452,13 @@ func runAnalyze(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
- if o.fixSourceCaptures!="" {var err error;o.sourceCaptures,err=rootcause.LoadSourceCaptures(o.fixSourceCaptures);if err!=nil{return fmt.Errorf("fix-source captures: %w",err)}}
+	if o.fixSourceCaptures != "" {
+		var err error
+		o.sourceCaptures, err = rootcause.LoadSourceCaptures(o.fixSourceCaptures)
+		if err != nil {
+			return fmt.Errorf("fix-source captures: %w", err)
+		}
+	}
 	if err := validateCGOFlag(o.cgo); err != nil {
 		return err
 	}
@@ -792,10 +798,19 @@ func analyzeCase(ctx context.Context, o analyzeOpts) (*domain.AnalysisCase, erro
 	if o.strictLLM && (!llmCfg.Enabled || o.detOnly) {
 		return nil, fmt.Errorf("strict-llm: cannot use --strict-llm when LLM is disabled or --deterministic-only is set")
 	}
- captures := o.sourceCaptures
- var patchProvider fix.ArtifactProvider = fix.HTTPProvider{}
- if o.fixSourceCaptures!="" { if captures==nil {var err error;captures,err=rootcause.LoadSourceCaptures(o.fixSourceCaptures);if err!=nil{return nil,fmt.Errorf("fix source captures: %w",err)}};patchProvider=captures.PatchProvider() }
- var rcResolver states.RootCauseResolver = &rootcause.Resolver{Fix: fix.Resolver{}, Patch: patchProvider, Source: srcIndex, GoTool:goTool, Captures:captures}
+	captures := o.sourceCaptures
+	var patchProvider fix.ArtifactProvider = fix.HTTPProvider{}
+	if o.fixSourceCaptures != "" {
+		if captures == nil {
+			var err error
+			captures, err = rootcause.LoadSourceCaptures(o.fixSourceCaptures)
+			if err != nil {
+				return nil, fmt.Errorf("fix source captures: %w", err)
+			}
+		}
+		patchProvider = captures.PatchProvider()
+	}
+	var rcResolver states.RootCauseResolver = &rootcause.Resolver{Fix: fix.Resolver{}, Patch: patchProvider, Source: srcIndex, GoTool: goTool, Captures: captures}
 	var builder states.ExploitBuilder = &exploit.Builder{Source: srcIndex}
 	reviewers := review.Multi{review.Structural{}}
 	// The deterministic evaluator chain — shared by EVALUATE_CONDITIONS
@@ -1412,7 +1427,13 @@ func runScan(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
- if o.fixSourceCaptures!="" {var err error;o.sourceCaptures,err=rootcause.LoadSourceCaptures(o.fixSourceCaptures);if err!=nil{return fmt.Errorf("fix-source captures: %w",err)}}
+	if o.fixSourceCaptures != "" {
+		var err error
+		o.sourceCaptures, err = rootcause.LoadSourceCaptures(o.fixSourceCaptures)
+		if err != nil {
+			return fmt.Errorf("fix-source captures: %w", err)
+		}
+	}
 	if err := validateCGOFlag(o.cgo); err != nil {
 		return err
 	}

@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/davniy/izyan/internal/evidencetools"
@@ -49,7 +51,18 @@ type RecordedObservation struct {
 	SnapshotHash     string                     `json:"snapshot_hash,omitempty"`
 	BuildContextHash string                     `json:"build_context_hash,omitempty"`
 	RunID            string                     `json:"run_id,omitempty"`
+	Role             VerificationRole           `json:"role,omitempty"`
+	SessionID        string                     `json:"session_id,omitempty"`
+	AssertionID      string                     `json:"assertion_id,omitempty"`
 	Attempt          int                        `json:"attempt"`
+	// Key is the full v4 acquisition identity of this entry. Role archives
+	// never set it, so their wire format is unchanged. When present it must
+	// equal the identity computed from the entry's own fields.
+	Key *ObservationKey `json:"key,omitempty"`
+	// Arguments is the canonical tool request that produced this
+	// acquisition entry. It binds the archived bytes to the executed call;
+	// replay compares it byte-for-byte with the canonical call arguments.
+	Arguments json.RawMessage `json:"arguments,omitempty"`
 }
 type observationRecorder interface{ record(ToolObservation) }
 
@@ -144,11 +157,7 @@ func (s *observationStore) record(obs ToolObservation) {
 			r.EvidenceRefs = append([]string(nil), raw.EvidenceRefs...)
 			if raw.ScopeDetails != nil {
 				r.SnapshotHash = raw.ScopeDetails.SnapshotHash
-				if raw.ScopeDetails.BuildContext != nil {
-					b, _ := json.Marshal(raw.ScopeDetails.BuildContext)
-					h := sha256.Sum256(b)
-					r.BuildContextHash = hex.EncodeToString(h[:])
-				}
+				r.BuildContextHash = evidencetools.PinnedBuildContextHash(raw.ScopeDetails.BuildContext)
 			}
 		}
 	}
@@ -172,11 +181,141 @@ func (s *observationStore) record(obs ToolObservation) {
 // exactly once, keyed by its sha256; Observations holds the hash-pinned
 // projections that reference those payloads by DataSHA256. The payload is the
 // canonical record — a display or audit projection never carries it a second
-// time.
+// time. SourceSpans retains the exact cited source bytes the run captured
+// while validating quotations, so offline replay can re-verify a quotation
+// without the working tree.
 type ObservationArchive struct {
 	SchemaVersion string                     `json:"schema_version"`
 	Payloads      map[string]json.RawMessage `json:"payloads,omitempty"`
 	Observations  []RecordedObservation      `json:"observations"`
+	SourceSpans   []CapturedSourceSpan       `json:"source_spans,omitempty"`
+}
+
+// SourceSpanStore is implemented by an observation store that also captured
+// exact source spans. WriteObservationArchive copies the spans into the
+// archive; a store without captures simply omits them.
+type SourceSpanStore interface {
+	SourceSpans() []CapturedSourceSpan
+}
+
+// AddSourceSpan records one captured span, deduplicating by its exact
+// identity. It rejects a span whose text digest does not match its bytes.
+func (a *ObservationArchive) AddSourceSpan(span CapturedSourceSpan) error {
+	if err := span.Validate(); err != nil {
+		return err
+	}
+	for _, existing := range a.SourceSpans {
+		if existing.Path == span.Path && existing.StartLine == span.StartLine &&
+			existing.EndLine == span.EndLine && strings.EqualFold(existing.SHA256, span.SHA256) {
+			return nil
+		}
+	}
+	a.SourceSpans = append(a.SourceSpans, span)
+	return nil
+}
+
+// SourceSpanFor returns the exact captured span a file locator names.
+func (a ObservationArchive) SourceSpanFor(locator string) (CapturedSourceSpan, bool) {
+	loc, err := parseFileLocator(locator)
+	if err != nil {
+		return CapturedSourceSpan{}, false
+	}
+	for _, span := range a.SourceSpans {
+		if span.coversLocator(loc) && span.Validate() == nil {
+			return span, true
+		}
+	}
+	return CapturedSourceSpan{}, false
+}
+
+// FindRecordedObservation resolves one observation locator against a role's
+// recorded observations. The exact spelling wins; otherwise ids compare
+// normalized and only an unambiguous match resolves. An ambiguous id never
+// resolves to an arbitrary observation.
+func FindRecordedObservation(observations []RecordedObservation, locator string) (*RecordedObservation, bool) {
+	id, _, ok := parseDetLocator(locator)
+	if !ok {
+		return nil, false
+	}
+	scheme := observationLocatorScheme(locator)
+	exact := -1
+	for i := range observations {
+		if observations[i].ID != id {
+			continue
+		}
+		if exact >= 0 {
+			return nil, false
+		}
+		exact = i
+	}
+	if exact >= 0 {
+		return &observations[exact], true
+	}
+	want := normalizeObservationID(id)
+	found := -1
+	for i := range observations {
+		if normalizeObservationID(observations[i].ID) != want {
+			continue
+		}
+		if found >= 0 {
+			return nil, false
+		}
+		found = i
+	}
+	if found < 0 && scheme != "" {
+		// A deterministic id already carries its scheme prefix
+		// ("det-0002"). The prompt asks for "det:<observation-id>", but
+		// models routinely write "det:0002". Resolve that spelling only
+		// when it names exactly one recorded observation.
+		prefixed := normalizeObservationID(strings.TrimSuffix(scheme, ":") + "-" + id)
+		for i := range observations {
+			if normalizeObservationID(observations[i].ID) != prefixed {
+				continue
+			}
+			if found >= 0 {
+				return nil, false
+			}
+			found = i
+		}
+	}
+	if found < 0 {
+		return nil, false
+	}
+	return &observations[found], true
+}
+
+func observationLocatorScheme(locator string) string {
+	for _, scheme := range observationIDSchemes {
+		if len(locator) > len(scheme) && strings.EqualFold(locator[:len(scheme)], scheme) {
+			return strings.ToLower(scheme)
+		}
+	}
+	return ""
+}
+
+// ObservationLocatorID reports whether a locator names a recorded
+// observation and returns its id. It is the shape test a verifier uses before
+// deciding that a missing observation is a broken binding rather than a
+// different evidence form.
+func ObservationLocatorID(locator string) (string, bool) {
+	id, _, ok := parseDetLocator(locator)
+	return id, ok
+}
+
+// validateSourceSpans checks every archived capture's internal integrity.
+func (a ObservationArchive) validateSourceSpans() error {
+	seen := map[string]bool{}
+	for _, span := range a.SourceSpans {
+		if err := span.Validate(); err != nil {
+			return fmt.Errorf("triage: observation archive: %w", err)
+		}
+		key := span.Path + "\x00" + fmt.Sprint(span.StartLine) + "\x00" + fmt.Sprint(span.EndLine) + "\x00" + span.SHA256
+		if seen[key] {
+			return fmt.Errorf("triage: observation archive repeats captured span %s:%d-%d", span.Path, span.StartLine, span.EndLine)
+		}
+		seen[key] = true
+	}
+	return nil
 }
 
 // observationArchiveV1 is the historical wire form: each entry carried its
@@ -223,6 +362,13 @@ func WriteObservationArchive(ctx context.Context, path string, store Observation
 			seen[o.ID] = true
 			archive.projectPayload(&o)
 			archive.Observations = append(archive.Observations, o)
+		}
+		if spans, ok := store.(SourceSpanStore); ok {
+			for _, span := range spans.SourceSpans() {
+				if err := archive.AddSourceSpan(span); err != nil {
+					return fmt.Errorf("triage: observation archive source span: %w", err)
+				}
+			}
 		}
 	}
 	b, err := json.MarshalIndent(archive, "", "  ")
@@ -290,12 +436,25 @@ func ReadObservationArchive(path string) (ObservationArchive, error) {
 		return ObservationArchive{}, fmt.Errorf("triage: observation archive: %w", err)
 	}
 	switch head.SchemaVersion {
-	case ObservationArchiveSchemaVersion:
+	case ObservationArchiveSchemaVersion, AcquisitionObservationArchiveSchemaVersion:
 		var a ObservationArchive
 		if err := json.Unmarshal(b, &a); err != nil {
 			return a, fmt.Errorf("triage: observation archive: %w", err)
 		}
+		if a.SchemaVersion == AcquisitionObservationArchiveSchemaVersion {
+			for _, obs := range a.Observations {
+				if obs.Key == nil || !obs.Key.Complete() {
+					return a, fmt.Errorf("triage: acquisition observation %q has no complete v4 key", obs.ID)
+				}
+				if obs.Key.ObservationID != obs.ID || obs.Key.Tool != obs.Tool {
+					return a, fmt.Errorf("triage: acquisition observation %q key does not match its entry", obs.ID)
+				}
+			}
+		}
 		if err := a.resolvePayloads(); err != nil {
+			return a, err
+		}
+		if err := a.validateSourceSpans(); err != nil {
 			return a, err
 		}
 		return a, nil
@@ -324,12 +483,32 @@ func (a ObservationArchive) resolvePayloads() error {
 		if !ok {
 			return fmt.Errorf("triage: observation %s: payload %s is not archived", o.ID, o.DataSHA256)
 		}
-		if !payloadDigestMatches(payload, o.DataSHA256) {
-			return fmt.Errorf("triage: observation %s: data hash mismatch", o.ID)
+		canonical, err := canonicalArchivedPayload(payload, o.DataSHA256)
+		if err != nil {
+			return fmt.Errorf("triage: observation %s: %w", o.ID, err)
 		}
-		o.Payload = append(json.RawMessage(nil), payload...)
+		o.Payload = canonical
 	}
 	return nil
+}
+
+// canonicalArchivedPayload returns the exact bytes the recorded digest names.
+// The archive is persisted with indentation, so a payload table entry reloads
+// as the canonical compact bytes re-indented by the document encoder, while
+// live tool payloads are compact json.Marshal output. Resolving to the compact
+// form restores the bytes the run recorded: a quote containment check and any
+// digest comparison then see the same payload live and offline instead of a
+// formatting-equivalent document. Bytes that hash verbatim to the digest are
+// kept as stored, so a non-JSON or already-canonical payload is never altered.
+func canonicalArchivedPayload(payload json.RawMessage, digest string) (json.RawMessage, error) {
+	if hex.EncodeToString(sha256Sum(payload)) == digest {
+		return append(json.RawMessage(nil), payload...), nil
+	}
+	compact := compactPayload(payload)
+	if hex.EncodeToString(sha256Sum(compact)) == digest {
+		return compact, nil
+	}
+	return nil, errors.New("data hash mismatch")
 }
 
 // payloadDigestMatches reports whether payload hashes to digest verbatim or

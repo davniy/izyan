@@ -304,3 +304,140 @@ func TestLegacyDomainVerdictRejected(t *testing.T) {
 		}
 	}
 }
+
+// TestResolutionPolicy pins the LLM-first CI vocabulary: it reads only the
+// code-owned FinalResolution, rejects the obsolete machine-disposition
+// threshold names, and keeps terminal FAILED/INPUT_UNAVAILABLE outcomes on
+// the technical error channel.
+func TestResolutionPolicy(t *testing.T) {
+	scope := agentContractValidPackage().Scope
+	authorized := agentContractValidResolution(scope)
+	if ResolutionPolicyHit(authorized, ResolutionFailOnNotDecided) {
+		t.Fatal("a DECIDED resolution must not trip not-decided")
+	}
+	for _, f := range []ResolutionFailOn{
+		ResolutionFailOnHumanRequired,
+		ResolutionFailOnUnauthorized,
+		ResolutionFailOnExploitable,
+	} {
+		if ResolutionPolicyHit(authorized, f) {
+			t.Fatalf("authorized negative resolution tripped %q", f)
+		}
+	}
+
+	shadow := authorized
+	shadow.DecisionMode = DecisionModeShadow
+	shadow.Authority = ResolutionAuthorityShadow
+	shadow.Authorized = false
+	if !ResolutionPolicyHit(shadow, ResolutionFailOnUnauthorized) {
+		t.Fatal("shadow resolution did not trip unauthorized")
+	}
+	if ResolutionPolicyHit(shadow, ResolutionFailOnNotDecided) {
+		t.Fatal("a DECIDED shadow resolution is still decided")
+	}
+
+	human := FinalResolution{
+		SchemaVersion: FinalResolutionSchemaVersion,
+		DecisionMode:  DecisionModeAgentAuto,
+		Outcome:       ResolutionOutcomeHumanRequired,
+		Action:        ResolutionActionKeepOpen,
+		Authority:     ResolutionAuthorityNone,
+		ReasonCodes:   []string{ReasonHumanReviewRequired},
+	}
+	if !ResolutionPolicyHit(human, ResolutionFailOnHumanRequired) ||
+		!ResolutionPolicyHit(human, ResolutionFailOnNotDecided) {
+		t.Fatal("human-required resolution did not trip its thresholds")
+	}
+	if ResolutionPolicyHit(human, ResolutionFailOnExploitable) {
+		t.Fatal("human-required resolution published an exploitable signal")
+	}
+
+	exploitable := authorized
+	exploitable.Verdict = ResolutionVerdictExploitable
+	exploitable.Action = ResolutionActionRemediate
+	if !ResolutionPolicyHit(exploitable, ResolutionFailOnExploitable) {
+		t.Fatal("exploitable resolution did not trip exploitable")
+	}
+
+	for _, want := range []ResolutionFailOn{
+		ResolutionFailOnHumanRequired,
+		ResolutionFailOnUnauthorized,
+		ResolutionFailOnExploitable,
+		ResolutionFailOnNotDecided,
+	} {
+		got, err := ParseResolutionFailOn(string(want))
+		if err != nil || got != want {
+			t.Fatalf("ParseResolutionFailOn(%q) = %q, %v", want, got, err)
+		}
+	}
+	for _, obsolete := range []string{"unchanged", "low-support", "conditional", "unverified-disposition", "bogus"} {
+		if got, err := ParseResolutionFailOn(obsolete); err == nil {
+			t.Fatalf("obsolete/unknown threshold %q was silently aliased as %q", obsolete, got)
+		}
+	}
+
+	authorizedPkg := agentContractValidPackage()
+	if code := ResolutionExitCode([]AgentDecisionPackage{authorizedPkg}, 0, nil); code != ExitCodeOK {
+		t.Fatalf("authorized package exit = %d", code)
+	}
+	if code := ResolutionExitCode([]AgentDecisionPackage{authorizedPkg}, 0, []ResolutionFailOn{ResolutionFailOnUnauthorized}); code != ExitCodeOK {
+		t.Fatalf("authorized package tripped unauthorized: %d", code)
+	}
+
+	shadowPkg := authorizedPkg
+	shadowPkg.DecisionMode = DecisionModeShadow
+	shadowPkg.Resolution.DecisionMode = DecisionModeShadow
+	shadowPkg.Resolution.Authority = ResolutionAuthorityShadow
+	shadowPkg.Resolution.Authorized = false
+	if err := shadowPkg.Validate(); err != nil {
+		t.Fatalf("shadow fixture invalid: %v", err)
+	}
+	if code := ResolutionExitCode([]AgentDecisionPackage{shadowPkg}, 0, []ResolutionFailOn{ResolutionFailOnUnauthorized}); code != ExitCodePolicy {
+		t.Fatalf("shadow package unauthorized exit = %d", code)
+	}
+	if code := ResolutionExitCode([]AgentDecisionPackage{shadowPkg}, 0, nil); code != ExitCodeOK {
+		t.Fatalf("shadow package without threshold exit = %d", code)
+	}
+
+	humanPkg := authorizedPkg
+	humanPkg.Resolution = FinalResolution{
+		SchemaVersion: FinalResolutionSchemaVersion,
+		DecisionMode:  DecisionModeAgentAuto,
+		Outcome:       ResolutionOutcomeHumanRequired,
+		Action:        ResolutionActionKeepOpen,
+		Authority:     ResolutionAuthorityNone,
+		ReasonCodes:   []string{ReasonHumanReviewRequired},
+	}
+	if err := humanPkg.Validate(); err != nil {
+		t.Fatalf("human-required fixture invalid: %v", err)
+	}
+	if code := ResolutionExitCode([]AgentDecisionPackage{humanPkg}, 0, []ResolutionFailOn{ResolutionFailOnHumanRequired}); code != ExitCodePolicy {
+		t.Fatalf("human-required exit = %d", code)
+	}
+	if code := ResolutionExitCode([]AgentDecisionPackage{humanPkg}, 0, []ResolutionFailOn{ResolutionFailOnNotDecided}); code != ExitCodePolicy {
+		t.Fatalf("human-required not-decided exit = %d", code)
+	}
+
+	failedPkg := agentContractValidFailurePackage(ResolutionOutcomeFailed)
+	if err := failedPkg.Validate(); err != nil {
+		t.Fatalf("failed fixture invalid: %v", err)
+	}
+	if code := ResolutionExitCode([]AgentDecisionPackage{failedPkg}, 0, nil); code != ExitCodeError {
+		t.Fatalf("failed resolution exit = %d, want technical error", code)
+	}
+	inputPkg := agentContractValidFailurePackage(ResolutionOutcomeInputUnavailable)
+	if code := ResolutionExitCode([]AgentDecisionPackage{inputPkg}, 0, nil); code != ExitCodeError {
+		t.Fatalf("input-unavailable exit = %d, want technical error", code)
+	}
+	if code := ResolutionExitCode([]AgentDecisionPackage{authorizedPkg}, 1, nil); code != ExitCodeError {
+		t.Fatalf("technical failure count exit = %d", code)
+	}
+	if code := ResolutionExitCode([]AgentDecisionPackage{authorizedPkg}, 0, []ResolutionFailOn{"unchanged"}); code != ExitCodeError {
+		t.Fatalf("obsolete threshold exit = %d", code)
+	}
+	malformed := authorizedPkg
+	malformed.Resolution.SchemaVersion = "final-resolution.v0"
+	if code := ResolutionExitCode([]AgentDecisionPackage{malformed}, 0, nil); code != ExitCodeError {
+		t.Fatalf("malformed package exit = %d", code)
+	}
+}

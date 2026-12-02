@@ -309,6 +309,25 @@ func TestSnapshotRevisionUnavailable(t *testing.T) {
 	}
 }
 
+func TestSnapshotRevisionUnavailableWithoutGitMetadata(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "a.txt"), "alpha")
+	commit := "8dc76676fb5156f971db49c50a5c509d1c93613b"
+	m, err := LocalSnapshotBuilder{}.Build(context.Background(), snapshotInput(t, Target{Repository: dir, Revision: commit}))
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if m.RevisionStatus != FactUnavailable {
+		t.Fatalf("revision_status = %q, want %q for a bare exported tree", m.RevisionStatus, FactUnavailable)
+	}
+	if m.ResolvedRevision != "" {
+		t.Fatalf("resolved_revision = %q, want empty", m.ResolvedRevision)
+	}
+	if m.ContentHash == "" {
+		t.Fatal("content_hash empty: the bare tree was still snapshotted")
+	}
+}
+
 func TestSnapshotNoRepository(t *testing.T) {
 	m, err := LocalSnapshotBuilder{}.Build(context.Background(), snapshotInput(t, Target{}))
 	if err != nil {

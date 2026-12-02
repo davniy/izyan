@@ -8,8 +8,84 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+type archiveSpanStore struct {
+	ObservationStore
+	spans []CapturedSourceSpan
+}
+
+func (s archiveSpanStore) SourceSpans() []CapturedSourceSpan { return s.spans }
+
+// TestFindRecordedObservationSchemeShorthand pins the model-facing form:
+// recorded deterministic ids already carry the scheme prefix, while a
+// citation may spell only the numeric suffix. The shorthand resolves only
+// when it names exactly one recorded observation.
+func TestFindRecordedObservationSchemeShorthand(t *testing.T) {
+	observations := []RecordedObservation{{ID: "det-0002"}, {ID: "det-0003"}}
+	for _, locator := range []string{"det:det-0002", "det:0002", "DET:DET-0002"} {
+		obs, ok := FindRecordedObservation(observations, locator)
+		if !ok || obs.ID != "det-0002" {
+			t.Fatalf("FindRecordedObservation(%q) = %+v, %v; want det-0002", locator, obs, ok)
+		}
+	}
+	if obs, ok := FindRecordedObservation(observations, "det:9999"); ok {
+		t.Fatalf("resolved absent suffix to %+v", obs)
+	}
+	if obs, ok := FindRecordedObservation([]RecordedObservation{{ID: "det-0002"}, {ID: "obs-0002"}}, "det:0002"); !ok || obs.ID != "det-0002" {
+		t.Fatalf("scheme shorthand did not select the det id: %+v, %v", obs, ok)
+	}
+	if obs, ok := FindRecordedObservation([]RecordedObservation{{ID: "det-0002"}, {ID: "det-0002"}}, "det:0002"); ok {
+		t.Fatalf("ambiguous shorthand resolved to %+v", obs)
+	}
+}
+
+// TestQuoteBindingObservationArchive pins that exact captured spans survive
+// the archive round trip and that a tampered span fails validation on read.
+func TestQuoteBindingObservationArchive(t *testing.T) {
+	store := NewRunObservationStore("run-span", 1)
+	fileText := "line 1\nline 2\nline 3\n"
+	span := newCapturedSourceSpan("main.go", 1, 2, "line 1\nline 2\n", fileText, sourceSpanSHA(fileText))
+	path := filepath.Join(t.TempDir(), "observation-archive.json")
+	if err := WriteObservationArchive(context.Background(), path, archiveSpanStore{ObservationStore: store, spans: []CapturedSourceSpan{span}}); err != nil {
+		t.Fatalf("write archive: %v", err)
+	}
+	archive, err := ReadObservationArchive(path)
+	if err != nil {
+		t.Fatalf("read archive: %v", err)
+	}
+	got, ok := archive.SourceSpanFor("main.go:1-2")
+	if !ok {
+		t.Fatalf("archived span not resolved: %+v", archive.SourceSpans)
+	}
+	if got.Text != span.Text || got.SHA256 != span.SHA256 || got.FileSHA256 != span.FileSHA256 {
+		t.Fatalf("archived span drifted: %+v", got)
+	}
+	if _, ok := archive.SourceSpanFor("main.go:2-3"); ok {
+		t.Fatal("archive resolved a non-captured citation")
+	}
+	before := len(archive.SourceSpans)
+	if err := archive.AddSourceSpan(got); err != nil {
+		t.Fatalf("dedupe add: %v", err)
+	}
+	if len(archive.SourceSpans) != before {
+		t.Fatal("archive dedupe appended an identical span")
+	}
+
+	archive.SourceSpans[0].Text = "tampered\n"
+	data, err := json.Marshal(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadObservationArchive(path); err == nil || !strings.Contains(err.Error(), "captured source span") {
+		t.Fatalf("tampered archive read = %v, want captured-span validation error", err)
+	}
+}
 
 // TestToolExecutorObservationsAreCollected pins that DeterministicTools and
 // ToolSet both expose their recorded observations to the runner: without
@@ -87,6 +163,61 @@ func TestObservationStoreDedup(t *testing.T) {
 	}
 	if len(a.Observations) != 2 {
 		t.Fatalf("archive observations = %d, want 2", len(a.Observations))
+	}
+}
+
+// TestObservationArchiveResolvesCanonicalPayloadBytes pins the replay
+// admission fix for the v6 Headscale drift: the live verifier saw the compact
+// json.Marshal payload from the tool call, while the archive document stores
+// that payload re-indented. A quote present in the live bytes must still be
+// present, and DataSHA256 must name the resolved bytes, after a reload.
+func TestObservationArchiveResolvesCanonicalPayloadBytes(t *testing.T) {
+	const (
+		quote   = `{"import_path":"golang.org/x/net/html","status":"present"}`
+		payload = `{"tool":"package-inventory","tool_status":"OK","completeness":"COMPLETE","data":{"closure_complete":true,"affected_packages":[{"import_path":"golang.org/x/net/html","status":"present"}]}}`
+	)
+	store := NewRunObservationStore("run-canonical-payload", 1)
+	recordObservation(store, ToolObservation{
+		ID: "det-0001", Tool: "package-inventory", Status: ToolStatusOK,
+		Coverage: "COMPLETE", Data: json.RawMessage(payload),
+	})
+	path := filepath.Join(t.TempDir(), "obs.json")
+	if err := WriteObservationArchive(context.Background(), path, store); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The divergence only exists when the persisted document is indented:
+	// assert the on-disk payload does not contain the compact quote, so this
+	// fixture would fail before resolvePayloads restores the canonical bytes.
+	var wire struct {
+		Payloads map[string]json.RawMessage `json:"payloads"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatalf("archive does not parse: %v", err)
+	}
+	if len(wire.Payloads) != 1 {
+		t.Fatalf("payload table = %d entries, want 1", len(wire.Payloads))
+	}
+	for _, stored := range wire.Payloads {
+		if bytes.Contains(stored, []byte(quote)) {
+			t.Fatalf("fixture payload is not indented on disk; it does not reproduce the archive-read divergence: %s", stored)
+		}
+	}
+
+	a, err := ReadObservationArchive(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := a.Observations[0]
+	sum := sha256.Sum256(o.Payload)
+	if got := hex.EncodeToString(sum[:]); got != o.DataSHA256 {
+		t.Fatalf("resolved payload hashes to %s, recorded data_sha256 is %s", got, o.DataSHA256)
+	}
+	if !bytes.Contains(o.Payload, []byte(quote)) {
+		t.Fatalf("resolved payload does not contain the live quote %q: %s", quote, o.Payload)
 	}
 }
 

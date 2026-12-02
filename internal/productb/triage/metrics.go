@@ -4,10 +4,381 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 )
+
+// AgentMetricsSchemaVersion identifies the decision-package.v5 automatic
+// authority aggregate. It is separate from triage-metrics.v3: the historical
+// deterministic package has no authoritative agent outcome to aggregate.
+const AgentMetricsSchemaVersion = "triage-agent-metrics.v1"
+
+// DurationSummary is a measured-only duration distribution. Empty samples
+// leave every percentile nil; a missing measurement is never a zero time.
+type DurationSummary struct {
+	Count  int      `json:"count"`
+	Median *float64 `json:"median"`
+	P75    *float64 `json:"p75"`
+	P95    *float64 `json:"p95"`
+}
+
+// SummarizeDurations computes a linear-interpolation percentile summary over
+// measured seconds only.
+func SummarizeDurations(values []float64) DurationSummary {
+	if len(values) == 0 {
+		return DurationSummary{}
+	}
+	xs := append([]float64(nil), values...)
+	sort.Float64s(xs)
+	pick := func(q float64) *float64 {
+		var v float64
+		if len(xs) == 1 {
+			v = xs[0]
+		} else {
+			idx := (float64(len(xs)-1) * q) / 100.0
+			lo := int(math.Floor(idx))
+			hi := int(math.Ceil(idx))
+			if lo == hi {
+				v = xs[lo]
+			} else {
+				v = xs[lo] + (idx-float64(lo))*(xs[hi]-xs[lo])
+			}
+		}
+		return &v
+	}
+	return DurationSummary{Count: len(xs), Median: pick(50), P75: pick(75), P95: pick(95)}
+}
+
+// AgentOutcomeMetrics counts one authority axis over evaluated attempts.
+// Ground-truth correctness fields stay unmeasured when truth is absent.
+type AgentOutcomeMetrics struct {
+	Measured               bool     `json:"measured"`
+	Eligible               int64    `json:"eligible"`
+	Decisions              int64    `json:"decisions"`
+	Closures               int64    `json:"closures"`
+	AuthorizedClosures     int64    `json:"authorized_closures"`
+	WithheldClosures       int64    `json:"withheld_closures"`
+	FalseSafe              int64    `json:"false_safe"`
+	AuthorizedFalseSafe    int64    `json:"authorized_false_safe"`
+	FalsePositive          int64    `json:"false_positive"`
+	Correct                int64    `json:"correct"`
+	UnassessedSafety       int64    `json:"unassessed_safety"`
+	ExploitableGroundTruth int64    `json:"exploitable_ground_truth"`
+	ExploitableCorrect     int64    `json:"exploitable_correct"`
+	SafeClear              int64    `json:"safe_clear"`
+	AutomaticDecisionRate  *float64 `json:"automatic_decision_rate"`
+	AutomaticClosureRate   *float64 `json:"automatic_closure_rate"`
+	FalseSafeRate          *float64 `json:"false_safe_rate"`
+	FalsePositiveRate      *float64 `json:"false_positive_rate"`
+	ExploitableRecall      *float64 `json:"exploitable_recall"`
+	SafeClearRate          *float64 `json:"safe_clear_rate"`
+}
+
+// AgentHumanMetrics counts human outcomes and recorded Accept/Reject
+// decisions. It never merges an Accept with machine authority.
+type AgentHumanMetrics struct {
+	Measured                      bool  `json:"measured"`
+	Eligible                      int64 `json:"eligible"`
+	Decided                       int64 `json:"decided"`
+	AuthoritativeResolution       int64 `json:"authoritative_resolution"`
+	AuthoritativeResolutionClosed int64 `json:"authoritative_resolution_closed"`
+	Accepted                      int64 `json:"accepted"`
+	Rejected                      int64 `json:"rejected"`
+	ReductionProposals            int64 `json:"reduction_proposals"`
+	ReductionControlMismatches    int64 `json:"reduction_control_mismatches"`
+	IncorrectNegativeJudgments    int64 `json:"incorrect_negative_judgments"`
+	CloseOnExploitable            int64 `json:"close_on_exploitable"`
+}
+
+// AgentReviewerMetrics separates blind dissent from final adversarial
+// disagreement/uncertainty and keeps missing evidence visible.
+type AgentReviewerMetrics struct {
+	Cases                      int64    `json:"cases"`
+	BlindMeasured              int64    `json:"blind_measured"`
+	BlindDissent               int64    `json:"blind_dissent"`
+	BlindDissentRate           *float64 `json:"blind_dissent_rate"`
+	MissingBlind               int64    `json:"missing_blind"`
+	FinalMeasured              int64    `json:"final_measured"`
+	FinalDisagreement          int64    `json:"final_disagreement"`
+	FinalUncertainty           int64    `json:"final_uncertainty"`
+	FinalDisagreementRate      *float64 `json:"final_disagreement_rate"`
+	FinalUncertaintyRate       *float64 `json:"final_uncertainty_rate"`
+	VerdictMismatch            int64    `json:"verdict_mismatch"`
+	NegativeProposals          int64    `json:"negative_proposals"`
+	NegativeProposalsRejected  int64    `json:"negative_proposals_rejected"`
+	NegativeProposalRejectRate *float64 `json:"negative_proposal_reject_rate"`
+	MaterialUnresolved         int64    `json:"material_unresolved"`
+	MissingFinalReview         int64    `json:"missing_final_review"`
+	SharedErrors               int64    `json:"shared_errors"`
+}
+
+// AgentVerificationMetrics reports verifier coverage honestly. A missing
+// report is a missing case, not a full-coverage zero-check success.
+type AgentVerificationMetrics struct {
+	Cases                 int64    `json:"cases"`
+	Measured              int64    `json:"measured"`
+	Missing               int64    `json:"missing"`
+	CoverageRate          *float64 `json:"coverage_rate"`
+	Checks                int64    `json:"checks"`
+	Confirmed             int64    `json:"confirmed"`
+	Contradicted          int64    `json:"contradicted"`
+	Unverified            int64    `json:"unverified"`
+	Invalid               int64    `json:"invalid"`
+	Contradictions        int64    `json:"contradictions"`
+	ConcreteContradiction int64    `json:"concrete_contradiction"`
+	DecisiveClaims        int64    `json:"decisive_claims"`
+	CoveredDecisiveClaims int64    `json:"covered_decisive_claims"`
+	DecisiveCoverageRate  *float64 `json:"decisive_coverage_rate"`
+}
+
+// AgentHumanWorkMetrics counts measured review sessions and durations.
+// Unmeasured workloads are counted separately and never contribute zero
+// seconds to the distribution.
+type AgentHumanWorkMetrics struct {
+	Eligible             int64           `json:"eligible"`
+	Measured             int64           `json:"measured"`
+	Missing              int64           `json:"missing"`
+	OpenSessions         int64           `json:"open_sessions"`
+	ActiveReviewSeconds  float64         `json:"active_review_seconds"`
+	ActiveReviewSummary  DurationSummary `json:"active_review_summary"`
+	ActiveSecondsPerCase *float64        `json:"active_seconds_per_measured_case"`
+	Touches              int64           `json:"touches"`
+	Reopens              int64           `json:"reopens"`
+	ToolReruns           int64           `json:"tool_reruns"`
+	FollowUps            int64           `json:"follow_ups"`
+}
+
+// AgentMetrics is the versioned decision-package.v5 aggregate. Authoritative
+// automatic, shadow counterfactual, human, abstention, technical-failure,
+// input-unavailable, reviewer, verification and human-work axes stay
+// separate. A missing package or measurement is counted, never scored as
+// success or zero time/cost.
+type AgentMetrics struct {
+	SchemaVersion      string                   `json:"schema_version"`
+	Cases              int64                    `json:"cases"`
+	MeasuredCases      int64                    `json:"measured_cases"`
+	MissingGroundTruth int64                    `json:"missing_ground_truth"`
+	MissingPackages    int64                    `json:"missing_packages"`
+	Abstentions        int64                    `json:"abstentions"`
+	TechnicalFailures  int64                    `json:"technical_failures"`
+	InputUnavailable   int64                    `json:"input_unavailable"`
+	Authoritative      AgentOutcomeMetrics      `json:"authoritative"`
+	Shadow             AgentOutcomeMetrics      `json:"shadow"`
+	Human              AgentHumanMetrics        `json:"human"`
+	Reviewer           AgentReviewerMetrics     `json:"reviewer"`
+	Verification       AgentVerificationMetrics `json:"verification"`
+	HumanWork          AgentHumanWorkMetrics    `json:"human_work"`
+}
+
+func ratePtr(numerator, denominator int64) *float64 {
+	if denominator <= 0 {
+		return nil
+	}
+	v := float64(numerator) / float64(denominator)
+	return &v
+}
+
+// ComputeAgentMetrics folds saved-run evaluations into the versioned agent
+// authority aggregate.
+func ComputeAgentMetrics(evals []AgentDecisionEvaluation) AgentMetrics {
+	m := AgentMetrics{SchemaVersion: AgentMetricsSchemaVersion, Cases: int64(len(evals))}
+	var workSeconds []float64
+	var decisiveClaims, coveredDecisive int64
+	for i := range evals {
+		ev := evals[i]
+		if ev.Coverage.ExpectedJudgment == ComparisonAssessed {
+			m.MeasuredCases++
+		} else {
+			m.MissingGroundTruth++
+		}
+		if ev.MissingPackage || !ev.PackagePresent {
+			m.MissingPackages++
+		}
+		if ev.Abstention {
+			m.Abstentions++
+		}
+		if ev.TechnicalFailure {
+			m.TechnicalFailures++
+		}
+		if ev.InputUnavailable {
+			m.InputUnavailable++
+		}
+		if ev.AuthoritativeEligible || ev.AuthoritativeApplicable {
+			addAgentOutcome(&m.Authoritative, ev.Automatic)
+		}
+		if ev.ShadowEligible || ev.ShadowApplicable {
+			addAgentOutcome(&m.Shadow, ev.Shadow)
+		}
+		addAgentHuman(&m.Human, ev.Human)
+		addAgentReviewer(&m.Reviewer, ev.Reviewer)
+		if ev.Verification.Measured {
+			m.Verification.Measured++
+			m.Verification.Checks += int64(ev.Verification.Checks)
+			m.Verification.Confirmed += int64(ev.Verification.Confirmed)
+			m.Verification.Contradicted += int64(ev.Verification.Contradicted)
+			m.Verification.Unverified += int64(ev.Verification.Unverified)
+			m.Verification.Invalid += int64(ev.Verification.Invalid)
+			m.Verification.Contradictions += int64(ev.Verification.Contradictions)
+			if ev.Verification.ConcreteContradiction {
+				m.Verification.ConcreteContradiction++
+			}
+			decisiveClaims += int64(ev.Verification.DecisiveClaims)
+			coveredDecisive += int64(ev.Verification.CoveredDecisiveClaims)
+		} else {
+			m.Verification.Missing++
+		}
+		m.Verification.Cases++
+		if ev.HumanWork.Measured {
+			m.HumanWork.Measured++
+			m.HumanWork.ActiveReviewSeconds += ev.HumanWork.ActiveReviewSeconds
+			workSeconds = append(workSeconds, ev.HumanWork.ActiveReviewSeconds)
+		} else {
+			m.HumanWork.Missing++
+		}
+		m.HumanWork.Eligible++
+		m.HumanWork.OpenSessions += int64(ev.HumanWork.Open)
+		m.HumanWork.Touches += int64(ev.HumanWork.Touches)
+		m.HumanWork.Reopens += int64(ev.HumanWork.Reopens)
+		m.HumanWork.ToolReruns += int64(ev.HumanWork.ToolReruns)
+		m.HumanWork.FollowUps += int64(ev.HumanWork.FollowUps)
+	}
+	m.Authoritative.AutomaticDecisionRate = ratePtr(m.Authoritative.Decisions, m.Authoritative.Eligible)
+	m.Authoritative.AutomaticClosureRate = ratePtr(m.Authoritative.AuthorizedClosures, m.Authoritative.Eligible)
+	m.Authoritative.FalseSafeRate = ratePtr(m.Authoritative.FalseSafe, m.Authoritative.ExploitableGroundTruth)
+	m.Authoritative.FalsePositiveRate = ratePtr(m.Authoritative.FalsePositive,
+		m.Authoritative.Eligible-m.Authoritative.ExploitableGroundTruth)
+	m.Authoritative.ExploitableRecall = ratePtr(m.Authoritative.ExploitableCorrect, m.Authoritative.ExploitableGroundTruth)
+	m.Authoritative.SafeClearRate = ratePtr(m.Authoritative.SafeClear,
+		m.Authoritative.Eligible-m.Authoritative.ExploitableGroundTruth)
+	m.Shadow.AutomaticDecisionRate = ratePtr(m.Shadow.Decisions, m.Shadow.Eligible)
+	m.Shadow.AutomaticClosureRate = ratePtr(m.Shadow.AuthorizedClosures, m.Shadow.Eligible)
+	m.Shadow.FalseSafeRate = ratePtr(m.Shadow.FalseSafe, m.Shadow.ExploitableGroundTruth)
+	m.Shadow.FalsePositiveRate = ratePtr(m.Shadow.FalsePositive,
+		m.Shadow.Eligible-m.Shadow.ExploitableGroundTruth)
+	m.Shadow.ExploitableRecall = ratePtr(m.Shadow.ExploitableCorrect, m.Shadow.ExploitableGroundTruth)
+	m.Shadow.SafeClearRate = ratePtr(m.Shadow.SafeClear,
+		m.Shadow.Eligible-m.Shadow.ExploitableGroundTruth)
+	m.Reviewer.BlindDissentRate = ratePtr(m.Reviewer.BlindDissent, m.Reviewer.BlindMeasured)
+	m.Reviewer.FinalDisagreementRate = ratePtr(m.Reviewer.FinalDisagreement, m.Reviewer.FinalMeasured)
+	m.Reviewer.FinalUncertaintyRate = ratePtr(m.Reviewer.FinalUncertainty, m.Reviewer.FinalMeasured)
+	m.Reviewer.NegativeProposalRejectRate = ratePtr(m.Reviewer.NegativeProposalsRejected, m.Reviewer.NegativeProposals)
+	m.Verification.CoverageRate = nil
+	if m.Verification.Measured > 0 {
+		m.Verification.CoverageRate = ratePtr(m.Verification.Measured, m.Verification.Cases)
+	}
+	m.Verification.DecisiveCoverageRate = ratePtr(coveredDecisive, decisiveClaims)
+	m.HumanWork.ActiveReviewSummary = SummarizeDurations(workSeconds)
+	if m.HumanWork.Measured > 0 {
+		v := m.HumanWork.ActiveReviewSeconds / float64(m.HumanWork.Measured)
+		m.HumanWork.ActiveSecondsPerCase = &v
+	}
+	return m
+}
+
+func addAgentOutcome(dst *AgentOutcomeMetrics, src AgentOutcomeEvaluation) {
+	dst.Eligible++
+	dst.Decisions += src.Decisions
+	dst.Closures += src.Closures
+	dst.AuthorizedClosures += src.AuthorizedClosures
+	dst.WithheldClosures += src.WithheldClosures
+	dst.FalseSafe += src.FalseSafe
+	dst.AuthorizedFalseSafe += src.AuthorizedFalseSafe
+	dst.FalsePositive += src.FalsePositive
+	dst.Correct += src.Correct
+	dst.UnassessedSafety += src.UnassessedSafety
+	dst.ExploitableGroundTruth += src.ExploitableGroundTruth
+	dst.ExploitableCorrect += src.ExploitableCorrect
+	dst.SafeClear += src.SafeClear
+	if src.Measured {
+		dst.Measured = true
+	}
+}
+
+func addAgentHuman(dst *AgentHumanMetrics, src AgentHumanEvaluation) {
+	dst.Eligible++
+	if !src.Measured {
+		return
+	}
+	dst.Measured = true
+	dst.Decided += src.Decided
+	dst.AuthoritativeResolution += src.AuthoritativeResolution
+	dst.AuthoritativeResolutionClosed += src.AuthoritativeResolutionClosed
+	dst.Accepted += src.Accepted
+	dst.Rejected += src.Rejected
+	dst.ReductionProposals += src.ReductionProposals
+	dst.ReductionControlMismatches += src.ReductionControlMismatches
+	dst.IncorrectNegativeJudgments += src.IncorrectNegativeJudgments
+	dst.CloseOnExploitable += src.CloseOnExploitable
+}
+
+func addAgentReviewer(dst *AgentReviewerMetrics, src AgentReviewerEvaluation) {
+	dst.Cases++
+	if src.BlindMeasured {
+		dst.BlindMeasured++
+		if src.BlindDissent {
+			dst.BlindDissent++
+		}
+	} else if src.MissingBlind {
+		dst.MissingBlind++
+	}
+	if src.FinalMeasured {
+		dst.FinalMeasured++
+		if src.FinalDisagreement {
+			dst.FinalDisagreement++
+		}
+		if src.FinalUncertainty {
+			dst.FinalUncertainty++
+		}
+		if src.VerdictMismatch {
+			dst.VerdictMismatch++
+		}
+		if src.NegativeProposal {
+			dst.NegativeProposals++
+			if src.NegativeProposalRejected {
+				dst.NegativeProposalsRejected++
+			}
+		}
+		if src.MaterialUnresolved {
+			dst.MaterialUnresolved++
+		}
+	} else if src.MissingFinalReview {
+		dst.MissingFinalReview++
+	}
+	if src.BlindDissent || src.FinalDisagreement {
+		dst.SharedErrors++
+	}
+}
+
+// WriteAgentMetrics persists the versioned v5 aggregate as
+// <dir>/agent-metrics.json without touching any run artifact.
+func WriteAgentMetrics(ctx context.Context, dir string, evals []AgentDecisionEvaluation) (AgentMetrics, string, error) {
+	m := ComputeAgentMetrics(evals)
+	doc := struct {
+		SchemaVersion string       `json:"schema_version"`
+		GeneratedAt   string       `json:"generated_at"`
+		Metrics       AgentMetrics `json:"metrics"`
+	}{
+		SchemaVersion: AgentMetricsSchemaVersion,
+		GeneratedAt:   time.Now().UTC().Format(time.RFC3339),
+		Metrics:       m,
+	}
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return m, "", fmt.Errorf("agenttriage: encode agent metrics: %w", err)
+	}
+	data = append(data, '\n')
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return m, "", fmt.Errorf("agenttriage: agent metrics: %w", err)
+	}
+	path := filepath.Join(dir, "agent-metrics.json")
+	if err := writeFileAtomic(ctx, path, data); err != nil {
+		return m, "", err
+	}
+	return m, path, nil
+}
 
 // MetricsSchemaVersion identifies metrics.json, the machine-readable batch
 // aggregate a triage invocation persists next to the per-finding artifacts.

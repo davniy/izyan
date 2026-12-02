@@ -39,8 +39,8 @@ import (
 	"time"
 
 	"github.com/davniy/izyan/internal/domain"
-	"github.com/davniy/izyan/internal/goanalysis"
 	"github.com/davniy/izyan/internal/eval/vexbench"
+	"github.com/davniy/izyan/internal/goanalysis"
 )
 
 const (

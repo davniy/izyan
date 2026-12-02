@@ -38,7 +38,10 @@
 > effective build и analysis toolchain сохраняются, fallback/mismatch — technical
 > failure. Только отсутствующий optional commit (`null`/empty) нормализуется;
 > nonempty identity mismatch остаётся ошибкой.
-> В Phase 5 реализована независимая полоса измерений Product B (`eval vex-triage prepare/execute/score`): подготовка изолированных бандлов без утечки меток GT, фиксация провенанса исполнения (`vex-triage-run.v1`), аудит расходов токенов/стоимости, а также независимый скоринг по трем не смешиваемым осям (`triage-score.v1`: Product A authority, Product B recommendation, Automation).
+> В Phase 5 реализована независимая полоса измерений Product B (`eval vex-triage prepare/execute/score`): подготовка изолированных бандлов без утечки меток GT, фиксация провенанса исполнения (`vex-triage-run.v2`), аудит расходов токенов/стоимости, а также независимый скоринг (`triage-score.v2`: Product A authority, Product B recommendation, Automation, agent decision).
+>
+> `execute` поддерживает два arm: `full` (investigator → blind reviewer → adversarial challenge) и `single_agent` (matched control). Полный arm требует независимого reviewer; `--allow-correlated-review` — явное, а не молчаливое исключение. Одна попытка либо `executed=true`, либо технический failure; metadata-only файлы не являются результатом исполнения. `score` дополнительно пишет `agent-metrics.json` (`triage-agent-metrics.v1`) и release gates; отсутствующие review/verification/workload/usage остаются missing, а `human_active_time_reduction` — `UNSUPPORTED` до появления измеренного human workload. `full` применяет одно evidence-правило на investigator acceptance, blind sealing и publication; провалившийся challenge сохраняет diagnostic transcript, observation archive и provider provenance, а `read_file` возвращает точный `content` и отдельный `line_anchors` — presentation-only номера строк, которые нельзя цитировать; префиксов `N: ` в тексте нет. Провалившийся blind review сохраняет точный transcript, observation archive, model provenance и validation error как non-authoritative diagnostic.
+
 
 ### Phase 6 Task 1: local evidence smoke, not benchmark results
 
@@ -89,6 +92,27 @@ not proofs. Source-free serialized replay requires the NV-cited kernel, independ
 build, exact explicit condition subjects and model-level deadness premise; missing,
 foreign, malformed, uncited or open-gate payloads demote current authority while
 leaving historical evidence and verification bytes unchanged.
+
+### Phase 7 checker-owned locus certificate
+
+For the reviewed mandatory locus, the certificate is code-owned: an exact
+`MandatoryConditionBinding` plus one current-attempt `OK`/`COMPLETE`
+`symbol-unreachability` observation mints a `CHECKER_VERIFIED` proof with no
+model proposal. Partial, foreign, duplicate, snapshot/build-mismatched or
+subject-mismatched observations mint nothing; the blind and challenge gates
+are unchanged. The challenge reserves a final no-tool response and the
+investigator/blind phase reserves its existing repair/finalization exchanges
+inside the configured budget.
+
+The exact reviewed Echo scope (`GHSA-w73w-5m7g-f7qc`, explicit
+`affected[0]`, one reviewed requirement) now closes through the formal lane:
+`ANSWERED / NOT_EXPLOITABLE / SUPPORTED / COVERED`, `DECIDED/CLOSE`,
+`basis=FORMAL`, `authorized=true`, checker proof `VERIFIED/CHECKER_VERIFIED`,
+and replay `formal_rederivation=PASS` with zero model calls. The lane requires
+the request to name the reviewed record and requirement; a raw CVE-wide input
+with an open `jwt-go/v4` sibling is not narrowed or closed. The LLM-first
+blind/challenge path remains separate and unchanged; model failures are
+reported as technical/unresolved, never as a negative finding.
 
 
 The independent local-replacement fixture `unreachinventory` exercised the actual
@@ -2469,3 +2493,140 @@ Direct versioned external dependencies and explicit versioned replacements are
 supported selection grounds; unresolved MVS/transitive/local-only identity and
 unsupported semantic operations remain obligations. This is focused capability
 testing, not a benchmark/model run or a claim that every manifest produces a proof.
+
+### Rooted operation census (defensive v4 slice)
+
+The v4 acquisition lane can issue one bounded `rooted_operation_census` for an
+OPERATION premise whose requirement is an exactly grounded reviewed descriptor.
+The proof is the archived, byte-anchored source bundle plus the independently
+bound release inventory; live and replay both recompute the census and reject
+changed arguments, payload self-hashes or serviced key sets. Only a complete
+`NO_INVOCATION_ROUTE` projection blocks the premise. `MAY_INVOKE`, unresolved
+opaque dispatch, unsupported/native/build-sensitive source, missing inventory
+and budget exhaustion stay open. A v2 receipt may add a bounded source-only
+attachment for remote-owned packages: complete effective module ZIPs, the
+snapshot-anchored `go.sum` and the selection reference from the same pass-1
+inventory. Live and replay re-verify each full-version `h1` and the measured
+package file/import sets; the attachment never enters the census or the
+projection, so a v2 receipt cannot qualify a finding, and missing, oversized,
+symlink/nonregular or tampered archives keep the operation open. No
+real-target, Echo/Gitleaks, model or benchmark outcome is claimed by this
+slice; focused synthetic tests only.
+
+### Proof-promotion feasibility: Echo and Gitleaks (2026-11-22)
+
+The pinned source closures were measured to decide whether the existing
+byte-bounded census can carry a complete profile proof. These are Go-source
+measurements, not receipt sizes. No live attempt, model call or benchmark arm
+was run for these profiles.
+
+| Pinned selection | Packages (non-stdlib) | Go bytes | Local | Remote | Source cap |
+|---|---:|---:|---:|---:|---:|
+| Echo `fdacff0`, `./middleware`, linux/amd64, CGO off | 221 (25) | 2,338,541 | 225,027 | 2,113,514 | 262,144 |
+| Gitleaks `f487f85`, `.` per Dockerfile, linux/amd64, CGO off | 376 (157) | 8,596,009 | 162,506 | 8,433,503 | 262,144 |
+
+Both remote closures exceed the source cap; the full local sets do not leave
+room for remote-owned packages inside the 120 KiB typed / 128 KiB envelope
+either. The local sets alone (225,027 and 162,506 bytes) already exceed the
+120 KiB typed payload, so the envelope limits more than remote source. That
+rules out the whole-closure path, not every compact proof. Using
+these numbers to stop source-admission work was wrong. The existing Echo and
+Gitleaks lanes remain `UNRESOLVED / COVERED` until coverage is implemented;
+neither profile has an admitted proof.
+
+Implemented in this slice: literal `.` release entrypoint and a separate
+library/API-root admission; a digest-bound primary `GHSA-w73w-5m7g-f7qc` →
+supplemental `GO-2020-0017` relation with archived-byte and receiver/symbol
+checks; legacy module verification through the separate `.mod` and `/go.mod`
+h1; verified module sources fed into the rooted operation census; a real
+Gitleaks release binding and two-branch `launcher-authority.v1` cohort on the
+pinned snapshot; Echo library inventory proving `NOT_SELECTED` + `NOT_LINKED`
+for `jwt-go/v4`; and a fail-closed `SOURCE_ARGUMENT_SELECTION` policy for an
+HTTP-enabled profile (the current source-only census refuses it). These are
+admission primitives, not an operation or launcher proof. The real Echo path
+still stops at pass-one inventory: 991,842 bytes required vs 256,457 allowed,
+so the census never runs.
+
+- **Echo `GHSA-w73w-5m7g-f7qc`, `affected[0]` — OPEN.** Library root, relation
+  and legacy `.mod` are admitted; verified dependency source feeds the census,
+  but pass-one inventory exceeds the acquisition allowance (991,842 vs 256,457
+  bytes), so the census does not run. Replayable coverage of initialization,
+  dispatch and mutable hooks is not proven.
+- **Echo `affected[1]` — OPEN independently.** The library inventory/selection
+  primitive works on the fixture, but the end-to-end `ENTRY_MODULE_EXCLUDED`
+  projection for a library scope is not yet verified in the v4 answer.
+- **Gitleaks `GO-2025-3563`, `affected[0]` — both branches OPEN.** Literal `.`
+  and the real authority/catalogue cohort are admitted; the rooted pass-one
+  inventory already requires 1,006,108 raw bytes and does not fit the
+  acquisition allowance, so the launcher census does not run. After that the
+  census still does not cover linked stdlib bodies or every command callback
+  and launcher route, and empty flag declarations do not prove a consumed
+  disabled value. HTTP-enabled diagnostics stays a separate non-polar profile;
+  shipped stdlib applicability and topology remain unmeasured.
+
+Implementation order: (1) admit the exact roots and bind reviewed
+requirements; (2) make the admitted evidence usable by the verifier — dependency
+source for Echo, linked stdlib/callback/flag-flow for Gitleaks; (3) measure the
+smallest complete proof that replays without checkout, cache or toolchain, and
+only then apply the source/receipt limits. If it still does not fit, keep the
+branches open and decide separately whether to change the budget or proof
+format. Do not raise the cap or accept an unchecked slice to obtain a negative
+result. A digest authenticates bytes, not behavior.
+
+### Rooted pass-one attestation gate (2026-11-23)
+
+The staged v5 acquisition lane replaces raw pass-one inventory transport with
+one canonical `rooted-build-request.v1` and one signed
+`rooted-build-attestation.v1`. Provisioning is independent: the pinned fixture
+checkout and module cache come from the fixture root, the fixture toolchain's
+complete GOROOT is hashed, and a per-attempt module store is built from the
+pinned cache and tree-hashed again. The production worker re-verifies every
+pin before running Go. Only test material comes from
+`internal/evidencetools/rootedtest`: a deterministic Ed25519 authority and the
+worker configuration. The archived artifact is source-free; the tests enforce
+that it carries no checkout path, source excerpt, `RecordedObservation` or
+private handle.
+
+The required-fixture gate ran on 2026-11-23:
+
+```sh
+go run ./tools/triage-test-lanes \
+  -fixture-root "$IZYAN_TRIAGE_FIXTURE_ROOT" \
+  -lanes echo,gitleaks -allow-partial \
+  -out /tmp/triage-rooted-pass-one
+```
+
+Result: 7/7 lane tests passed (Echo 4/4, Gitleaks 3/3); both new pinned checks
+produced a complete compact attestation (`QUALIFIED`). Graph-only selected
+modules absent from release `go.sum` authenticate their `.mod` through the
+signed `ModuleStore` manifest; package-owning modules still require `go.sum`
+ZIP + go.mod.
+
+| Lane | Request bytes | Raw package/module | Typed bytes | Envelope bytes | Reservation before → after | Elapsed | Calls |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Echo `./middleware` | 4,017 | 534,994 / 10,452 | 1,887 | 9,446 | 262,144 → 252,698 | 4.537 s | 1 |
+| Gitleaks `.` | 4,917 | 1,025,803 / 71,281 | 1,897 | 2,128 | 262,144 → 260,016 | 18.282 s | 1 |
+
+The reservation identity `after = before − accepted envelope bytes` holds.
+Echo's `affected[1]` sibling exclusion is projected; the parent remains LINKED
+and `affected[0]` stays open. Gitleaks' two launcher obligations stay open
+because pass two is not part of this slice. Both answers remain
+`UNRESOLVED / COVERED`; pass two, census-frontier completion, portable
+`decision-package.v8` publication and offline decision remain outside this
+slice. The live module-expansion cap is 512 MiB, an ephemeral worker limit, not
+a proof/envelope budget.
+
+### Phase 7 Task 4: override replay availability (2026-11-24)
+
+A published proposal-bound `locus_function_unreached` proof now reproduces
+through the offline agent replay path. The negative control (no admitted
+proof) still publishes and replays an unresolved answer without an action.
+`internal/productb/triage/testdata/echo-locus-inputs.json` is the grounded
+CLI input fixture for the Echo library root and archived advisory pair; it
+carries no expected verdict. Live Echo behavior remains unmeasured here.
+
+With a declared build and release scope, `triage --input --decision-mode
+agent_auto` measures the package inventory for that build. Compare
+`stage0.json.build_target` with `materials.json.package_build` for GOOS,
+GOARCH, build tags and CGO. `TestTriagePreparedMaterialsUseDeclaredBuild`
+checks the published material on a local fixture with a stubbed provider.

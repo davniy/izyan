@@ -229,7 +229,9 @@ func TestFalsifierVerifierAliasVariants(t *testing.T) {
 		t.Fatal("uncovered alias variant admitted")
 	}
 	var data map[string]any
-	if err := json.Unmarshal(o.Payload, &data); err != nil { t.Fatal(err) }
+	if err := json.Unmarshal(o.Payload, &data); err != nil {
+		t.Fatal(err)
+	}
 	data["checked_subjects"], data["absent_subjects"] = s.condition.ExpectedSubjects, s.condition.ExpectedSubjects
 	payload, _ := json.Marshal(data)
 	o.Payload = payload

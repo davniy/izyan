@@ -1,9 +1,11 @@
 package verify
 
 import (
+	"encoding/json"
 	"sort"
 	"strings"
 
+	"github.com/davniy/izyan/internal/affected"
 	"github.com/davniy/izyan/internal/productb/claimshape"
 	triage "github.com/davniy/izyan/internal/productb/triage"
 )
@@ -69,6 +71,7 @@ var toolBindings = map[string][]toolBinding{
 	"interface_dispatch_sites": {{CapReachability, interpGapOnly, nil}},
 	"scan_dynamic":             {{CapReachability, interpGapOnly, nil}},
 	"run_govulncheck":          {{CapReachability, interpGovulncheck, nil}},
+	"package-inventory":        {{CapPackageImportClosure, interpPackageImportClosure, releaseClosureAdmitted}},
 	"trace_argument":           {{CapProvenanceTracer, interpTraceArgument, nil}},
 	"check_call_site_guard":    {{CapGuardChecker, interpCallSiteGuard, nil}},
 	"find_validations":         {{CapGuardChecker, interpValidations, nil}},
@@ -771,4 +774,97 @@ func splitGap(g string) (class, detail string) {
 		return g[:i], g[i+1:]
 	}
 	return g, ""
+}
+
+// releaseClosurePayload is the verifier-owned replay view of one
+// release_entrypoint package inventory. It mirrors the tool payload fields
+// the admission needs; nothing here is trusted until the binding hash, raw
+// stream digest and graph are replayed.
+type releaseClosurePayload struct {
+	Scope            string `json:"scope"`
+	ClosureComplete  bool   `json:"closure_complete"`
+	AffectedPackages []struct {
+		ImportPath string `json:"import_path"`
+		Status     string `json:"status"`
+	} `json:"affected_packages"`
+	Binding   affected.ReleasePackageScopeBinding  `json:"binding"`
+	Inventory affected.PackageInventoryMeasurement `json:"inventory"`
+}
+
+func decodeReleaseClosurePayload(data map[string]any) (releaseClosurePayload, bool) {
+	var payload releaseClosurePayload
+	raw, err := json.Marshal(data)
+	if err != nil || json.Unmarshal(raw, &payload) != nil {
+		return releaseClosurePayload{}, false
+	}
+	if payload.Scope != "release_entrypoint" {
+		return releaseClosurePayload{}, false
+	}
+	return payload, true
+}
+
+// releaseClosureAdmitted certifies the closure only when the persisted
+// measurement replays against its own binding. The summary's completeness
+// flag is never enough.
+func releaseClosureAdmitted(data, top map[string]any) bool {
+	payload, ok := decodeReleaseClosurePayload(data)
+	if !ok || !payload.ClosureComplete {
+		return false
+	}
+	if err := payload.Binding.Validate(); err != nil {
+		return false
+	}
+	_, err := payload.Inventory.AdmitEntrypoint(payload.Binding)
+	return err == nil
+}
+
+// interpPackageImportClosure interprets the release entrypoint inventory for
+// the narrowly scoped build.package_in_import_closure predicate:
+//   - a present package is a concrete graph witness and supports the
+//     predicate at the existential floor;
+//   - an absent package refutes the predicate only when the recorded stream
+//     re-admits as a complete, edge-closed single-root closure;
+//   - an incomplete stream that misses the package is UNKNOWN, never an
+//     absence.
+func interpPackageImportClosure(in interpInput, data, top map[string]any) (Result, []string, []claimshape.Subject, []string) {
+	subject := in.ClaimSubject
+	covered := []claimshape.Subject{subject}
+	if subject.Kind != claimshape.SubjectPackage || strings.TrimSpace(subject.Name) == "" {
+		return ResultUnknown, []string{"incomplete_closure"}, covered, nil
+	}
+	payload, ok := decodeReleaseClosurePayload(data)
+	if !ok {
+		return ResultUnknown, []string{"incomplete_closure"}, covered, nil
+	}
+	if err := payload.Binding.Validate(); err != nil {
+		return ResultUnknown, []string{"scope_mismatch"}, covered, nil
+	}
+	status := ""
+	for _, pkg := range payload.AffectedPackages {
+		if pkg.ImportPath == subject.Name {
+			status = pkg.Status
+			break
+		}
+	}
+	switch status {
+	case "present":
+		// A witnessed import refutes package absence, but only against a
+		// stream that still decodes and binds to the exact scope.
+		witness, err := payload.Inventory.AdmitEntrypointWitness(payload.Binding)
+		if err != nil || !witness.Paths[subject.Name] {
+			return ResultUnknown, []string{"scope_mismatch"}, covered, nil
+		}
+		return ResultSupports, nil, covered, nil
+	case "absent":
+		inventory, err := payload.Inventory.AdmitEntrypoint(payload.Binding)
+		if err != nil {
+			return ResultUnknown, []string{"incomplete_closure"}, covered, nil
+		}
+		if inventory.Paths[subject.Name] {
+			return ResultUnknown, []string{"scope_mismatch"}, covered, nil
+		}
+		return ResultRefutes, nil, covered, nil
+	default:
+		return ResultUnknown, []string{"incomplete_closure"}, covered, nil
+	}
 }

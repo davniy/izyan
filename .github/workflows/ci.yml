@@ -53,14 +53,81 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
-      # Merged gate: canonical kernel + evidence tools + the whole
-      # Product B adapter lane (triage, claimshape, verify, heldoutgate,
-      # research lane, deployment) + all CLI binaries. The adapter
-      # boundary guard lives inside internal/productb tests.
-      - name: Run tests
+      # Regular packages run here. The triage package runs in the isolated
+      # `triage-lanes` job so its ordinary and pinned-fixture lanes have
+      # explicit process boundaries, timeouts and JSON accounting.
+      - name: Run non-triage tests
         run: |
-          go test -count=1 ./internal/goanalysis ./internal/evidencetools ./internal/productb/... ./cmd/...
-          go test -v ./...
+          packages=$(go list ./... | grep -v '^github.com/davniy/izyan/internal/productb/triage$')
+          go test -count=1 $packages
+
+  # Triage tests are split out of the ordinary package run: the long external
+  # AST/trace/acquisition probes must not share a process timeout with the
+  # thousand fast unit tests, and every listed test must have a JSON terminal
+  # record. See docs/agent-rules/testing.md.
+  triage-lanes:
+    name: Triage test lanes & accounting
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Prepare pinned triage fixtures
+        env:
+          FIXTURE_ROOT: ${{ runner.temp }}/triage-fixtures
+        run: |
+          set -euo pipefail
+          prepare() {
+            repo="$1"
+            sha="$2"
+            dest="$FIXTURE_ROOT/repos/$repo/$sha"
+            if [ -f "$dest/go.mod" ] && [ "$(git -C "$dest" rev-parse HEAD 2>/dev/null || true)" = "$sha" ]; then
+              return
+            fi
+            rm -rf "$dest"
+            mkdir -p "$dest"
+            git -C "$dest" init -q
+            git -C "$dest" remote add origin "https://github.com/$repo.git"
+            git -C "$dest" fetch -q --depth 1 origin "$sha"
+            git -C "$dest" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$dest" rev-parse HEAD)" = "$sha"
+          }
+          prepare caddyserver/caddy 8dc76676fb5156f971db49c50a5c509d1c93613b
+          prepare juanfont/headscale e172c29360e0c9bdfbd22b5acc41a483ef513393
+          prepare labstack/echo fdacff0d93d54e8065ac7f5072041146f054a201
+          prepare gitleaks/gitleaks f487f853788e1f40b802a8476d98d6a049de6373
+
+      - name: Cache fixture module downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/triage-gomodcache
+          key: triage-fixtures-${{ runner.os }}-${{ hashFiles('internal/productb/triage/testdata/integration-fixtures.json', 'go.sum') }}
+          restore-keys: |
+            triage-fixtures-${{ runner.os }}-
+
+      - name: Run triage lanes
+        env:
+          FIXTURE_ROOT: ${{ runner.temp }}/triage-fixtures
+          LANE_OUT: ${{ runner.temp }}/triage-lanes
+          GOMODCACHE: ${{ runner.temp }}/triage-gomodcache
+        run: go run ./tools/triage-test-lanes -fixture-root "$FIXTURE_ROOT" -out "$LANE_OUT"
+
+      - name: Upload triage lane logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: triage-test-lanes
+          path: ${{ runner.temp }}/triage-lanes
+          if-no-files-found: warn
+          retention-days: 14
 
   # Isolated evaluation harness checks. Synthetic subprocess fixtures and the
   # open repository snapshot only; no private census or heldout corpus.

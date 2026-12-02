@@ -430,14 +430,52 @@ investigator'а. `--dry-run` (или отсутствие `--allow-agent`) не 
 
 ```bash
 # 1. Подготовка общего, заслепленного бандла входов без запуска моделей
-izyan eval vex-triage prepare --tasks <vex_bench.jsonl> --repos-dir <dir> --advisories-dir <dir> --out <dir>
+izyan eval vex-triage prepare --tasks <vex_bench.jsonl> --repos-dir <dir> --advisories-dir <dir> --out <dir> [--case <id|glob>]
+
+# Подготовка одного кейса с явно выбранным профилем
+izyan eval vex-triage prepare --tasks <vex_bench.jsonl> --repos-dir <dir> --advisories-dir <dir> --out <new-dir> \
+    --case <id> --profile <id> --profile-manifest <triage-profile-selection.v1.json> \
+    [--investigation-inputs <investigation-inputs.v1.json>]
 
 # 2. Явный запуск выполнения под авторизацией расхода бюджета
-izyan eval vex-triage execute --bundle <prepared-bundle-dir> --out <dir> --authorize-execution [--model <name>]
+#    full: investigator -> blind reviewer -> adversarial challenge
+#    single_agent: один investigator (matched control)
+izyan eval vex-triage execute --bundle <prepared-bundle-dir> --out <dir> --authorize-execution \
+    --arm full|single_agent --repeats <n> [--case <id|glob>] \
+    --model <investigator-model> [--investigator-family <family>] \
+    [--reviewer-model <model> --reviewer-family <family>] \
+    [--allow-correlated-review] [--max-steps 8] [--max-tool-calls 24] \
+    [--max-source-bytes 1048576] [--timeout 600] [--llm-env .env]
 
-# 3. Офлайн-скоринг метрик по независимым осям (Product A authority, Product B recommendation, Automation)
-izyan eval vex-triage score --bundle <prepared-bundle-dir> --runs <runs-dir> [--reviews <events.jsonl>] --out <dir>
+# 3. Офлайн-скоринг: Product A authority, Product B recommendation,
+#    Automation и agent decision остаются раздельными осями
+izyan eval vex-triage score --bundle <prepared-bundle-dir> --runs <runs-dir> --out <dir>
 ```
+
+`--profile` и `--profile-manifest` передаются вместе. `--investigation-inputs`
+применяется только к одному выбранному кейсу. Без профиля анализ относится
+к зафиксированному исходному снимку или выбранной release-сборке; это не
+утверждение о настройках по умолчанию или о реальном развёртывании. Разные
+профили одного кейса готовятся в разные бандлы. `execute` и replay не
+позволяют переопределить профиль.
+
+`execute` требует явного `--authorize-execution`; без него запуск отклоняется.
+Full arm требует reviewer model/family и по умолчанию отклоняет
+same-family reviewer, если не передан `--allow-correlated-review`.
+Одна попытка пишет неизменяемый `vex-triage-run.v2` и либо `executed=true`,
+либо технический failure; metadata-only запись никогда не считается
+execution result. `score` пишет `triage-score.json` (`triage-score.v2`),
+`agent-metrics.json` (`triage-agent-metrics.v1`) и печатает release gates;
+`human_active_time_reduction` остаётся `UNSUPPORTED`, пока нет измеренного
+human workload, а отсутствующие данные не заменяются нулём.
+
+Раздел `headline` в agent score оценивает основной ответ отдельно от
+`FinalResolution` и автоматических действий. `ANSWERED` учитывается только
+для покрытой цели с бинарным вердиктом; статусы без ответа не считаются
+правильными. Метки на уровне finding не используются для именованных
+профилей. Расхождение профилей в записи прогона и в карточке отмечается
+отдельно и оставляет точность такого ответа неизмеренной.
+
 ## research — детерминированная evidence/proof-полоса (для разработчиков)
 
 ```bash
@@ -716,9 +754,110 @@ k8s-класса снапшотов увеличивайте оба таймау
 
 `izyan triage` — Product B: расследование и подготовка решения **для
 человека**. Команда не публикует authoritative verdict Product A, не
-заменяет `izyan analyze` и не выдаёт разрешение на автоматическое
-закрытие. Один прогон создаёт `decision-package.v4` и action-first карточку
-`decision.md`.
+заменяет `izyan analyze`; в `shadow` она не выдаёт разрешение на
+автоматическое закрытие, а в `agent_auto` авторизует действие только при
+выполнении всех §9-условий и свободном rollout cap. Один прогон создаёт
+`decision-package.v7` и карточку `decision.md`: сначала либо
+**EXPLOITABLE (YES)** / **NOT_EXPLOITABLE (NO)** со статусом `ANSWERED`, либо
+`Assessment: UNRESOLVED` / `NOT_COVERED` / `NOT_ASSESSED` без полярности;
+затем область анализа, класс свидетельств, допущения, ограничения, при
+необходимости точное недостающее измерение, необязательная рекомендация и
+разрешение на автоматическое действие.
+На YES исправление ожидается, срочность назначает организация. NO не задаёт
+приоритет и не закрывает находку. `target.deployment` в `finding.v1` задаёт
+вопрос о конкретном развёртывании: одного совпадения платформы или рецепта
+сборки недостаточно, чтобы перенести на него ответ о релизе.
+
+В `results.jsonl` (`triage-result.v3`) основной ответ — `answer_status` плюс
+`exploitability` только для `ANSWERED`; `missing_measurements` и
+`evidence_class` отделены от операционных полей в `resolution`. Пороги
+`--fail-on` по-прежнему проверяют операционное решение, а технические ошибки
+сохраняют отдельный код выхода. Детали проверок, acquisition-журнал и мнения
+ролей доступны в аудите.
+
+Новые журналы `evidence-acquisition.v4` привязывают свидетельства к
+прогону, сессии, роли и фазе, инструменту и локальному ID наблюдения.
+Одинаковые локальные ID в разных сессиях не объединяются. Офлайн-replay
+читает зафиксированные наблюдения без повторного вызова инструментов и не
+создаёт полномочий или действий. Исторические журналы проверяются по
+правилам своей версии.
+
+В v4 acquisition добавлен read-only `rooted_operation_census`, доступный
+только code-owned acquisition-сессии с prepared release scope. Pass 1
+измеряет release entrypoint inventory, pass 2 запрашивает один census по
+exact selectors и canonical requirement hashes. Отсутствие invocation route
+проецируется в `DEFECT_OPERATION_ABSENT` только при `COMPLETE`
+`NO_INVOCATION_ROUTE` и grounded reviewed descriptor; `MAY_INVOKE`,
+`UNRESOLVED`, opaque dispatch, неподдержанный source и исчерпанный бюджет
+остаются открытыми измерениями. Replay пересчитывает census по архивным
+bytes и отвергает несовпадающие аргументы, binding, self-hash или key set.
+Опциональный v2 receipt добавляет versioned source-only attachment: exact
+effective module ZIP'ы, anchored `go.sum` и selection reference из того же
+pass-1 inventory. Live и replay заново проверяют `h1` и измеренные package
+file/import sets; attachment не участвует в census и не даёт witness
+authority, а missing/oversized/tampered archive оставляет операцию открытой.
+Для legacy-модуля без root `go.mod` отдельный `.mod` проверяется по `/go.mod`
+h1 и module identity; отсутствие `go` directive использует явный versioned
+default. Если primary advisory entry не даёт structured symbol path, reviewed
+operation допускается только через digest-bound supplemental relation с
+повторной проверкой архивных bytes.
+
+Для launcher-роли v4 acquisition доступен read-only `rooted_launcher_census`
+только в prepared acquisition-сессии, которой `--investigation-inputs`
+передал reviewed `launcher-authority.v1` blob. Investigator, blind и challenge
+сессии этот tool не видят. Authority собирается из имени/prepared release
+binding, exact advisory bytes, named profile с source-only configuration
+`SOURCE_DEFAULTS_ONLY` и canonical reviewed catalogue; схема также знает
+`SOURCE_ARGUMENT_SELECTION` с exact argv/HTTP mode, но текущий census его не
+измеряет и отказывает fail-closed без pin. Анализ доказывает
+покрытие лишь внутри этого каталога и лишь на явно названных mechanism
+branches. Pass 1 измеряет release entrypoint inventory, pass 2 отправляет один
+census с raw inventory reference, authority digest и canonical requirement
+hashes. `COMPLETE_EMPTY`/`ALL_DISABLED` при закрытом coverage проецирует
+`COMMON_BLOCKER` с basis `ROOTED_LAUNCHER_CENSUS`; `ENABLED_ROUTE`/`OPEN`
+остаются неполярными `LAUNCHER_CENSUS_UNRESOLVED` и не дают positive finding.
+Сериализованный finding, stored certificate rows, `complete` flag или proof
+payload authority не дают. Publication и офлайн-replay читают blob только из
+verified `investigation-inputs.json`, заново считают census из архивных source
+bytes и требуют совпадения findings, refs и rebuilt answer; checkout для replay
+не нужен. Действуют прежние границы: 2 pass, 8 calls, 256 KiB accepted
+payload, 60 секунд, 120 KiB typed payload и 128 KiB full proof envelope.
+Unknown overrides, indirect callbacks, reflection, plugins, code generation,
+unsupported dispatch и deployment/runtime эксплуатация остаются открытыми;
+реальные Caddy/Headscale/Echo цели CLI не измеряет. Проверка 2026-11-22
+показала, что полные source closures Echo `./middleware` и Gitleaks `.`
+превышают 256 KiB cap (2,338,541 и 8,596,009 Go bytes). Это исключает только
+whole-closure proof, но не минимальный проверяемый срез; их lanes остаются
+`UNRESOLVED / COVERED` до реализации root admission и coverage. Отказ
+capture, coverage или бюджета даёт открытый residual, не partial negative.
+Порядок работ описан в `docs/dev/gap-analysis.md`: roots и requirements,
+затем пригодные источники, и только потом проверка лимитов.
+
+### Rooted pass-one attestation (staged v5)
+
+`evidence-acquisition.v5` и `acquisition-observation-archive.v3` остаются
+staged-only: новый CLI flag не добавляется, portable `decision-package.v8` не
+публикуется, а historical v4 journals читаются прежними readers. Pass-one
+содержит один подписанный `rooted-build-attestation` call с canonical request,
+full observation key и typed residual'ами; package/module streams и source в
+запись не попадают.
+
+Pinned gate 2026-11-23 (`tools/triage-test-lanes -lanes echo,gitleaks`,
+required fixtures) прошёл 7/7; обе новые проверки получили complete compact
+attestation (`QUALIFIED`). Graph-only selected modules без ZIP entry в release
+`go.sum` аутентифицируются через pinned `ModuleStore` manifest; package-owning
+modules по-прежнему требуют `go.sum` ZIP + go.mod.
+
+| Lane | request | raw package/module | typed | envelope | reservation до → после | elapsed | calls |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Echo `./middleware` | 4,017 | 534,994 / 10,452 | 1,887 | 9,446 | 262,144 → 252,698 | 4.537 s | 1 |
+| Gitleaks `.` | 4,917 | 1,025,803 / 71,281 | 1,897 | 2,128 | 262,144 → 260,016 | 18.282 s | 1 |
+
+Echo sibling `affected[1]` exclusion спроецирован, `affected[0]` открыт.
+Gitleaks launcher obligations остаются открытыми: pass two не входит в этот
+срез. Оба ответа — `UNRESOLVED / COVERED`; pass two, census frontier,
+portable publication и offline decision остаются открытыми. Живой
+module-expansion cap — 512 MiB ephemeral worker limit, не proof budget.
 
 ### Live-режимы
 
@@ -733,6 +872,16 @@ izyan triage --ticket ticket.txt|- --config triage-site.yaml --out <dir>
 # необязательный triage-scoped VEX (default-off, не authoritative)
 izyan triage --input finding.json --out <dir> --vex-projection
 ```
+
+`--decision-mode shadow|agent_auto` (default `shadow`) выбирает, может ли
+валидный `DECIDED` результат получить `AGENT_AUTO`; в `shadow` сохраняется
+would-be action с `authority=SHADOW` и `authorized=false`. Full arm требует
+независимого reviewer: `--model`/`--investigator-family` и
+`--reviewer-model`/`--reviewer-family`; same-family pairing отклоняется без
+явного `--allow-correlated-review`. `--closure-cap <n>` (default:
+`policy.max_authorized_closures` или 10) ограничивает число авторизованных
+закрытий в batch: исчерпание cap оставляет `DECIDED`, но ставит
+`authorized=false`, не переписывая результат в uncertain.
 
 Без `--config` (`--ticket`) и без `--input` команда не запускается;
 `--fail-on` задаёт явные CI-пороги (`unchanged`, `low-support`,
@@ -948,9 +1097,11 @@ match-флаги по осям (judgment/action/premises/support/machine disposi
 review records отклоняются.
 
 Исторические live-схемы (`assessment.v1`, `decision-package.v2`,
-`stability-runs.v1`, `replay.v1`) не апгрейдятся и не реадмитятся: replay
-возвращает exit 2 с действием «перезаписать прогон текущей схемой»;
-историческое извлечение остаётся только в offline extractors.
+`decision-package.v6`, `stability-runs.v1`, `replay.v1`) не апгрейдятся и не
+реадмитятся: replay возвращает exit 2 с действием «перезаписать прогон
+текущей схемой»; историческое извлечение остаётся только в offline
+extractors. Исторический replay v5/v6 сохраняет записанные `INCONCLUSIVE`,
+рендеры и хеши.
 
 ### Offline-сравнение с внешним контролем
 

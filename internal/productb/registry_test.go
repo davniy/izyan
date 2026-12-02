@@ -35,6 +35,19 @@ var requiredSchemas = []string{
 	"stability-runs.v2",
 	"condition-catalog.v1",
 	"catalog-binding.v1",
+	// LLM-first multi-agent provenance and replay.
+	"assessment.v4",
+	"adversarial-review.v1",
+	"verification-report.v1",
+	"final-resolution.v1",
+	"decision-package.v5",
+	"agent-manifest.v1",
+	"agent-transcripts.v1",
+	"agent-role-assessment.v1",
+	"agent-sealed-blind.v1",
+	"agent-reveal.v1",
+	"observation-archive.v2",
+	"agent-replay.v1",
 }
 
 // TestSchemaRegistryComplete is the Phase-0 gate shape required by §14.4:
@@ -49,7 +62,7 @@ func TestSchemaRegistryComplete(t *testing.T) {
 		// break byte-identical replay and downstream joins).
 		if !strings.HasSuffix(d.Version, ".v1") && !strings.HasSuffix(d.Version, ".v2") &&
 			!strings.HasSuffix(d.Version, ".v3") && !strings.HasSuffix(d.Version, ".v4") &&
-			!hasSlashVersionSuffix(d.Version) {
+			!strings.HasSuffix(d.Version, ".v5") && !hasSlashVersionSuffix(d.Version) {
 			t.Errorf("schema %q lacks a versioned suffix", d.Version)
 		}
 		if seen[d.Version] {
@@ -151,6 +164,18 @@ func TestRegistryMatchesPortedSurface(t *testing.T) {
 		{"raw-agent.v1", true},
 		{"condition-catalog.v1", false},
 		{"catalog-binding.v1", true},
+		{"assessment.v4", true},
+		{"adversarial-review.v1", true},
+		{"verification-report.v1", true},
+		{"final-resolution.v1", true},
+		{"decision-package.v5", true},
+		{"agent-manifest.v1", true},
+		{"agent-transcripts.v1", true},
+		{"agent-role-assessment.v1", true},
+		{"agent-sealed-blind.v1", true},
+		{"agent-reveal.v1", true},
+		{"observation-archive.v2", true},
+		{"agent-replay.v1", true},
 	} {
 		d, ok := Lookup(want.version)
 		if !ok {

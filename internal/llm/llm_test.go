@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/davniy/izyan/internal/domain"
 	"github.com/davniy/izyan/internal/goanalysis"
@@ -310,6 +311,24 @@ func TestBuildRetriesOnBadJSON(t *testing.T) {
 	}
 }
 
+func TestRetryAfterMilliseconds(t *testing.T) {
+	if got := retryAfterMilliseconds("7"); got != 7000 {
+		t.Fatalf("seconds = %d, want 7000", got)
+	}
+	if got := retryAfterMilliseconds("9999"); got != 300000 {
+		t.Fatalf("seconds cap = %d, want 300000", got)
+	}
+	future := time.Now().Add(3 * time.Second).UTC().Format(http.TimeFormat)
+	if got := retryAfterMilliseconds(future); got <= 0 || got > 300000 {
+		t.Fatalf("date = %d, want positive bounded milliseconds", got)
+	}
+	for _, bad := range []string{"", "0", "-1", "not-a-date"} {
+		if got := retryAfterMilliseconds(bad); got != 0 {
+			t.Fatalf("%q = %d, want 0", bad, got)
+		}
+	}
+}
+
 func TestDescribeBadOutput(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -323,6 +342,7 @@ func TestDescribeBadOutput(t *testing.T) {
 		{"empty stop", "   ", "stop", "empty output"},
 		{"empty max", "", "length", "empty output (finish_reason=length)"},
 		{"truncated json", `{"a": 1, "b":`, "length", "truncated output"},
+		{"json containing refusal words", `{"summary":"the call was blocked by a guard, and violates no policy"}`, "stop", "truncated or malformed JSON output"},
 		{"prose", "I would suggest looking at the code paths.", "stop", "non-JSON output"},
 		{"generic refusal", "I'm sorry, but I cannot help with exploit code.", "", "provider refusal"},
 	}
@@ -406,19 +426,19 @@ func TestUsageRecordsEveryProviderAttempt(t *testing.T) {
 		}
 		// Second attempt succeeds
 		resp := map[string]any{
-			"id": "chatcmpl-test-123",
-			"model": "gpt-4o-2024-08-06",
+			"id":                 "chatcmpl-test-123",
+			"model":              "gpt-4o-2024-08-06",
 			"system_fingerprint": "fp_test_abc",
 			"choices": []any{
 				map[string]any{
-					"message": map[string]string{"role": "assistant", "content": "hello world"},
+					"message":       map[string]string{"role": "assistant", "content": "hello world"},
 					"finish_reason": "stop",
 				},
 			},
 			"usage": map[string]int{
-				"prompt_tokens": 12,
+				"prompt_tokens":     12,
 				"completion_tokens": 4,
-				"total_tokens": 16,
+				"total_tokens":      16,
 			},
 		}
 		_ = json.NewEncoder(w).Encode(resp)
@@ -426,9 +446,9 @@ func TestUsageRecordsEveryProviderAttempt(t *testing.T) {
 	defer srv.Close()
 
 	cfg := Config{
-		BaseURL: srv.URL,
+		BaseURL:      srv.URL,
 		AnalyzeModel: "gpt-4o",
-		Enabled: true,
+		Enabled:      true,
 		ExchangeSink: sink,
 	}
 	client := NewClient(cfg)
@@ -489,11 +509,11 @@ func TestMissingProviderUsageIsUnassessed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Response without usage object
 		resp := map[string]any{
-			"id": "chatcmpl-test-456",
+			"id":    "chatcmpl-test-456",
 			"model": "gpt-4o",
 			"choices": []any{
 				map[string]any{
-					"message": map[string]string{"role": "assistant", "content": "answer"},
+					"message":       map[string]string{"role": "assistant", "content": "answer"},
 					"finish_reason": "stop",
 				},
 			},
@@ -503,9 +523,9 @@ func TestMissingProviderUsageIsUnassessed(t *testing.T) {
 	defer srv.Close()
 
 	cfg := Config{
-		BaseURL: srv.URL,
+		BaseURL:      srv.URL,
 		AnalyzeModel: "gpt-4o",
-		Enabled: true,
+		Enabled:      true,
 		ExchangeSink: sink,
 	}
 	client := NewClient(cfg)

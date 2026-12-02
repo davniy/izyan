@@ -156,6 +156,23 @@ func TestContentHash_ExcludesGitMetadata(t *testing.T) {
 	if before != after {
 		t.Fatal(".git metadata changed the content hash")
 	}
+
+	// Detached worktrees and submodules use a .git *file* pointing at the
+	// real git directory. It is administrative metadata too.
+	worktree := t.TempDir()
+	writeFile(t, filepath.Join(worktree, "a.txt"), "alpha")
+	before, err = ContentHash(worktree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(worktree, ".git"), "gitdir: /tmp/foreign-git-dir\n")
+	after, err = ContentHash(worktree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before != after {
+		t.Fatal(".git pointer file changed the content hash")
+	}
 }
 
 func TestContentHash_ConcurrentReuse(t *testing.T) {

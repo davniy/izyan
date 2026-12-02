@@ -1,0 +1,58 @@
+{
+  "schema_version": "triage-integration-fixtures.v1",
+  "root_env": "IZYAN_TRIAGE_FIXTURE_ROOT",
+  "required_env": "IZYAN_TRIAGE_FIXTURES",
+  "required_value": "required",
+  "minimum_go": "1.25.0",
+  "cache_env": "IZYAN_TRIAGE_FIXTURE_GOMODCACHE",
+  "groups": {
+    "caddy": {
+      "description": "Caddy pinned source snapshot for CVE-2025-29785 / quic-go v0.50.0",
+      "repository": "caddyserver/caddy",
+      "commit_sha": "8dc76676fb5156f971db49c50a5c509d1c93613b",
+      "checkout": "repos/caddyserver/caddy/8dc76676fb5156f971db49c50a5c509d1c93613b",
+      "content_sha256": "d361247533c02147d40f8485c3f5adc7c6522fc9f9f81e06f0cd1448f6ccee83",
+      "finding_id": "vex-9c95f558b7007c91330a8be6",
+      "cve_id": "CVE-2025-29785",
+      "advisory": "advisories/GHSA-j972-j939-p2v3.json",
+      "advisory_sha256": "23a521a4937db40b65f1e642399d17655506fa2abf1f33310ae88fe32978ea2a"
+    },
+    "headscale": {
+      "description": "Headscale pinned source snapshot for CVE-2024-45338 / GHSA-w32m-9786-jp63",
+      "repository": "juanfont/headscale",
+      "commit_sha": "e172c29360e0c9bdfbd22b5acc41a483ef513393",
+      "checkout": "repos/juanfont/headscale/e172c29360e0c9bdfbd22b5acc41a483ef513393",
+      "content_sha256": "5e22d3bc6d6f837f9a26bb4677b9123dc2dd9f95472b2d444be0e9b98d386143",
+      "finding_id": "vex-f4de04efe5b8a9153502047c",
+      "cve_id": "CVE-2024-45338",
+      "advisory": "advisories/GHSA-w32m-9786-jp63.json",
+      "advisory_sha256": "bcac19192a322b9e24f507d2cb76b296dec69c6de49635c05da909f17b5f5f97",
+      "recipe": ".goreleaser.yml",
+      "recipe_sha256": "9c252b5e2eb0d84feaf00d0912c207c2a0c8b0a8613210389b575d2d92612249"
+    },
+    "echo": {
+      "description": "Echo pinned source snapshot for CVE-2020-26160",
+      "repository": "labstack/echo",
+      "commit_sha": "fdacff0d93d54e8065ac7f5072041146f054a201",
+      "checkout": "repos/labstack/echo/fdacff0d93d54e8065ac7f5072041146f054a201",
+      "content_sha256": "db506090bbed3c6bef6befe632268116b3614381e57cc262d2dd354020ea14a1",
+      "cve_id": "CVE-2020-26160",
+      "advisory": "advisories/GHSA-w73w-5m7g-f7qc.json",
+      "advisory_sha256": "66e92b28a3efacec0d1a6d77d3180d6b250ecbcb296a1a59c155df482293afa9",
+      "supplemental_advisory": "advisories/GO-2020-0017.json",
+      "supplemental_advisory_sha256": "d5dd2d641233c3b5015b37e62fe7577b852ab13f448e33abacaa606f9c8a54f8"
+    },
+    "gitleaks": {
+      "description": "Gitleaks pinned source snapshot for CVE-2025-22871",
+      "repository": "gitleaks/gitleaks",
+      "commit_sha": "f487f853788e1f40b802a8476d98d6a049de6373",
+      "checkout": "repos/gitleaks/gitleaks/f487f853788e1f40b802a8476d98d6a049de6373",
+      "content_sha256": "b94b8461f08f2b9c5e95d70c7b33b39b21ea5fe6e4fb92e11e9a6e911946795b",
+      "cve_id": "CVE-2025-22871",
+      "advisory": "advisories/GO-2025-3563.json",
+      "advisory_sha256": "c884b58af7d16f27ff48d2069f79d21a60a9357c902a08e5e893e71f167b277c",
+      "recipe": "Dockerfile",
+      "recipe_sha256": "fd02956f306224ab483dc9c0ad53cd25ff4cde9e1313c7654024582820c0af29"
+    }
+  }
+}

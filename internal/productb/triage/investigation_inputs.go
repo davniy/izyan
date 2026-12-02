@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"unicode"
 
+	"github.com/davniy/izyan/internal/productb/affected"
 	domain "github.com/davniy/izyan/internal/productb/domain"
 	"github.com/davniy/izyan/internal/productb/vulnerability"
 )
@@ -82,6 +84,149 @@ type CapturedFix struct {
 	Raw          []byte             `json:"-"`
 }
 
+// AffectedSymbol is one frozen advisory-declared subject of this finding.
+// Package and Symbol are the exact Go package import path and declared name
+// (for example "github.com/quic-go/quic-go/internal/ackhandler" and
+// "sentPacketHandler.detectAndRemoveAckedPackets"). Kind and Role are
+// optional bounded vocabulary, never inferred by the analyzer. The record is
+// supplied data: it pins which subjects the AST tools must target; it never
+// grants a verdict by itself.
+type AffectedSymbol struct {
+	Package string `json:"package"`
+	Symbol  string `json:"symbol"`
+	Kind    string `json:"kind,omitempty"`
+	Role    string `json:"role,omitempty"`
+}
+
+// Bounds for the frozen symbol set. The set is small, human-curated data;
+// the limits keep a manifest from becoming an unbounded input surface.
+const (
+	maxAffectedSymbols     = 64
+	maxAffectedPackageLen  = 512
+	maxAffectedSymbolLen   = 512
+	maxAffectedMetadataLen = 64
+)
+
+// Validate enforces the canonical frozen shape: a non-empty Go import path,
+// a non-empty symbol name, bounded optional kind/role vocabulary and no
+// whitespace/control characters. It never guesses or rewrites a subject.
+func (s AffectedSymbol) Validate() error {
+	if err := validateAffectedPackage(s.Package); err != nil {
+		return err
+	}
+	if err := validateAffectedSymbolName(s.Symbol); err != nil {
+		return err
+	}
+	if err := validateAffectedMetadata("kind", s.Kind); err != nil {
+		return err
+	}
+	return validateAffectedMetadata("role", s.Role)
+}
+
+func validateAffectedPackage(pkg string) error {
+	if pkg == "" {
+		return errors.New("affected symbol package is required")
+	}
+	if strings.TrimSpace(pkg) != pkg {
+		return fmt.Errorf("affected symbol package %q has leading or trailing whitespace", pkg)
+	}
+	if len(pkg) > maxAffectedPackageLen {
+		return fmt.Errorf("affected symbol package %q is longer than %d bytes", pkg, maxAffectedPackageLen)
+	}
+	for _, r := range pkg {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("affected symbol package %q contains whitespace or control characters", pkg)
+		}
+	}
+	if strings.ContainsAny(pkg, "\\@*?[]") || strings.HasPrefix(pkg, "/") || strings.HasSuffix(pkg, "/") {
+		return fmt.Errorf("affected symbol package %q is not a canonical import path", pkg)
+	}
+	clean := path.Clean(pkg)
+	if clean != pkg || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return fmt.Errorf("affected symbol package %q is not a canonical import path", pkg)
+	}
+	return nil
+}
+
+func validateAffectedSymbolName(symbol string) error {
+	if symbol == "" {
+		return errors.New("affected symbol name is required")
+	}
+	if strings.TrimSpace(symbol) != symbol {
+		return fmt.Errorf("affected symbol name %q has leading or trailing whitespace", symbol)
+	}
+	if len(symbol) > maxAffectedSymbolLen {
+		return fmt.Errorf("affected symbol name %q is longer than %d bytes", symbol, maxAffectedSymbolLen)
+	}
+	for _, r := range symbol {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("affected symbol name %q contains whitespace or control characters", symbol)
+		}
+	}
+	return nil
+}
+
+func validateAffectedMetadata(field, value string) error {
+	if value == "" {
+		return nil
+	}
+	if strings.TrimSpace(value) != value {
+		return fmt.Errorf("affected symbol %s %q has leading or trailing whitespace", field, value)
+	}
+	if len(value) > maxAffectedMetadataLen {
+		return fmt.Errorf("affected symbol %s %q is longer than %d bytes", field, value, maxAffectedMetadataLen)
+	}
+	for _, r := range value {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
+			return fmt.Errorf("affected symbol %s %q is not a lowercase token", field, value)
+		}
+	}
+	return nil
+}
+
+// validateAffectedSymbols enforces the canonical set: bounded, each record
+// valid and no identical (package, symbol, kind, role) duplicate.
+func validateAffectedSymbols(symbols []AffectedSymbol) error {
+	if len(symbols) > maxAffectedSymbols {
+		return fmt.Errorf("affected_symbols declares %d entries; the bound is %d", len(symbols), maxAffectedSymbols)
+	}
+	seen := map[string]bool{}
+	for i, symbol := range symbols {
+		if err := symbol.Validate(); err != nil {
+			return fmt.Errorf("affected_symbols[%d]: %w", i, err)
+		}
+		key := symbol.Package + "\x00" + symbol.Symbol + "\x00" + symbol.Kind + "\x00" + symbol.Role
+		if seen[key] {
+			return fmt.Errorf("affected_symbols[%d] duplicates %s.%s", i, symbol.Package, symbol.Symbol)
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
+func cloneAffectedSymbols(symbols []AffectedSymbol) []AffectedSymbol {
+	if len(symbols) == 0 {
+		return nil
+	}
+	return append([]AffectedSymbol(nil), symbols...)
+}
+
+// AffectedSymbolNames flattens the frozen set into the package-qualified
+// names the AST decision derivation matches against recorded probes.
+func AffectedSymbolNames(symbols []AffectedSymbol) []string {
+	var out []string
+	for _, symbol := range symbols {
+		name := symbol.Symbol
+		if symbol.Package != "" && name != "" {
+			name = symbol.Package + "." + name
+		}
+		if name != "" {
+			out = append(out, name)
+		}
+	}
+	return mergeAdvisorySymbols(out)
+}
+
 // InvestigationInputs is the complete captured material set an operator
 // supplied for one investigation: every advisory record and fix the agent
 // may read, plus the optional build input Task 2 resolves. The set is data,
@@ -89,6 +234,10 @@ type CapturedFix struct {
 type InvestigationInputs struct {
 	Records []CapturedRecord `json:"records,omitempty"`
 	Fixes   []CapturedFix    `json:"fixes,omitempty"`
+	// AffectedSymbols is the optional frozen subject list the advisory or
+	// operator pinned for this finding. It names the exact packages/symbols
+	// the AST tools should query; it is never itself an exploitability fact.
+	AffectedSymbols []AffectedSymbol `json:"affected_symbols,omitempty"`
 	// Build is the optional operator-supplied build input retained
 	// verbatim. ResolveBuildTarget admits it; it is never promoted to a
 	// fact here.
@@ -98,12 +247,53 @@ type InvestigationInputs struct {
 	// target.build, then carried unchanged through every attempt and
 	// replay; nil means no product build was identified.
 	BuildTarget *domain.ProductTarget `json:"build_target,omitempty"`
+	// ReleaseScope is the one frozen release-recipe build selection the
+	// prepared run may measure. It is data supplied by the fixture, not a
+	// caller-supplied pattern: the tool may select only this scope.
+	ReleaseScope *affected.ReleasePackageScope `json:"release_scope,omitempty"`
+	// ReleaseScopeBinding is the independently prepared BindReleasePackageScope
+	// identity for ReleaseScope. It is pinned before the first tool call and
+	// persisted with the projection so replay never trusts a binding embedded
+	// in a measurement payload. Absence leaves module membership UNKNOWN; it
+	// is never reconstructed from a live tree during replay.
+	ReleaseScopeBinding *affected.ReleasePackageScopeBinding `json:"release_scope_binding,omitempty"`
+	// Profile is the explicit selected profile identity and digest,
+	// including its pinned configuration/material digests. An absent
+	// profile is not inferred from a snapshot or release build.
+	Profile *TriageProfile `json:"profile,omitempty"`
+	// Requirements are digest-bound, reviewable descriptions of advisory
+	// operations/roles not represented in structured affected symbols. They
+	// are planner input, never evidence. When RequirementBinding is present,
+	// these are the canonical requirements derived from the pinned inputs.
+	Requirements []PrerequisiteRequirement `json:"requirements,omitempty"`
+	// RequirementBinding is the persisted prerequisite-requirements.v1
+	// derivation. It is nil on historical inputs that predate the binding;
+	// new runs persist it even when the canonical requirement list is empty.
+	RequirementBinding *PrerequisiteRequirementBinding `json:"requirement_binding,omitempty"`
+	// SupplementalAdvisoryRelations are reviewed cross-document locators
+	// that may corroborate a reviewed operation when its primary affected
+	// entry has no structured symbol path. They are metadata only until the
+	// captured supplemental bytes are rehashed.
+	SupplementalAdvisoryRelations []SupplementalAdvisoryRelation `json:"supplemental_advisory_relations,omitempty"`
+	// LauncherAuthority is the optional reviewed launcher-authority blob. Its
+	// complete bytes are archived exactly; the projection carries only the
+	// digest, size and archive path. Absence preserves historical inputs.
+	LauncherAuthority *CapturedLauncherAuthority `json:"launcher_authority,omitempty"`
 }
 
-// Empty reports whether no captured material, build input or resolved build
-// target is present.
+// Empty reports whether no captured material, build input, resolved build
+// target, frozen subject list or release scope is present.
+// ProfileDigest returns the selected profile digest, or empty when no
+// explicit profile was supplied. It never fabricates a default profile.
+func (in InvestigationInputs) ProfileDigest() string {
+	return profileDigestOf(in.Profile)
+}
+
 func (in InvestigationInputs) Empty() bool {
-	return len(in.Records) == 0 && len(in.Fixes) == 0 && len(in.Build) == 0 && in.BuildTarget == nil
+	return len(in.Records) == 0 && len(in.Fixes) == 0 && len(in.AffectedSymbols) == 0 && len(in.Build) == 0 &&
+		in.BuildTarget == nil && in.ReleaseScope == nil && in.ReleaseScopeBinding == nil && in.Profile == nil &&
+		len(in.Requirements) == 0 && in.RequirementBinding == nil &&
+		len(in.SupplementalAdvisoryRelations) == 0 && in.LauncherAuthority == nil
 }
 
 // CapturedRecordMaterialID is the stable material_id of one captured
@@ -167,22 +357,251 @@ func (in InvestigationInputs) Materials() []CapturedMaterial {
 	return out
 }
 
+// CapturedAdvisoryForIDs returns the one captured record whose raw bytes
+// parse as an advisory and whose document id or alias matches one of the
+// requested finding ids. Multiple matching records are ambiguous and return
+// false; the record digest is re-verified before the bytes are trusted.
+func (in InvestigationInputs) CapturedAdvisoryForIDs(ids []string) (CapturedRecord, bool) {
+	matches := in.capturedAdvisoryCandidates(ids)
+	if len(matches) != 1 {
+		return CapturedRecord{}, false
+	}
+	return matches[0], true
+}
+
+// supplementalAdvisoryDigests returns every digest explicitly designated as
+// supplemental material by a reviewed relation. A record in this set is never
+// a primary-advisory candidate, even when its aliases overlap the finding.
+func (in InvestigationInputs) supplementalAdvisoryDigests() map[string]bool {
+	var relations []SupplementalAdvisoryRelation
+	relations = append(relations, in.SupplementalAdvisoryRelations...)
+	if in.RequirementBinding != nil {
+		relations = append(relations, in.RequirementBinding.SupplementalAdvisoryRelations...)
+	}
+	if len(relations) == 0 {
+		return nil
+	}
+	digests := map[string]bool{}
+	for _, relation := range relations {
+		digests[strings.ToLower(strings.TrimSpace(relation.SupplementalAdvisoryDigest))] = true
+	}
+	return digests
+}
+
+// relationPrimaryAdvisoryDigest returns the one primary digest explicitly
+// named by a reviewed supplemental-advisory relation. The second result is
+// true whenever any relation designates a primary record, even when the
+// designations disagree (the empty digest is then returned so selection
+// fails closed).
+func (in InvestigationInputs) relationPrimaryAdvisoryDigest() (string, bool) {
+	var digests []string
+	add := func(relations []SupplementalAdvisoryRelation) {
+		for _, relation := range relations {
+			digest := strings.ToLower(strings.TrimSpace(relation.PrimaryAdvisoryDigest))
+			if digest == "" {
+				continue
+			}
+			digests = append(digests, digest)
+		}
+	}
+	add(in.SupplementalAdvisoryRelations)
+	if in.RequirementBinding != nil {
+		add(in.RequirementBinding.SupplementalAdvisoryRelations)
+	}
+	if len(digests) == 0 {
+		return "", false
+	}
+	for _, digest := range digests {
+		if digest != digests[0] {
+			return "", true
+		}
+	}
+	return digests[0], true
+}
+
+// PrimaryCapturedRecord resolves the one primary advisory record. When a
+// reviewed supplemental relation exists, the primary digest is explicit and
+// the record is selected by that digest alone; a supplemental record can
+// never become the primary identity. Historical inputs without a relation
+// keep their deterministic id-based selection.
+func (in InvestigationInputs) PrimaryCapturedRecord(ids []string) (CapturedRecord, bool) {
+	return in.primaryCapturedRecord(ids, nil)
+}
+
+func (in InvestigationInputs) primaryCapturedRecord(findingIDs, advisoryIDs []string) (CapturedRecord, bool) {
+	if advisoryIDs == nil {
+		advisoryIDs = []string{firstNonEmpty(findingIDs...)}
+	}
+	if digest, explicit := in.relationPrimaryAdvisoryDigest(); explicit {
+		if digest == "" {
+			return CapturedRecord{}, false
+		}
+		var found []CapturedRecord
+		for _, record := range in.Records {
+			if !strings.EqualFold(strings.TrimSpace(record.SHA256), digest) {
+				continue
+			}
+			found = append(found, record)
+		}
+		if len(found) != 1 {
+			return CapturedRecord{}, false
+		}
+		if len(found[0].Raw) > 0 && hashBytes(found[0].Raw) != digest {
+			return CapturedRecord{}, false
+		}
+		return found[0], true
+	}
+	if rec, ok := in.CapturedAdvisoryForIDs(findingIDs); ok && len(rec.Raw) > 0 {
+		return rec, true
+	}
+	for _, id := range advisoryIDs {
+		if rec, ok := in.FindRecord(id); ok && len(rec.Raw) > 0 &&
+			!in.supplementalAdvisoryDigests()[strings.ToLower(strings.TrimSpace(rec.SHA256))] {
+			return rec, true
+		}
+	}
+	for _, rec := range in.Records {
+		if len(rec.Raw) > 0 {
+			return rec, true
+		}
+	}
+	// A prepared metadata-only set with exactly one record still names the
+	// primary identity; the caller may resolve its bytes from the recorded
+	// path before use. Multiple candidates remain ambiguous.
+	if len(in.Records) == 1 {
+		return in.Records[0], true
+	}
+	return CapturedRecord{}, false
+}
+
+func (in InvestigationInputs) capturedAdvisoryCandidates(ids []string) []CapturedRecord {
+	requested := dedupeStrings(ids)
+	supplemental := in.supplementalAdvisoryDigests()
+	var matches []CapturedRecord
+	for i := range in.Records {
+		rec := in.Records[i]
+		if len(rec.Raw) == 0 || !strings.EqualFold(hashBytes(rec.Raw), strings.TrimSpace(rec.SHA256)) {
+			continue
+		}
+		if supplemental[strings.ToLower(strings.TrimSpace(rec.SHA256))] {
+			continue
+		}
+		v, err := vulnerability.ParseAdvisoryDoc(rec.Raw)
+		if err != nil || strings.TrimSpace(v.ID) == "" {
+			continue
+		}
+		if !advisoryIdentityMatches(requested, v) {
+			continue
+		}
+		matches = append(matches, rec)
+	}
+	return matches
+}
+
+// AdoptPreparedAdvisory binds a prepared compatibility run to the real
+// captured advisory bytes and metadata. It never substitutes the finding
+// JSON hash for the advisory digest. A missing or duplicate match leaves the
+// caller's finding-record fallback untouched.
+func AdoptPreparedAdvisory(res *Stage0Result, inputs InvestigationInputs) (bool, error) {
+	if res == nil {
+		return false, errors.New("prepared advisory: nil stage0 result")
+	}
+	ids := res.Input.Finding.Vulnerability.IDs
+	var rec CapturedRecord
+	if _, explicit := inputs.relationPrimaryAdvisoryDigest(); explicit {
+		selected, ok := inputs.primaryCapturedRecord(ids, nil)
+		if !ok || len(selected.Raw) == 0 {
+			return false, errors.New("the explicit primary advisory record is unavailable; the reviewed relation cannot be adopted")
+		}
+		rec = selected
+	} else {
+		matches := inputs.capturedAdvisoryCandidates(ids)
+		if len(matches) > 1 {
+			return false, fmt.Errorf("multiple captured advisory records claim the requested finding ids; identity is ambiguous")
+		}
+		if len(matches) == 0 {
+			return false, nil
+		}
+		rec = matches[0]
+	}
+	v, err := vulnerability.ParseAdvisoryDoc(rec.Raw)
+	if err != nil {
+		return false, fmt.Errorf("prepared advisory: %w", err)
+	}
+	if !advisoryDocumentMatchesIDs(v, ids) {
+		return false, errors.New("the selected primary advisory does not name the requested finding ids")
+	}
+	res.Advisory = vulnerability.FrozenAdvisory{
+		SchemaVersion: vulnerability.FrozenAdvisorySchemaVersion,
+		ID:            rec.RecordID,
+		ResolvedID:    v.ID,
+		SHA256:        rec.SHA256,
+		Size:          int64(len(rec.Raw)),
+		Partial:       rec.Partial,
+	}
+	res.Resolution = &AdvisoryResolution{
+		Vulnerability: v,
+		Projection:    AdvisoryProjectionFromVulnerability(*v),
+		Record:        res.Advisory,
+		Partial:       rec.Partial,
+	}
+	return true, nil
+}
+
+// advisoryDocumentMatchesIDs verifies that the selected primary document
+// actually names one of the requested finding identities. A digest-bound
+// supplemental record must never smuggle a different advisory into the
+// primary slot.
+func advisoryDocumentMatchesIDs(v *domain.Vulnerability, ids []string) bool {
+	if v == nil {
+		return false
+	}
+	known := map[string]bool{canonicalVulnID(v.ID): true}
+	for _, alias := range v.Aliases {
+		known[canonicalVulnID(alias)] = true
+	}
+	for _, id := range ids {
+		if known[canonicalVulnID(id)] {
+			return true
+		}
+	}
+	return false
+}
+
 // FindRecord resolves a record by its canonical id or one of its explicit
-// aliases. Aliases never resolve to a different captured record.
+// aliases. Aliases never resolve to a different primary record; when a
+// primary and a reviewed supplemental document share an alias, the primary
+// record wins and the supplemental is returned only if no primary matches.
 func (in InvestigationInputs) FindRecord(id string) (CapturedRecord, bool) {
 	want := canonicalVulnID(id)
 	if want == "" {
 		return CapturedRecord{}, false
 	}
-	for _, r := range in.Records {
-		if r.RecordID == want {
-			return r, true
-		}
-		for _, a := range r.Aliases {
-			if a == want {
-				return r, true
+	supplemental := in.supplementalAdvisoryDigests()
+	var supplementalMatch *CapturedRecord
+	for i := range in.Records {
+		record := &in.Records[i]
+		matched := record.RecordID == want
+		if !matched {
+			for _, alias := range record.Aliases {
+				if alias == want {
+					matched = true
+					break
+				}
 			}
 		}
+		if !matched {
+			continue
+		}
+		if !supplemental[strings.ToLower(strings.TrimSpace(record.SHA256))] {
+			return *record, true
+		}
+		if supplementalMatch == nil {
+			supplementalMatch = record
+		}
+	}
+	if supplementalMatch != nil {
+		return *supplementalMatch, true
 	}
 	return CapturedRecord{}, false
 }
@@ -199,6 +618,88 @@ func (in InvestigationInputs) FindFix(recordID, locator string) (CapturedFix, bo
 		}
 	}
 	return CapturedFix{}, false
+}
+
+// CapturedMaterialsForRecord resolves the one captured record whose complete
+// bytes hash to digest, plus every complete captured fix that record owns.
+// The record digest (not an id or alias) selects the bytes, so a foreign or
+// ambiguous record can never stand in for the pinned advisory. A captured fix
+// whose declared digest/size no longer matches its bytes is an integrity
+// failure, never silently omitted.
+func (in InvestigationInputs) CapturedMaterialsForRecord(digest string) (CapturedRecord, []CapturedFix, error) {
+	want, err := normalizedRecordDigest(digest)
+	if err != nil {
+		return CapturedRecord{}, nil, fmt.Errorf("captured materials: %w", err)
+	}
+	var records []CapturedRecord
+	for _, record := range in.Records {
+		candidate, err := normalizedRecordDigest(record.SHA256)
+		if err == nil && candidate == want {
+			records = append(records, record)
+		}
+	}
+	switch len(records) {
+	case 0:
+		return CapturedRecord{}, nil, fmt.Errorf("captured materials: no captured record matches digest %s", want)
+	case 1:
+	default:
+		return CapturedRecord{}, nil, fmt.Errorf("captured materials: %d captured records share digest %s; identity is ambiguous", len(records), want)
+	}
+	record := records[0]
+	if record.Partial {
+		return CapturedRecord{}, nil, fmt.Errorf("captured materials: record %q is partial; a mandatory mechanism needs the complete advisory", record.RecordID)
+	}
+	if len(record.Raw) == 0 {
+		return CapturedRecord{}, nil, fmt.Errorf("captured materials: record %q has no complete bytes", record.RecordID)
+	}
+	if got := hashBytes(record.Raw); got != want {
+		return CapturedRecord{}, nil, fmt.Errorf("captured materials: record %q bytes hash to %s, not the pinned digest %s", record.RecordID, got, want)
+	}
+	if record.Size > 0 && int64(len(record.Raw)) != record.Size {
+		return CapturedRecord{}, nil, fmt.Errorf("captured materials: record %q size %d does not match the declared size %d", record.RecordID, len(record.Raw), record.Size)
+	}
+	var fixes []CapturedFix
+	seenLocators := map[string]bool{}
+	for _, fix := range in.Fixes {
+		fixOwner, err := normalizedRecordDigest(fix.RecordSHA256)
+		if err != nil || fixOwner != want ||
+			canonicalVulnID(fix.RecordID) != canonicalVulnID(record.RecordID) {
+			continue
+		}
+		if fix.Outcome != CapturedFixCaptured {
+			// Missing/unavailable outcomes carry no bytes and can never
+			// ground a mechanism statement.
+			continue
+		}
+		if len(fix.Raw) == 0 {
+			return CapturedRecord{}, nil, fmt.Errorf("captured materials: captured fix %q has no complete bytes", fix.Locator)
+		}
+		fixDigest, err := normalizedRecordDigest(fix.SHA256)
+		if err != nil {
+			return CapturedRecord{}, nil, fmt.Errorf("captured materials: fix %q digest: %w", fix.Locator, err)
+		}
+		if got := hashBytes(fix.Raw); got != fixDigest {
+			return CapturedRecord{}, nil, fmt.Errorf("captured materials: fix %q bytes hash to %s, not the declared digest %s", fix.Locator, got, fix.SHA256)
+		}
+		if fix.Size > 0 && int64(len(fix.Raw)) != fix.Size {
+			return CapturedRecord{}, nil, fmt.Errorf("captured materials: fix %q size %d does not match the declared size %d", fix.Locator, len(fix.Raw), fix.Size)
+		}
+		if seenLocators[fix.Locator] {
+			return CapturedRecord{}, nil, fmt.Errorf("captured materials: fix locator %q is declared more than once for record %q", fix.Locator, record.RecordID)
+		}
+		seenLocators[fix.Locator] = true
+		fixes = append(fixes, fix)
+	}
+	return record, fixes, nil
+}
+
+// normalizedRecordDigest accepts the bare lowercase-hex record digest used by
+// captured materials and the canonical sha256:<hex> spelling used by domain
+// records, and returns the bare hex form.
+func normalizedRecordDigest(raw string) (string, error) {
+	value := strings.ToLower(strings.TrimSpace(raw))
+	value = strings.TrimPrefix(value, "sha256:")
+	return normalizedDigest(value)
 }
 
 // ResolveMaterial resolves one material_id to its metadata and complete
@@ -247,23 +748,48 @@ func (in InvestigationInputs) ResolveMaterial(materialID string) (CapturedMateri
 	return CapturedMaterial{}, nil, false
 }
 
-func (in InvestigationInputs) fixOwnerDigest(recordID string) string {
-	if rec, ok := in.FindRecord(recordID); ok {
-		return rec.SHA256
+// findFixByOwner resolves one captured fix by the exact declared owner
+// identity: owning record id, owning record digest and locator. It never
+// consults record aliases, so an alias shared with another advisory cannot
+// swap the bytes behind an exact fix material id.
+func (in InvestigationInputs) findFixByOwner(recordID, recordSHA256, locator string) (CapturedFix, bool) {
+	owner := canonicalVulnID(recordID)
+	digest := strings.ToLower(strings.TrimSpace(recordSHA256))
+	for _, f := range in.Fixes {
+		if canonicalVulnID(f.RecordID) != owner ||
+			!strings.EqualFold(strings.TrimSpace(f.RecordSHA256), digest) ||
+			f.Locator != locator {
+			continue
+		}
+		return f, true
 	}
-	return ""
+	return CapturedFix{}, false
 }
 
 func (in InvestigationInputs) rawForMaterial(m CapturedMaterial) []byte {
 	switch m.Kind {
 	case CapturedMaterialRecord:
-		if rec, ok := in.FindRecord(m.RecordID); ok {
-			return rec.Raw
+		// An exact material id already selected one recorded owner. Resolve
+		// by owner id and digest, not by alias: a primary and a supplemental
+		// advisory may share an alias, and alias preference must never swap
+		// the bytes behind an exact material id.
+		for _, rec := range in.Records {
+			if rec.RecordID == m.RecordID && strings.EqualFold(strings.TrimSpace(rec.SHA256), strings.TrimSpace(m.SHA256)) {
+				if len(rec.Raw) > 0 && hashBytes(rec.Raw) != rec.SHA256 {
+					return nil
+				}
+				return rec.Raw
+			}
 		}
 	case CapturedMaterialFix:
-		if f, ok := in.FindFix(m.RecordID, m.Locator); ok {
-			return f.Raw
+		f, ok := in.findFixByOwner(m.RecordID, m.RecordSHA256, m.Locator)
+		if !ok || f.Outcome != CapturedFixCaptured || len(f.Raw) == 0 {
+			return nil
 		}
+		if hashBytes(f.Raw) != strings.ToLower(strings.TrimSpace(f.SHA256)) {
+			return nil
+		}
+		return f.Raw
 	}
 	return nil
 }
@@ -272,9 +798,23 @@ func (in InvestigationInputs) rawForMaterial(m CapturedMaterial) []byte {
 // investigation-inputs.json. Raw bytes never enter the projection.
 func (in InvestigationInputs) Projection() InvestigationProjection {
 	proj := InvestigationProjection{
-		SchemaVersion: InvestigationInputsSchemaVersion,
-		Build:         append(json.RawMessage(nil), in.Build...),
-		BuildTarget:   cloneBuildTarget(in.BuildTarget),
+		SchemaVersion:                 InvestigationInputsSchemaVersion,
+		AffectedSymbols:               cloneAffectedSymbols(in.AffectedSymbols),
+		Build:                         append(json.RawMessage(nil), in.Build...),
+		BuildTarget:                   cloneBuildTarget(in.BuildTarget),
+		ReleaseScope:                  cloneReleasePackageScope(in.ReleaseScope),
+		ReleaseScopeBinding:           cloneReleasePackageScopeBinding(in.ReleaseScopeBinding),
+		Profile:                       cloneTriageProfile(in.Profile),
+		Requirements:                  clonePrerequisiteRequirements(in.Requirements),
+		RequirementBinding:            cloneRequirementBinding(in.RequirementBinding),
+		SupplementalAdvisoryRelations: cloneSupplementalAdvisoryRelations(in.SupplementalAdvisoryRelations),
+	}
+	if in.LauncherAuthority != nil {
+		proj.LauncherAuthority = &CapturedLauncherAuthorityProjection{
+			SHA256:      in.LauncherAuthority.SHA256,
+			Size:        in.LauncherAuthority.Size,
+			ArchivePath: investigationArchivePath(in.LauncherAuthority.SHA256),
+		}
 	}
 	for _, m := range in.Materials() {
 		if m.Kind == CapturedMaterialRecord {
@@ -286,7 +826,7 @@ func (in InvestigationInputs) Projection() InvestigationProjection {
 			continue
 		}
 		proj.Fixes = append(proj.Fixes, CapturedFixProjection{
-			RecordID: m.RecordID, RecordSHA256: in.fixOwnerDigest(m.RecordID), Locator: m.Locator, Outcome: m.Outcome,
+			RecordID: m.RecordID, RecordSHA256: m.RecordSHA256, Locator: m.Locator, Outcome: m.Outcome,
 			SHA256: m.SHA256, Size: m.Size, Source: m.Source, ArchivePath: m.ArchivePath,
 		})
 	}
@@ -299,10 +839,38 @@ type InvestigationProjection struct {
 	SchemaVersion string                     `json:"schema_version"`
 	Records       []CapturedRecordProjection `json:"records,omitempty"`
 	Fixes         []CapturedFixProjection    `json:"fixes,omitempty"`
-	Build         json.RawMessage            `json:"build,omitempty"`
+	// AffectedSymbols is the frozen subject list carried unchanged from the
+	// supplied investigation inputs. Replay validates and reuses it; it is
+	// never re-derived from a live advisory or repository.
+	AffectedSymbols []AffectedSymbol `json:"affected_symbols,omitempty"`
+	Build           json.RawMessage  `json:"build,omitempty"`
 	// BuildTarget is the resolved product build the run used; replay
 	// re-derives it from Build/finding inputs and fails closed on drift.
 	BuildTarget *domain.ProductTarget `json:"build_target,omitempty"`
+	// ReleaseScope is the frozen release recipe selection; replay requires
+	// the same scope and never reconstructs one from a live recipe file.
+	ReleaseScope *affected.ReleasePackageScope `json:"release_scope,omitempty"`
+	// ReleaseScopeBinding is the independently pinned scope identity. Replay
+	// uses it after checking its build against stage0.json; a measurement's
+	// own binding is never trusted as the independent pin.
+	ReleaseScopeBinding *affected.ReleasePackageScopeBinding `json:"release_scope_binding,omitempty"`
+	// Profile is the explicit selected profile identity/digest. Replay
+	// requires the same digest and never infers a profile.
+	Profile *TriageProfile `json:"profile,omitempty"`
+	// Requirements are the digest-bound planner descriptions supplied with
+	// the prepared inputs. On new runs they equal RequirementBinding.
+	Requirements []PrerequisiteRequirement `json:"requirements,omitempty"`
+	// RequirementBinding is the versioned derivation persisted even when the
+	// canonical requirement list is empty.
+	RequirementBinding *PrerequisiteRequirementBinding `json:"requirement_binding,omitempty"`
+	// SupplementalAdvisoryRelations are the reviewed cross-document
+	// locators carried beside the binding. Serialized metadata alone never
+	// grants authority; the archived record bytes are rehashed on load.
+	SupplementalAdvisoryRelations []SupplementalAdvisoryRelation `json:"supplemental_advisory_relations,omitempty"`
+	// LauncherAuthority carries only the complete blob's digest, size and
+	// digest-addressed archive path. Replay verifies and restores the exact
+	// bytes instead of trusting any parsed field here.
+	LauncherAuthority *CapturedLauncherAuthorityProjection `json:"launcher_authority,omitempty"`
 }
 
 type CapturedRecordProjection struct {
@@ -326,10 +894,13 @@ type CapturedFixProjection struct {
 	ArchivePath  string             `json:"archive_path,omitempty"`
 }
 
-// Empty reports whether the projection carries no captured material, build
-// input or resolved build target.
+// Empty reports whether the projection carries no captured material, frozen
+// subject list, build input or resolved build target.
 func (p InvestigationProjection) Empty() bool {
-	return len(p.Records) == 0 && len(p.Fixes) == 0 && len(p.Build) == 0 && p.BuildTarget == nil
+	return len(p.Records) == 0 && len(p.Fixes) == 0 && len(p.AffectedSymbols) == 0 && len(p.Build) == 0 &&
+		p.BuildTarget == nil && p.ReleaseScope == nil && p.ReleaseScopeBinding == nil && p.Profile == nil &&
+		len(p.Requirements) == 0 && p.RequirementBinding == nil &&
+		len(p.SupplementalAdvisoryRelations) == 0 && p.LauncherAuthority == nil
 }
 
 // Inputs rebuilds the metadata-only captured set from a persisted
@@ -340,8 +911,21 @@ func (p InvestigationProjection) Inputs() (InvestigationInputs, error) {
 		return InvestigationInputs{}, fmt.Errorf("investigation inputs projection schema %q is not %s", p.SchemaVersion, InvestigationInputsSchemaVersion)
 	}
 	in := InvestigationInputs{
-		Build:       append(json.RawMessage(nil), p.Build...),
-		BuildTarget: cloneBuildTarget(p.BuildTarget),
+		AffectedSymbols:               cloneAffectedSymbols(p.AffectedSymbols),
+		Build:                         append(json.RawMessage(nil), p.Build...),
+		BuildTarget:                   cloneBuildTarget(p.BuildTarget),
+		ReleaseScope:                  cloneReleasePackageScope(p.ReleaseScope),
+		ReleaseScopeBinding:           cloneReleasePackageScopeBinding(p.ReleaseScopeBinding),
+		Profile:                       cloneTriageProfile(p.Profile),
+		Requirements:                  clonePrerequisiteRequirements(p.Requirements),
+		RequirementBinding:            cloneRequirementBinding(p.RequirementBinding),
+		SupplementalAdvisoryRelations: cloneSupplementalAdvisoryRelations(p.SupplementalAdvisoryRelations),
+	}
+	if p.LauncherAuthority != nil {
+		in.LauncherAuthority = &CapturedLauncherAuthority{
+			SHA256: p.LauncherAuthority.SHA256,
+			Size:   p.LauncherAuthority.Size,
+		}
 	}
 	for _, r := range p.Records {
 		in.Records = append(in.Records, CapturedRecord{
@@ -355,6 +939,12 @@ func (p InvestigationProjection) Inputs() (InvestigationInputs, error) {
 			SHA256: f.SHA256, Size: f.Size, Source: f.Source,
 		})
 	}
+	if in.RequirementBinding != nil && len(in.Requirements) == 0 {
+		in.Requirements = clonePrerequisiteRequirements(in.RequirementBinding.Requirements)
+	}
+	if in.RequirementBinding != nil && len(in.SupplementalAdvisoryRelations) == 0 {
+		in.SupplementalAdvisoryRelations = cloneSupplementalAdvisoryRelations(in.RequirementBinding.SupplementalAdvisoryRelations)
+	}
 	if err := in.Validate(); err != nil {
 		return InvestigationInputs{}, err
 	}
@@ -367,6 +957,89 @@ func (p InvestigationProjection) Inputs() (InvestigationInputs, error) {
 // metadata-only set (rebuilt from a persisted projection) validates the same
 // identity/ownership rules; it never invents bytes.
 func (in InvestigationInputs) Validate() error {
+	if err := validateAffectedSymbols(in.AffectedSymbols); err != nil {
+		return fmt.Errorf("investigation inputs: %w", err)
+	}
+	if in.Profile != nil {
+		if err := in.Profile.Validate(); err != nil {
+			return fmt.Errorf("investigation inputs: profile: %w", err)
+		}
+	}
+	if in.RequirementBinding != nil {
+		if err := ValidatePrerequisiteRequirementBinding(*in.RequirementBinding); err != nil {
+			return fmt.Errorf("investigation inputs: requirement binding: %w", err)
+		}
+		if in.Profile != nil && profileDigestOf(in.Profile) != in.RequirementBinding.ProfileDigest {
+			return fmt.Errorf("investigation inputs: profile digest %s does not match the requirement binding %s", profileDigestOf(in.Profile), in.RequirementBinding.ProfileDigest)
+		}
+		if len(in.Requirements) > 0 && CanonicalPrerequisiteRequirementsHash(in.Requirements) != in.RequirementBinding.RequirementsHash {
+			return fmt.Errorf("investigation inputs: requirements do not match the requirement binding")
+		}
+		if len(in.SupplementalAdvisoryRelations) > 0 &&
+			hashCanonical(canonicalSupplementalAdvisoryRelations(in.SupplementalAdvisoryRelations)) !=
+				hashCanonical(canonicalSupplementalAdvisoryRelations(in.RequirementBinding.SupplementalAdvisoryRelations)) {
+			return fmt.Errorf("investigation inputs: supplemental advisory relations do not match the requirement binding")
+		}
+	}
+	relations := in.SupplementalAdvisoryRelations
+	if len(relations) == 0 && in.RequirementBinding != nil {
+		relations = in.RequirementBinding.SupplementalAdvisoryRelations
+	}
+	if len(relations) > 0 {
+		if err := validateSupplementalRelationRoles(relations); err != nil {
+			return fmt.Errorf("investigation inputs: supplemental advisory relation: %w", err)
+		}
+		digests := map[string]bool{}
+		for _, record := range in.Records {
+			digests[strings.ToLower(strings.TrimSpace(record.SHA256))] = true
+		}
+		seen := map[string]bool{}
+		for i, relation := range relations {
+			if err := relation.validate(); err != nil {
+				return fmt.Errorf("investigation inputs: supplemental advisory relation %d: %w", i, err)
+			}
+			if in.RequirementBinding != nil &&
+				!strings.EqualFold(relation.PrimaryAdvisoryDigest, in.RequirementBinding.PrimaryAdvisoryDigest) {
+				return fmt.Errorf("investigation inputs: supplemental advisory relation %d is bound to a different primary advisory", i)
+			}
+			supplementalDigest, err := normalizedDigest(relation.SupplementalAdvisoryDigest)
+			if err != nil {
+				return fmt.Errorf("investigation inputs: supplemental advisory relation %d: %w", i, err)
+			}
+			if !digests[supplementalDigest] {
+				return fmt.Errorf("investigation inputs: supplemental advisory relation %d supplemental digest is not in the captured record set", i)
+			}
+			if seen[relation.canonicalKey()] {
+				return fmt.Errorf("investigation inputs: supplemental advisory relation %d is ambiguous: an identical relation is declared more than once", i)
+			}
+			seen[relation.canonicalKey()] = true
+		}
+	}
+	for _, requirement := range in.Requirements {
+		if !requirement.Kind.Valid() {
+			return fmt.Errorf("investigation inputs: invalid prerequisite requirement kind %q", requirement.Kind)
+		}
+		if requirement.effectiveSubject() == "" {
+			return fmt.Errorf("investigation inputs: prerequisite requirement %q has no subject", requirement.Kind)
+		}
+		if requirement.Descriptor != nil {
+			if err := requirement.Descriptor.Validate(); err != nil {
+				return fmt.Errorf("investigation inputs: prerequisite requirement descriptor: %w", err)
+			}
+		}
+		if requirement.AdvisoryDigest != "" && len(in.Records) > 0 {
+			matched := false
+			for _, rec := range in.Records {
+				if rec.SHA256 == requirement.AdvisoryDigest {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return fmt.Errorf("investigation inputs: prerequisite requirement is bound to an advisory digest not present in the captured record set")
+			}
+		}
+	}
 	if len(in.Build) > 0 {
 		trimmed := bytes.TrimSpace(in.Build)
 		if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
@@ -381,8 +1054,35 @@ func (in InvestigationInputs) Validate() error {
 			return fmt.Errorf("investigation inputs: build target source %q is analysis context, not a product build", in.BuildTarget.Source)
 		}
 	}
+	if in.ReleaseScope != nil {
+		if err := in.ReleaseScope.Validate(); err != nil {
+			return fmt.Errorf("investigation inputs: release scope: %w", err)
+		}
+		if in.BuildTarget != nil {
+			target := in.ReleaseScope.Target
+			if target.GOOS != in.BuildTarget.GOOS || target.GOARCH != in.BuildTarget.GOARCH ||
+				target.CGOEnabled != in.BuildTarget.CGOEnabled ||
+				!sameBuildTags(target.BuildTags, in.BuildTarget.BuildTags) {
+				return fmt.Errorf("investigation inputs: release scope target %s/%s cgo=%t tags=%v does not match the resolved build target %s/%s cgo=%t tags=%v",
+					target.GOOS, target.GOARCH, target.CGOEnabled, target.BuildTags,
+					in.BuildTarget.GOOS, in.BuildTarget.GOARCH, in.BuildTarget.CGOEnabled, in.BuildTarget.BuildTags)
+			}
+		}
+	}
+	if in.ReleaseScopeBinding != nil {
+		if in.ReleaseScope == nil {
+			return errors.New("investigation inputs: release scope binding is present without a release scope")
+		}
+		if err := in.ReleaseScopeBinding.Validate(); err != nil {
+			return fmt.Errorf("investigation inputs: release scope binding: %w", err)
+		}
+		if hashCanonical(in.ReleaseScopeBinding.Scope) != hashCanonical(*in.ReleaseScope) {
+			return errors.New("investigation inputs: release scope binding does not describe the pinned release scope")
+		}
+	}
 	identity := map[string]CapturedRecord{}
 	byID := map[string]CapturedRecord{}
+	supplementalRecords := in.supplementalAdvisoryDigests()
 	for i, rec := range in.Records {
 		id := canonicalVulnID(rec.RecordID)
 		if err := validateCapturedIdentity("record_id", id); err != nil {
@@ -417,6 +1117,15 @@ func (in InvestigationInputs) Validate() error {
 		}
 		for _, identityID := range append([]string{id}, norm.Aliases...) {
 			if prior, ok := identity[identityID]; ok {
+				// A primary advisory and an explicitly designated
+				// supplemental document legitimately share aliases. Keep the
+				// primary identity mapping; two primaries still conflict.
+				if supplementalRecords[prior.SHA256] || supplementalRecords[norm.SHA256] {
+					if supplementalRecords[prior.SHA256] && !supplementalRecords[norm.SHA256] {
+						identity[identityID] = norm
+					}
+					continue
+				}
 				return fmt.Errorf("investigation inputs: duplicate identity %q is declared by records %q and %q (digests %s and %s)", identityID, prior.RecordID, norm.RecordID, prior.SHA256, norm.SHA256)
 			}
 			identity[identityID] = norm
@@ -478,6 +1187,9 @@ func (in InvestigationInputs) Validate() error {
 		}
 		fixIdentity[key] = true
 	}
+	if err := in.validateLauncherAuthority(); err != nil {
+		return fmt.Errorf("investigation inputs: %w", err)
+	}
 	return nil
 }
 
@@ -491,10 +1203,17 @@ func (in InvestigationInputs) WithRecord(rec CapturedRecord) (InvestigationInput
 		return in, err
 	}
 	out := InvestigationInputs{
-		Records:     append([]CapturedRecord(nil), in.Records...),
-		Fixes:       append([]CapturedFix(nil), in.Fixes...),
-		Build:       append(json.RawMessage(nil), in.Build...),
-		BuildTarget: cloneBuildTarget(in.BuildTarget),
+		Records:                       append([]CapturedRecord(nil), in.Records...),
+		Fixes:                         append([]CapturedFix(nil), in.Fixes...),
+		AffectedSymbols:               cloneAffectedSymbols(in.AffectedSymbols),
+		Build:                         append(json.RawMessage(nil), in.Build...),
+		BuildTarget:                   cloneBuildTarget(in.BuildTarget),
+		ReleaseScope:                  cloneReleasePackageScope(in.ReleaseScope),
+		ReleaseScopeBinding:           cloneReleasePackageScopeBinding(in.ReleaseScopeBinding),
+		Profile:                       cloneTriageProfile(in.Profile),
+		Requirements:                  clonePrerequisiteRequirements(in.Requirements),
+		SupplementalAdvisoryRelations: cloneSupplementalAdvisoryRelations(in.SupplementalAdvisoryRelations),
+		LauncherAuthority:             cloneCapturedLauncherAuthority(in.LauncherAuthority),
 	}
 	ids := append([]string{norm.RecordID}, norm.Aliases...)
 	for _, existing := range out.Records {
@@ -596,6 +1315,65 @@ func LoadInvestigationInputs(path string) (InvestigationInputs, error) {
 		return out, fmt.Errorf("investigation inputs: manifest schema %q is not %s", manifest.SchemaVersion, InvestigationInputsSchemaVersion)
 	}
 	out.Build = append(json.RawMessage(nil), manifest.Build...)
+	out.ReleaseScope = cloneReleasePackageScope(manifest.ReleaseScope)
+	out.ReleaseScopeBinding = cloneReleasePackageScopeBinding(manifest.ReleaseScopeBinding)
+	out.AffectedSymbols = cloneAffectedSymbols(manifest.AffectedSymbols)
+	out.Requirements = clonePrerequisiteRequirements(manifest.Requirements)
+	out.RequirementBinding = cloneRequirementBinding(manifest.RequirementBinding)
+	out.SupplementalAdvisoryRelations = cloneSupplementalAdvisoryRelations(manifest.SupplementalAdvisoryRelations)
+	if len(out.SupplementalAdvisoryRelations) == 0 && out.RequirementBinding != nil {
+		out.SupplementalAdvisoryRelations = cloneSupplementalAdvisoryRelations(out.RequirementBinding.SupplementalAdvisoryRelations)
+	}
+	if manifest.Profile != nil {
+		profile := *manifest.Profile
+		suppliedDigest := strings.TrimSpace(profile.SHA256)
+		profile = NewTriageProfile(profile)
+		if suppliedDigest != "" && suppliedDigest != profile.SHA256 {
+			return InvestigationInputs{}, fmt.Errorf("investigation inputs: profile %q digest %s does not match its recomputed identity %s", profile.ID, suppliedDigest, profile.SHA256)
+		}
+		if profile.Kind == TriageProfileDeployment && profile.Verified {
+			return InvestigationInputs{}, errors.New("investigation inputs: an operator-supplied profile cannot mark a deployment verified; deployment verification requires observed evidence")
+		}
+		out.Profile = &profile
+	}
+	// Derived requirements and a binding are code-owned. A manifest may
+	// round-trip an already prepared projection, but it may not hand in
+	// structured requirements as if derivation had produced them.
+	for i, requirement := range out.Requirements {
+		if requirement.Provenance == PrerequisiteRequirementStructured {
+			return InvestigationInputs{}, fmt.Errorf("investigation inputs: requirement %d declares structured provenance; structured requirements must be derived from the pinned advisory", i)
+		}
+		if requirement.Provenance == "" {
+			requirement.Provenance = PrerequisiteRequirementReviewed
+		}
+		if requirement.Descriptor == nil {
+			requirement.Descriptor = &ReviewedRequirementDescriptor{
+				Source: "investigation-inputs", Locator: "requirement:" + requirement.effectiveSubject(),
+			}
+		}
+		out.Requirements[i] = requirement
+	}
+	if manifest.LauncherAuthority != nil {
+		ref, err := resolveContainedFile(baseReal, manifest.LauncherAuthority.Path)
+		if err != nil {
+			return InvestigationInputs{}, fmt.Errorf("investigation inputs: launcher authority: %w", err)
+		}
+		raw, err := readFileCapped(ref, maxLauncherAuthorityBytes)
+		if err != nil {
+			return InvestigationInputs{}, fmt.Errorf("investigation inputs: launcher authority: %w", err)
+		}
+		sha, err := normalizedDigest(manifest.LauncherAuthority.SHA256)
+		if err != nil {
+			return InvestigationInputs{}, fmt.Errorf("investigation inputs: launcher authority: %w", err)
+		}
+		if got := hashBytes(raw); got != sha {
+			return InvestigationInputs{}, fmt.Errorf("investigation inputs: launcher authority: digest %s does not match declared %s", got, sha)
+		}
+		if manifest.LauncherAuthority.Size != nil && *manifest.LauncherAuthority.Size != int64(len(raw)) {
+			return InvestigationInputs{}, fmt.Errorf("investigation inputs: launcher authority: size %d does not match declared %d", len(raw), *manifest.LauncherAuthority.Size)
+		}
+		out.LauncherAuthority = &CapturedLauncherAuthority{SHA256: sha, Size: int64(len(raw)), Raw: raw}
+	}
 	for i, mr := range manifest.Records {
 		ref, err := resolveContainedFile(baseReal, mr.Path)
 		if err != nil {
@@ -675,10 +1453,38 @@ func LoadInvestigationInputs(path string) (InvestigationInputs, error) {
 }
 
 type investigationManifest struct {
-	SchemaVersion string                        `json:"schema_version"`
-	Records       []investigationManifestRecord `json:"records,omitempty"`
-	Fixes         []investigationManifestFix    `json:"fixes,omitempty"`
-	Build         json.RawMessage               `json:"build,omitempty"`
+	SchemaVersion   string                        `json:"schema_version"`
+	Records         []investigationManifestRecord `json:"records,omitempty"`
+	Fixes           []investigationManifestFix    `json:"fixes,omitempty"`
+	AffectedSymbols []AffectedSymbol              `json:"affected_symbols,omitempty"`
+	Build           json.RawMessage               `json:"build,omitempty"`
+	ReleaseScope    *affected.ReleasePackageScope `json:"release_scope,omitempty"`
+	// ReleaseScopeBinding is accepted only as the exact prepared identity of
+	// ReleaseScope; it is revalidated and never reconstructed here.
+	ReleaseScopeBinding *affected.ReleasePackageScopeBinding `json:"release_scope_binding,omitempty"`
+	// Profile is the one selected profile definition. Its digest is
+	// recomputed from the identity and pinned material and must match any
+	// supplied digest.
+	Profile *TriageProfile `json:"profile,omitempty"`
+	// Requirements are reviewed necessity descriptors, not derived
+	// structured requirements. Derivation remains code-owned.
+	Requirements []PrerequisiteRequirement `json:"requirements,omitempty"`
+	// RequirementBinding is accepted only for a strictly verified prepared
+	// projection round-trip; a manifest that supplies it must match the
+	// captured bytes, profile and requirement list.
+	RequirementBinding *PrerequisiteRequirementBinding `json:"requirement_binding,omitempty"`
+	// SupplementalAdvisoryRelations are reviewed cross-document locators
+	// resolved only against captured records by requirement derivation.
+	SupplementalAdvisoryRelations []SupplementalAdvisoryRelation `json:"supplemental_advisory_relations,omitempty"`
+	// LauncherAuthority is the optional exact reviewed authority blob. It
+	// resolves like every other contained material and is never source text.
+	LauncherAuthority *investigationManifestMaterialRef `json:"launcher_authority,omitempty"`
+}
+
+type investigationManifestMaterialRef struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+	Size   *int64 `json:"size,omitempty"`
 }
 
 type investigationManifestRecord struct {
@@ -941,6 +1747,12 @@ func writeInvestigationArtifacts(ctx context.Context, dir string, in Investigati
 	if err := verifyProjectionShape(proj); err != nil {
 		return err
 	}
+	if err := in.validateLauncherAuthority(); err != nil {
+		return fmt.Errorf("agenttriage: %w", err)
+	}
+	if in.LauncherAuthority != nil && len(in.LauncherAuthority.Raw) == 0 {
+		return errors.New("agenttriage: launcher authority has no captured bytes")
+	}
 	written := map[string]bool{}
 	writeBlob := func(sha string, raw []byte) error {
 		if written[sha] {
@@ -971,6 +1783,11 @@ func writeInvestigationArtifacts(ctx context.Context, dir string, in Investigati
 			return err
 		}
 	}
+	if in.LauncherAuthority != nil {
+		if err := writeBlob(in.LauncherAuthority.SHA256, in.LauncherAuthority.Raw); err != nil {
+			return err
+		}
+	}
 	if err := writeJSONAtomic(ctx, filepath.Join(dir, InvestigationInputsArtifactName), proj); err != nil {
 		return err
 	}
@@ -983,6 +1800,17 @@ func verifyProjectionShape(proj InvestigationProjection) error {
 	}
 	if _, err := proj.Inputs(); err != nil {
 		return fmt.Errorf("agenttriage: %w", err)
+	}
+	if proj.RequirementBinding != nil {
+		if err := ValidatePrerequisiteRequirementBinding(*proj.RequirementBinding); err != nil {
+			return fmt.Errorf("agenttriage: requirement binding: %w", err)
+		}
+		if proj.Profile != nil && profileDigestOf(proj.Profile) != proj.RequirementBinding.ProfileDigest {
+			return fmt.Errorf("agenttriage: requirement binding profile digest does not match the projection profile")
+		}
+		if len(proj.Requirements) > 0 && CanonicalPrerequisiteRequirementsHash(proj.Requirements) != proj.RequirementBinding.RequirementsHash {
+			return fmt.Errorf("agenttriage: requirements do not match the requirement binding")
+		}
 	}
 	for _, r := range proj.Records {
 		want := investigationArchivePath(r.SHA256)
@@ -1001,6 +1829,18 @@ func verifyProjectionShape(proj InvestigationProjection) error {
 			if f.ArchivePath != "" || f.SHA256 != "" {
 				return fmt.Errorf("agenttriage: fix %q with outcome %s must not carry an archive path or digest", f.Locator, f.Outcome)
 			}
+		}
+	}
+	if proj.LauncherAuthority != nil {
+		sha, err := normalizedDigest(proj.LauncherAuthority.SHA256)
+		if err != nil {
+			return fmt.Errorf("agenttriage: launcher authority: %w", err)
+		}
+		if proj.LauncherAuthority.Size <= 0 || proj.LauncherAuthority.Size > maxLauncherAuthorityBytes {
+			return fmt.Errorf("agenttriage: launcher authority size %d is outside the 1..%d byte bound", proj.LauncherAuthority.Size, maxLauncherAuthorityBytes)
+		}
+		if want := investigationArchivePath(sha); proj.LauncherAuthority.ArchivePath != want {
+			return fmt.Errorf("agenttriage: launcher authority archive path %q is not the digest-addressed %q", proj.LauncherAuthority.ArchivePath, want)
 		}
 	}
 	return nil
@@ -1039,25 +1879,132 @@ func ReadInvestigationProjection(dir string) (*InvestigationProjection, error) {
 			return nil, err
 		}
 	}
+	if proj.LauncherAuthority != nil {
+		raw, err := readVerifiedArchivedBlob(dir, proj.LauncherAuthority.ArchivePath,
+			proj.LauncherAuthority.SHA256, proj.LauncherAuthority.Size, maxLauncherAuthorityBytes,
+			"launcher authority", LauncherAuthoritySchema)
+		if err != nil {
+			return nil, err
+		}
+		in, err := proj.Inputs()
+		if err != nil {
+			return nil, err
+		}
+		in.LauncherAuthority.Raw = raw
+		if err := in.Validate(); err != nil {
+			return nil, fmt.Errorf("agenttriage: launcher authority: %w", err)
+		}
+	}
+	if proj.RequirementBinding != nil {
+		for i := range proj.RequirementBinding.SupplementalAdvisoryRelations {
+			relation := &proj.RequirementBinding.SupplementalAdvisoryRelations[i]
+			var record *CapturedRecordProjection
+			for j := range proj.Records {
+				if strings.EqualFold(strings.TrimSpace(proj.Records[j].SHA256), relation.SupplementalAdvisoryDigest) {
+					record = &proj.Records[j]
+					break
+				}
+			}
+			if record == nil {
+				return nil, fmt.Errorf("agenttriage: supplemental advisory relation %d has no archived captured record for digest %s",
+					i, relation.SupplementalAdvisoryDigest)
+			}
+			raw, err := readVerifiedArchivedBlob(dir, record.ArchivePath, record.SHA256, record.Size,
+				maxInvestigationMaterialBytes, "record", record.RecordID)
+			if err != nil {
+				return nil, err
+			}
+			relation.Raw = raw
+			if err := relation.validate(); err != nil {
+				return nil, fmt.Errorf("agenttriage: supplemental advisory relation %d: %w", i, err)
+			}
+		}
+	}
 	return &proj, nil
 }
 
+// ReadInvestigationInputs loads a persisted projection and resolves every
+// digest-addressed archive blob back into Raw. It is the self-contained case
+// reader: no operator manifest or neighboring case is consulted.
+func ReadInvestigationInputs(dir string) (InvestigationInputs, error) {
+	proj, err := ReadInvestigationProjection(dir)
+	if err != nil {
+		return InvestigationInputs{}, err
+	}
+	if proj == nil {
+		return InvestigationInputs{}, nil
+	}
+	in, err := proj.Inputs()
+	if err != nil {
+		return InvestigationInputs{}, err
+	}
+	for i := range in.Records {
+		if strings.TrimSpace(in.Records[i].SHA256) == "" {
+			continue
+		}
+		data, err := readFileCapped(filepath.Join(dir, filepath.FromSlash(investigationArchivePath(in.Records[i].SHA256))), maxInvestigationMaterialBytes)
+		if err != nil {
+			return InvestigationInputs{}, fmt.Errorf("agenttriage: read archived record %q: %w", in.Records[i].RecordID, err)
+		}
+		if got := hashBytes(data); got != in.Records[i].SHA256 {
+			return InvestigationInputs{}, fmt.Errorf("agenttriage: archived record %q drifted: %s != %s", in.Records[i].RecordID, got, in.Records[i].SHA256)
+		}
+		in.Records[i].Raw = data
+	}
+	for i := range in.Fixes {
+		if in.Fixes[i].Outcome != CapturedFixCaptured {
+			continue
+		}
+		data, err := readFileCapped(filepath.Join(dir, filepath.FromSlash(investigationArchivePath(in.Fixes[i].SHA256))), maxInvestigationMaterialBytes)
+		if err != nil {
+			return InvestigationInputs{}, fmt.Errorf("agenttriage: read archived fix %q: %w", in.Fixes[i].Locator, err)
+		}
+		if got := hashBytes(data); got != in.Fixes[i].SHA256 {
+			return InvestigationInputs{}, fmt.Errorf("agenttriage: archived fix %q drifted: %s != %s", in.Fixes[i].Locator, got, in.Fixes[i].SHA256)
+		}
+		in.Fixes[i].Raw = data
+	}
+	if in.LauncherAuthority != nil {
+		data, err := readFileCapped(filepath.Join(dir, filepath.FromSlash(investigationArchivePath(in.LauncherAuthority.SHA256))), maxLauncherAuthorityBytes)
+		if err != nil {
+			return InvestigationInputs{}, fmt.Errorf("agenttriage: read archived launcher authority: %w", err)
+		}
+		if got := hashBytes(data); got != in.LauncherAuthority.SHA256 {
+			return InvestigationInputs{}, fmt.Errorf("agenttriage: archived launcher authority drifted: %s != %s", got, in.LauncherAuthority.SHA256)
+		}
+		in.LauncherAuthority.Raw = data
+	}
+	if err := in.Validate(); err != nil {
+		return InvestigationInputs{}, fmt.Errorf("agenttriage: %w", err)
+	}
+	return in, nil
+}
+
 func verifyArchivedBlob(dir, archivePath, sha string, size int64, kind, identity string) error {
+	_, err := readVerifiedArchivedBlob(dir, archivePath, sha, size, maxInvestigationMaterialBytes, kind, identity)
+	return err
+}
+
+// readVerifiedArchivedBlob resolves one digest-addressed blob inside the
+// material archive, verifies its recorded size and digest, and returns the
+// complete bytes. A caller-specific cap can be tighter than the general
+// material limit (the launcher authority is 64 KiB).
+func readVerifiedArchivedBlob(dir, archivePath, sha string, size, max int64, kind, identity string) ([]byte, error) {
 	rel := filepath.FromSlash(archivePath)
 	if filepath.IsAbs(rel) || strings.HasPrefix(rel, "..") || !pathContains(filepath.Join(dir, investigationArchiveDir), filepath.Join(dir, rel)) {
-		return fmt.Errorf("agenttriage: %s %q archive path %q escapes the material archive", kind, identity, archivePath)
+		return nil, fmt.Errorf("agenttriage: %s %q archive path %q escapes the material archive", kind, identity, archivePath)
 	}
-	data, err := readFileCapped(filepath.Join(dir, rel), maxInvestigationMaterialBytes)
+	data, err := readFileCapped(filepath.Join(dir, rel), max)
 	if err != nil {
-		return fmt.Errorf("agenttriage: %s %q archived material %s is missing or unreadable: %w", kind, identity, archivePath, err)
+		return nil, fmt.Errorf("agenttriage: %s %q archived material %s is missing or unreadable: %w", kind, identity, archivePath, err)
 	}
 	if size > 0 && int64(len(data)) != size {
-		return fmt.Errorf("agenttriage: %s %q archived material drifted: recorded size %d, now %d", kind, identity, size, len(data))
+		return nil, fmt.Errorf("agenttriage: %s %q archived material drifted: recorded size %d, now %d", kind, identity, size, len(data))
 	}
 	if got := hashBytes(data); got != sha {
-		return fmt.Errorf("agenttriage: %s %q archived material drifted: recorded sha256 %s, recomputed %s", kind, identity, sha, got)
+		return nil, fmt.Errorf("agenttriage: %s %q archived material drifted: recorded sha256 %s, recomputed %s", kind, identity, sha, got)
 	}
-	return nil
+	return data, nil
 }
 
 // CopyInvestigationArchive copies every digest-addressed material blob from
@@ -1104,4 +2051,126 @@ func investigationProjectionPtr(in InvestigationInputs) *InvestigationProjection
 	}
 	proj := in.Projection()
 	return &proj
+}
+
+// cloneReleasePackageScope copies a prepared release selection so a decoded
+// projection or a caller cannot mutate the pinned fixture state.
+// ReleasePackageScope is the adapter-local name for the canonical prepared
+// release-recipe selection.
+type ReleasePackageScope = affected.ReleasePackageScope
+
+func cloneReleasePackageScope(scope *ReleasePackageScope) *ReleasePackageScope {
+	if scope == nil {
+		return nil
+	}
+	out := *scope
+	out.Target.BuildTags = append([]string(nil), scope.Target.BuildTags...)
+	return &out
+}
+
+// cloneReleasePackageScopeBinding copies the independently pinned identity so
+// decoded projections and in-memory callers cannot mutate it.
+func cloneReleasePackageScopeBinding(binding *affected.ReleasePackageScopeBinding) *affected.ReleasePackageScopeBinding {
+	if binding == nil {
+		return nil
+	}
+	out := *binding
+	out.Scope.Target.BuildTags = append([]string(nil), binding.Scope.Target.BuildTags...)
+	out.Argv = append([]string(nil), binding.Argv...)
+	out.Build.BuildTags = append([]string(nil), binding.Build.BuildTags...)
+	out.Build.ReplaceDirectives = append([]domain.ReplaceDirective(nil), binding.Build.ReplaceDirectives...)
+	return &out
+}
+
+// EnsureInvestigationReleaseScopeBinding pins the literal release scope to
+// the independently measured Stage 0 build. It never invents a scope or a
+// build: an absent scope, an unmetered build or a derivation failure leaves
+// the binding absent (module membership then stays UNKNOWN). A prepared
+// binding that does not reproduce the measured scope is cleared and reported
+// as an input error rather than admitted.
+func EnsureInvestigationReleaseScopeBinding(s0 *Stage0Result) error {
+	if s0 == nil {
+		return errors.New("release scope binding: stage0 result is required")
+	}
+	inv := &s0.Investigation
+	if inv.ReleaseScope == nil {
+		if inv.ReleaseScopeBinding != nil {
+			inv.ReleaseScopeBinding = nil
+			return errors.New("release scope binding is present without a pinned release scope")
+		}
+		return nil
+	}
+	measured := s0.Materials.PackageBuild
+	if measured == nil || strings.TrimSpace(measured.Repository) == "" || strings.TrimSpace(s0.Snapshot.ContentHash) == "" ||
+		measured.ContentHash != s0.Snapshot.ContentHash {
+		if inv.ReleaseScopeBinding != nil {
+			inv.ReleaseScopeBinding = nil
+			return errors.New("prepared release scope binding has no independently measured build for this snapshot")
+		}
+		return nil
+	}
+	snapshot := productSnapshotFromMeasuredBuild(*measured, inv.ReleaseScope.Target)
+	binding, err := affected.BindReleasePackageScope(measured.Repository, snapshot, *inv.ReleaseScope)
+	if err != nil {
+		inv.ReleaseScopeBinding = nil
+		return fmt.Errorf("release scope binding: %w", err)
+	}
+	if hashCanonical(binding.Build) != hashCanonical(*measured) {
+		inv.ReleaseScopeBinding = nil
+		return errors.New("release scope binding does not carry the independently measured build")
+	}
+	if inv.ReleaseScopeBinding != nil {
+		if hashCanonical(*inv.ReleaseScopeBinding) != hashCanonical(binding) {
+			inv.ReleaseScopeBinding = nil
+			return errors.New("prepared release scope binding does not reproduce from the pinned scope and measured build")
+		}
+		return nil
+	}
+	inv.ReleaseScopeBinding = &binding
+	return nil
+}
+
+// productSnapshotFromMeasuredBuild reconstructs the build-selection snapshot
+// an independently measured identity describes. The target is the pinned
+// release target with the measured artifact digest, so EffectiveBuildContext
+// reproduces the measured identity instead of substituting a local host fact.
+func productSnapshotFromMeasuredBuild(build domain.BuildContext, target domain.ProductTarget) domain.ProductSnapshot {
+	target.BuildTags = append([]string(nil), target.BuildTags...)
+	target.ArtifactSHA256 = build.BinarySHA256
+	return domain.ProductSnapshot{
+		Repository:        build.Repository,
+		Commit:            build.Commit,
+		ExternalCommitSHA: build.ExternalCommitSHA,
+		ContentHash:       build.ContentHash,
+		GoVersion:         build.GoVersion,
+		GoModDirective:    build.GoModDirective,
+		GOOS:              build.GOOS,
+		GOARCH:            build.GOARCH,
+		BuildTags:         append([]string(nil), build.BuildTags...),
+		CGOEnabled:        build.CGOEnabled,
+		VendorMode:        build.VendorMode,
+		GoWorkFile:        build.GoWorkFile,
+		GoFlags:           build.GoFlags,
+		ReplaceDirectives: append([]domain.ReplaceDirective(nil), build.ReplaceDirectives...),
+		BinaryPath:        build.BinaryPath,
+		Target:            &target,
+	}
+}
+
+func cloneRequirementBinding(binding *PrerequisiteRequirementBinding) *PrerequisiteRequirementBinding {
+	if binding == nil {
+		return nil
+	}
+	cloned := *binding
+	cloned.RequestedTarget = cloneTriageTarget(binding.RequestedTarget)
+	cloned.Profile = cloneTriageProfile(binding.Profile)
+	cloned.Requirements = clonePrerequisiteRequirements(binding.Requirements)
+	cloned.SupplementalAdvisoryRelations = cloneSupplementalAdvisoryRelations(binding.SupplementalAdvisoryRelations)
+	cloned.Entries = append([]PrerequisiteEntryBinding(nil), binding.Entries...)
+	for i := range cloned.Entries {
+		cloned.Entries[i].RequirementIndexes = append([]int(nil), binding.Entries[i].RequirementIndexes...)
+		cloned.Entries[i].Residual = append([]PrerequisiteObligation(nil), binding.Entries[i].Residual...)
+	}
+	cloned.ResidualObligations = append([]PrerequisiteObligation(nil), binding.ResidualObligations...)
+	return &cloned
 }

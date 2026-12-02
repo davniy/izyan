@@ -746,6 +746,9 @@ func TestRefSelectionTransientExhausted(t *testing.T) {
 		fmt.Errorf("llm status 502: unavailable"),
 		fmt.Errorf("llm status 503: unavailable"),
 		fmt.Errorf("llm status 503: unavailable"),
+		fmt.Errorf("llm status 503: unavailable"),
+		fmt.Errorf("llm status 503: unavailable"),
+		fmt.Errorf("llm status 503: unavailable"),
 	}}
 	req := selectionRequest(dir, "1.4.0", cands, policy)
 	req.Sleep = noSleep

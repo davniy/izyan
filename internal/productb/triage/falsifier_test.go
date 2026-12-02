@@ -29,8 +29,8 @@ func verifierFixture(kind FalsifierKind, src MandatoryConditionSource) (Falsifie
 	payload, _ := json.Marshal(map[string]any{
 		"checked_subjects": subjects, "absent_subjects": subjects, "coverage_rule_version": evidencetools.CodeAbsenceCoverageRuleVersion,
 		"import_closure": map[string]any{
-			"inventory_raw":inventory.InventoryRaw, "inventory_reference":inventory.InventoryReference,
-			"inventory_build":inventory.InventoryBuild, "inventory_run":inventory.InventoryRun, "inventory_scope":inventory.InventoryScope,
+			"inventory_raw": inventory.InventoryRaw, "inventory_reference": inventory.InventoryReference,
+			"inventory_build": inventory.InventoryBuild, "inventory_run": inventory.InventoryRun, "inventory_scope": inventory.InventoryScope,
 			"complete": true, "hash": "closure-test-hash", "open_exceptions": []string{}, "closed_exceptions": []string{},
 			"scope_rule": evidencetools.CodeAbsenceScopeRule, "scope_complete": true, "scope_hash": "scope-test-hash", "shipping_roots": []string{"cmd/app"}, "package_states": map[string]string{"cmd/app": "LIVE"}, "scope_unknown": []string{}, "discarded_unreachable": []string{},
 			"dynamic_relevance_rule": evidencetools.CodeAbsenceDynamicRule, "dynamic_relevance_complete": true, "observed_dynamic_markers": []string{}, "ignored_dynamic_markers": []string{},
@@ -473,5 +473,27 @@ func TestFalsifierVerifierUsesCurrentStabilityAttempt(t *testing.T) {
 	in.Observations = []RecordedObservation{*o}
 	if p := runProof(t, in, s); p.Status != FalsifierVerified {
 		t.Fatalf("valid stability attempt rejected: %+v", p)
+	}
+}
+
+// TestCheckerMintedUnreachabilityProofReport: the constructor's proposal-less
+// certificate persists as an ordinary canonical report proof. It must pass the
+// report contract and never be handed back to the agent as a repairable
+// falsifier proposal.
+func TestCheckerMintedUnreachabilityProofReport(t *testing.T) {
+	binding, s0, obs := checkerProofArtifacts(t)
+	proof, ok := MintCheckerUnreachabilityProof(checkerProofInput(binding, s0, obs))
+	if !ok {
+		t.Fatal("valid checker-owned unreachability certificate was not minted")
+	}
+	report := NewFalsifierReport("rules-1", proof)
+	if violations := ValidateProofReport(report); len(violations) != 0 {
+		t.Fatalf("checker proof report is not canonical: %+v", violations)
+	}
+	if !CheckerMintedProof(report.Proofs[0]) {
+		t.Fatalf("reported proof is not checker-minted: %+v", report.Proofs[0])
+	}
+	if feedback := BuildFalsifierFeedback(&report, 1); len(feedback.Items) != 0 || feedback.Retryable() {
+		t.Fatalf("checker-owned proof entered model repair feedback: %+v", feedback)
 	}
 }

@@ -272,6 +272,11 @@ No model or benchmark arm is part of this work.
 
 ### P1 — e2e-качество
 
+Обычный `triage --input --decision-mode agent_auto` на Caddy, Headscale, Echo и
+Gitleaks исчерпывает дедлайн 600 с. На Echo отдельно проверено совпадение
+заявленной и измеренной сборок. Открытая проверка — повторный live-прогон
+на тех же входах с дефолтными лимитами и учётом результата каждой стадии.
+
 | # | Пункт | Зачем | Done-критерий |
 |---|-------|-------|----------------|
 | B26 | Явный контракт полноты sink set и доказательство nonpayload-входов (остаток) | `AffectedSymbols` остаётся `KNOWN_ONLY`; отсутствие найденного пути от ingress item не доказывает его нерелевантность при внешнем вводе | Константный ingress для `real-protojson-const` доказан и закрыт в NEPF через изоляцию константного payload и нулепараметрических методов парсера. Остаток: persisted advisory-scoped completeness artifact с vulnerability/module/version/mandatory-condition binding и evidence IDs для случаев с внешним/недоказанным вводом; регрессионные контрпримеры и live corpus false-safe=0 |
@@ -359,3 +364,262 @@ No model or benchmark arm is part of this work.
   `internal/goanalysis/provenance.go` — `exprIntValue`,
   `boundsDirection`. Расширять по одной форме: `len(x)`, `x != 0`,
   float. Тесты — `provenance_bound_test.go` образец.
+- **Rooted operation census (defensive v4 slice)**: `rooted_operation_census`
+  доступен только prepared acquisition-сессии с release scope и только
+  для точных reviewed OPERATION requirements. Pass 1 берёт inventory в
+  той же сессии, pass 2 — один batch; live и replay пересчитывают census
+  из архивных bytes против независимых binding/inventory/requirements и
+  отвергают изменённые аргументы/self-hash/key set. Только `COMPLETE`
+  `NO_INVOCATION_ROUTE` с grounded descriptor и exact affected index даёт
+  `DEFECT_OPERATION_ABSENT`/`ROOTED_NO_INVOCATION`; `MAY_INVOKE`,
+  `UNRESOLVED`, opaque dispatch, неподдержанный source и budget exhaustion
+  остаются open. Для remote-owned пакетов producer может приложить
+  versioned source-only attachment: полные effective module ZIP'ы,
+  snapshot-anchored `go.sum` и exact selection reference из pass-1
+  inventory. Live/replay заново проверяют full-version `h1` и измеренные
+  package file/import sets; v2 receipt не получает witness authority, а
+  missing, oversized, symlink/nonregular или tampered archive оставляет
+  операцию открытой. Реальные Echo/Gitleaks outcomes, models, benchmark и
+  target execution этим срезом не заявляются.
+
+### Proof-promotion feasibility for Echo and Gitleaks (2026-11-22)
+
+Измерены реальные source closures на pinned snapshots. Это размеры Go-файлов,
+не размеры receipt'ов; live-прогоны этих профилей не запускались.
+
+| Профиль | Пакеты (non-stdlib) | Go bytes | Локально | Remote | Лимит source |
+|---|---:|---:|---:|---:|---:|
+| Echo `fdacff0`, `./middleware`, linux/amd64, CGO off | 221 (25) | 2,338,541 | 225,027 | 2,113,514 | 262,144 |
+| Gitleaks `f487f85`, `.` по Dockerfile, linux/amd64, CGO off | 376 (157) | 8,596,009 | 162,506 | 8,433,503 | 262,144 |
+
+Оба remote-closure превышают source cap, а полный локальный набор вместе с
+remote-owned пакетами не помещается и в 120 KiB typed / 128 KiB envelope.
+Более того, даже локальные наборы 225,027 и 162,506 bytes сами превышают
+120 KiB typed payload, поэтому ограничение действует не только на remote
+source. Это исключает только путь «весь closure в одном proof»; это не доказывает,
+что минимальный независимо проверяемый proof слишком велик. Останавливать
+допуск источников из-за этих чисел было неверно. Существующие Echo/Gitleaks
+lanes остаются `UNRESOLVED / COVERED`, пока не реализованы допуск и coverage,
+но работа над ними продолжается.
+
+Реализовано в этом срезе: literal `.` release entrypoint и отдельный
+library/API-root admission; digest-bound relation primary `GHSA-w73w-5m7g-f7qc`
+→ supplemental `GO-2020-0017` с проверкой receiver/symbol и архивных bytes;
+legacy-модуль без root `go.mod` проверяется по отдельному `.mod` и `/go.mod` h1;
+verified module sources теперь подаются в rooted operation census (v2 receipt
+больше не отвергается категорически), real Echo path доходит до pass-one
+inventory; реальный Gitleaks release binding и двухветочный
+`launcher-authority.v1` cohort проходят на pinned snapshot; Echo library
+inventory даёт `NOT_SELECTED` + `NOT_LINKED` для `jwt-go/v4`;
+`SOURCE_ARGUMENT_SELECTION` policy для HTTP-enabled профиля описана и
+fail-closed отвергается текущим census. Echo real residual: pass-one
+`package-inventory` response требует 991,842 bytes при доступных 256,457 —
+census не запускается. Это ещё не operation/launcher proof.
+
+- **Echo `GHSA-w73w-5m7g-f7qc`, `affected[0]` — OPEN.** Library root, relation и
+  legacy `.mod` допущены; verified dependency source подаётся в census, но
+  реальный pass-one inventory не помещается в acquisition allowance
+  (991,842 > 256,457 bytes), поэтому census не запускается. Replayable coverage
+  инициализации, dispatch и mutable hooks не доказан.
+- **Echo `affected[1]` — OPEN независимо.** Library inventory/selection
+  примитив работает на fixture, но end-to-end `ENTRY_MODULE_EXCLUDED` projection
+  для library scope ещё не проверена в v4 answer.
+- **Gitleaks `GO-2025-3563`, `affected[0]` — both branches OPEN.** Literal `.`
+  и реальный authority/catalogue cohort допущены; pass-one rooted inventory
+  уже требует 1,006,108 raw bytes и не помещается в acquisition allowance,
+  поэтому launcher census не запускается. После этого остаются linked stdlib,
+  command callbacks/launcher routes и потребляемое disabled-значение флагов.
+  HTTP-enabled diagnostics остаётся отдельным неполярным профилем; shipped
+  stdlib и topology не измерены.
+
+Проверка 2026-11-22: fixture lanes Echo 3/3 и Gitleaks 2/2 pass;
+полный `internal/productb/triage` pass; `internal/affected`,
+`internal/evidencetools` и operation/module/launcher suites
+`internal/goanalysis` pass. Полный fixture-прогон triage отдельно упирается в
+несвязанный Headscale trace (`Parse` completeness PARTIAL), не в изменённые
+пути.
+
+Порядок работ: (1) допустить exact roots и связать reviewed requirements;
+(2) сделать допущенные источники пригодными для verifier'а — dependency source
+для Echo, linked stdlib/callback/flag-flow для Gitleaks; (3) измерить минимальный
+полный proof, который replay'ится без checkout, cache и toolchain, и лишь затем
+проверять source/receipt limits. Если он всё равно не помещается — оставить
+ветки открытыми и отдельно решать вопрос бюджета или формата proof. Нельзя
+поднимать cap или принимать непроверенный срез ради отрицательного ответа.
+Digest аутентифицирует bytes, но не их поведение.
+
+### Rooted pass-one attestation gate (2026-11-23)
+
+Staged v5 pass-one заменяет raw inventory на canonical
+`rooted-build-request.v1` и подписанный `rooted-build-attestation.v1`.
+Provisioning независимый: checkout и module cache берутся из fixture root,
+Go distribution резолвится по fixture toolchain и хешируется целиком, module
+store собирается из pinned cache и tree-hash'ится заново. Test-only Ed25519
+authority и worker config создаёт `internal/evidencetools/rootedtest`; worker
+сам перепроверяет все три pin'а, поэтому request digest не может выбрать
+другой checkout, cache или компилятор. Artifact source-free: он содержит
+identities, digests и typed residuals, но не source, streams, absolute host
+paths или private handles.
+
+Pinned gate 2026-11-23 (`tools/triage-test-lanes -fixture-root ... -lanes
+echo,gitleaks -allow-partial`) прошёл 7/7 (Echo 4/4, Gitleaks 3/3) и обе новые
+проверки получили complete compact attestation (`QUALIFIED`). Для graph-only
+selected modules без ZIP/go.mod entry в release `go.sum` worker проверяет
+`.mod` по подписанному `ModuleStore` manifest; package-owning modules
+по-прежнему требуют `go.sum` ZIP + go.mod.
+
+| Lane | request | raw package/module | typed | envelope | reservation до → после | elapsed | calls |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Echo `./middleware` | 4,017 | 534,994 / 10,452 | 1,887 | 9,446 | 262,144 → 252,698 | 4.537 s | 1 |
+| Gitleaks `.` | 4,917 | 1,025,803 / 71,281 | 1,897 | 2,128 | 262,144 → 260,016 | 18.282 s | 1 |
+
+`after = before − envelope bytes` выполняется. Echo `affected[1]` sibling
+exclusion спроецирован; parent остаётся LINKED, `affected[0]` открыт.
+Gitleaks обе launcher obligations остаются открытыми: pass two запускается,
+но census statement превышает hard cap. Оба ответа — `UNRESOLVED / COVERED`;
+portable publication и offline decision остаются открытыми. Живой
+module-expansion cap поднят до 512 MiB (`ephemeral worker limit`, не proof
+budget).
+
+Исторические gates сохранены: v4 acquisition/archive, v5/v6/v7 decision
+dispatch и v2 remote-negative/source-only controls прошли без изменения
+
+Pass-two vertical slice (2026-11-23): `internal/rootedproof` теперь выводит
+`NO_INVOCATION_ROUTE`/`COMPLETE_EMPTY`/`ALL_DISABLED`/`ENABLED_ROUTE`/`OPEN`
+из подписанного root/unit/event-графа, а private worker подписывает
+`CensusFactStatement` для локального closure и отдаёт
+`rooted-census-certificate.v1` через отдельную census-операцию сокета.
+Проверено cut-контролем `ALL_DISABLED`, отсутствием source в envelope,
+одним `go list`-набором pass one и single-use selection. Это ещё не
+production coverage: write-dominance/полный value-dataflow, точные
+exact-code summaries, Cobra/pflag semantics, module/remote source, v5
+qualification/replay и portable v8 остаются открытыми. Реальные Gitleaks/
+Echo pass-two lanes запускаются: stdlib type-only closure, obligation-directed
+backward slice и selected-file pruning и type-only target summaries закрыты, но statement превышает hard cap (Echo 1,467,614 bytes,
+Gitleaks 2,137,917 bytes > 1,048,576) и даёт typed `ErrRootedCensusTooLarge`,
+поэтому pass-two admission не публикуется.
+
+Live census path (2026-11-23): portable package limits unchanged
+(`MaxCensusWireBytes` 1 MiB, statement hard 960 KiB, certificate hard 1 MiB;
+`DecodeCensusCertificate`/`DecodeCensusRequest`/`VerifyCensusFacts` still
+enforce them). A separate private ceiling `RootedCensusLiveBytes` = 64 MiB
+exists only for the local answer path, explicitly enabled by
+`RootedBuildWorkerConfig.LiveCensusBytes`, `RootedSocketClient.LiveCensusBytes`,
+`RootedCensusLiveInput.LiveCensusBytes` and `rootedtest.WorkerConfig.LiveCensusBytes`
+(zero keeps the portable lane; there is no automatic fallback to live).
+`VerifyCensusFactsLive`, `DecodeCensusCertificateLive`,
+`EncodeCensusCanonicalLive` and `CensusFactSigningInputLive` keep every
+request/call/build/policy/signature/inventory/complete-bucket check and skip
+only the portable statement hard limit; the worker also still enforces the
+requested byte allowance, the attempt deadline and its process/scratch limits.
+The live result is explicitly non-replayable and is never published: the
+portable `CheckCensusLimits` path is not used, no live envelope enters the
+portable package, and v5 archive/replay plus CLI publication remain Task 7.
+Pinned Echo/Gitleaks lanes now request the live ceiling and produce a non-nil
+verified checker status instead of a typed portable stop. Actual 2026-11-23
+live results: Echo certificate 1,467,614 B / statement 519,091 B, status
+`OPEN`; Gitleaks certificate 7,606,866 B / statement 2,137,893 B, status
+`OPEN`. These are intermediate local results, not definitive Gitleaks/Echo
+verdicts; Task 4 semantics still decide the answer. A certificate that does not
+fit even the live ceiling remains a typed `ErrRootedCensusTooLarge`.
+
+Two-pass reservation (Task 5 Step 3): `AcquireRootedCensusAdmission` takes one
+exclusive `FindingBudget.ReserveAcquisitionExclusive` allocation before pass
+one and owns it until it returns, instead of letting pass one reserve/release
+and pass two reserve again. The reservation carries the exact installed
+allocation pointer as its token: token-aware charge/release methods compare
+that pointer, legacy session-only charge methods refuse an exclusive
+allocation, and `ReleaseAcquisition` skips it. A stale token, or a token minted
+by another budget even with the same session id, cannot charge or clear the
+installed allocation. The unexported shared pass-one implementation charges the
+same call and accepted-envelope bytes without reserving or releasing. Pass two
+canonicalizes the census request once and checks the exact request length
+against the remaining reservation before dispatch, but does not debit it: a
+portable attempt subtracts the request from the certificate allowance and
+refuses zero room, and a live attempt refuses a request that does not fit.
+Those bytes are charged only at the final deadline-aware commit: request plus
+accepted certificate for portable, request only for live. The second call is
+charged from an evidence-layer `beforeDispatch` hook that runs after request
+preparation and the last cancellation check, immediately before
+`MeasureRootedCensus`; cancellation after preparation therefore leaves no call
+charge. The commit stages refs, projection and admission before its charge, so
+cancellation, deadline expiry or a projection error leaves no pass-two byte
+charge. Pass two runs under the earlier of the caller and reservation
+deadlines. The live certificate remains bounded by the explicit 64 MiB ceiling
+and is not charged. A typed stop or error leaves pass-one evidence
+independently valid and still releases the reservation. The public
+`AcquireRootedBuild` wrapper is unchanged and still reserves and releases one
+allocation. Portable v5 archive/replay, portable v8 and CLI publication remain
+Task 7.
+
+bytes/hashes; `go test ./tools/triage-test-lanes` pass.
+
+### Phase 7 Task 4: proposal-bound proof publication and replay (2026-11-24)
+
+The proposal-bound mandatory locus certificate now survives publication and
+offline replay. The writer and `PrepareAgentReplay` share one resolution-input
+assembly; the override is rebuilt from the archived Stage 0 materials, the
+derived requirement binding, the sealed investigator proposal index and
+`decision.json`'s recorded proofs. The trusted rule identity is the code-owned
+`reviewed-symbol-reachable-locus@v1`; the certificate's own rule/condition
+fields only select a candidate and are re-admitted against the recomputed
+binding. The reduction normalizes the original `affected[]` selector when the
+dependency fact carries a range locator, while the exact plan key (index,
+branch, subject) still has to match. `internal/productb/triage/testdata/echo-locus-inputs.json`
+pins the two archived Echo advisories, the reviewed relation and typed
+descriptor, the linux/amd64 CGO-off `./middleware` library root and the
+`echo-middleware-source` source profile; it contains no proof, expected
+decision, private path or synthetic observation. No live Echo closure is
+claimed: the observed live cross-model run remains the separate e2e command
+from the plan, and a missing kernel payload or open sibling still leaves the
+answer UNRESOLVED.
+
+### Phase 7 Task 4b: checker-owned mandatory locus certificate (2026-11-25)
+
+The mandatory locus certificate no longer depends on the model emitting a
+`FalsifierProposal`. `MintCheckerUnreachabilityProof` builds
+`FalsifierProof{ProposalID: ""}` directly from the exact self-validating
+`MandatoryConditionBinding`, the independent Stage 0 result and this
+run/attempt's one `OK`/`COMPLETE` `symbol-unreachability` observation. It
+reuses `UnreachabilityObservationApproved`, `coverageFor` and
+`ValidateProofCertificateWithStage0`; a missing, partial, foreign,
+snapshot/build-mismatched, subject-mismatched, duplicated or ambiguous
+observation mints nothing. The runner appends the minted proof to the existing
+report and never sends it through model feedback; the resolver admits it only
+under the exact binding and recomputes it during offline replay. The generic
+`ValidateProofCertificate` without Stage 0 keeps the historical locus contract;
+the strict capability check runs on the Stage-0-backed path.
+
+The challenge phase now reserves its final no-tool response inside the
+existing protected exchange/tool share; the investigator/blind initial phase
+reserves the existing two-repair plus finalization allowance instead of
+letting exploration consume the whole share. No cap or global budget was
+raised. Role evidence also resolves the model-facing `det:0002` shorthand to
+the recorded `det-0002` only when the match is unique.
+
+The exact reviewed Echo scope now closes deterministically without an LLM.
+The formal invocation requests the primary record `GHSA-w73w-5m7g-f7qc` with
+its reviewed `requirements[].affected_entry=affected[0]`; the target-bound
+Stage 0 material build and the `symbol-unreachability` observation carry the
+same commit/build identity (`2b2cca…`), the checker mints
+`proof-checker-4954…` (`VERIFIED`, `CHECKER_VERIFIED`, mandatory, evidence
+`det-0001`), and the published decision is:
+
+```text
+triage.status=ANSWERED, exploitability=NOT_EXPLOITABLE,
+evidence_class=SUPPORTED, scope.coverage=COVERED,
+scope.affected_entry=affected[0],
+resolution=DECIDED/CLOSE, basis=FORMAL, authorized=true
+```
+
+The formal replay rederives the proof and decision (`formal_rederivation
+PASS`), with zero model calls and zero live-source calls. The requirement
+binding filter is not a whole-CVE narrowing: the request must explicitly name
+the reviewed advisory record and an explicit reviewed requirement for the
+bound affected entry. A raw `CVE-2020-26160` finding that does not name the
+record/selector is not closed by this lane; the open `jwt-go/v4` sibling is
+never silently dropped. `NOT_AFFECTED` remains reserved for the deterministic
+affected chain.
+
+The formal result above applies to the opt-in invocation. For the current
+ordinary CI runs and their outstanding deadline failures, see §2.

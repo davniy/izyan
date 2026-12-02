@@ -799,7 +799,9 @@ func recordDecisionRun(t *testing.T, repoDir, outDir string, clock func() time.T
 		Evidence:       []EvidenceRef{{ID: "e1", Kind: "source_span", Locator: "main.go:10-20"}},
 		ProposedAction: closeAction("c1"),
 	}
-	for _, change := range mutate { change(&agent) }
+	for _, change := range mutate {
+		change(&agent)
+	}
 	agentJSON, err := json.Marshal(agent)
 	if err != nil {
 		t.Fatal(err)

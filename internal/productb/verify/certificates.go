@@ -49,9 +49,13 @@ func newEvalContext(in Input, claims []claimshape.CanonicalClaim) *evalContext {
 			claimID = c.Source.ClaimID
 		}
 		for _, bp := range boundProposals(c) {
+			subjects := make([]triage.FalsifierSubject, 0, len(bp.Subjects))
+			for _, s := range bp.Subjects {
+				subjects = append(subjects, triage.FalsifierSubject{Package: s.Package, Symbol: s.Symbol})
+			}
 			proposals[bp.ID] = triage.FalsifierProposal{
 				ID: bp.ID, ClaimID: claimID, ConditionID: bp.ConditionID,
-				Kind: triage.FalsifierKind(bp.Kind),
+				Kind: triage.FalsifierKind(bp.Kind), Subjects: subjects,
 			}
 		}
 	}

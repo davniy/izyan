@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
+
+	triage "github.com/davniy/izyan/internal/productb/triage"
 )
 
 // writeJSON persists a value as JSON into dir.
@@ -72,6 +75,84 @@ func claim(id, status string, dr bool, refs ...string) map[string]any {
 
 func evidence(id, kind, locator string) map[string]any {
 	return map[string]any{"id": id, "kind": kind, "locator": locator, "quote": "q"}
+}
+
+// TestAssessmentVerifierExtraction pins that the in-memory assessment.v4
+// reader produces exactly the canonical claims the persisted file reader
+// produces for the same structured inputs.
+func TestAssessmentVerifierExtraction(t *testing.T) {
+	const ticket = "ticket-example"
+	const finding = "finding-example"
+	assessment := triage.AgentAssessment{
+		SchemaVersion: triage.AssessmentV4SchemaVersion,
+		FindingID:     finding,
+		Verdict:       triage.VerdictNotExploitable,
+		Claims: []triage.Claim{{
+			ID:               "c1",
+			Statement:        "the subject is absent from the captured build",
+			Basis:            triage.PremiseMeasured,
+			Subject:          "dep/pkg.Victim",
+			Scope:            "captured build",
+			DecisionRelevant: true,
+			EvidenceRefs:     []string{"ev-1"},
+		}},
+		Evidence: []triage.EvidenceRef{{
+			ID: "ev-1", Kind: "observation", Locator: "obs:obs-0001",
+		}},
+	}
+	observation := obs("obs-0001", "verify_code_absence", map[string]any{
+		"expected_subjects": []any{map[string]any{"package": "dep/pkg", "symbol": "Victim"}},
+		"checked_subjects":  []any{map[string]any{"package": "dep/pkg", "symbol": "Victim"}},
+		"absent_subjects":   []any{map[string]any{"package": "dep/pkg", "symbol": "Victim"}},
+		"import_closure": map[string]any{
+			"complete": true, "hash": "closure-1", "scope_hash": "scope-1",
+			"open_exceptions": []any{}, "observed_dynamic_markers": []any{},
+		},
+	}, "COMPLETE")
+	archive := map[string]any{
+		"schema_version": "observation-archive.v1",
+		"observations":   []any{observation},
+	}
+	dir := runDir(t, marshalAssessment(t, assessment), archive, nil, nil)
+	fileExtraction, err := ExtractRun(dir, ticket)
+	if err != nil {
+		t.Fatalf("file extraction: %v", err)
+	}
+	recorded, err := triage.ReadObservationArchive(filepath.Join(dir, "observation-archive.json"))
+	if err != nil {
+		t.Fatalf("read archive: %v", err)
+	}
+	memoryExtraction, err := ExtractAgentAssessment(AssessmentInput{
+		Ticket:       ticket,
+		Assessment:   assessment,
+		Observations: recorded.Observations,
+	})
+	if err != nil {
+		t.Fatalf("in-memory extraction: %v", err)
+	}
+	if len(fileExtraction.Claims) != len(memoryExtraction.Claims) {
+		t.Fatalf("claim count differs: file=%d memory=%d", len(fileExtraction.Claims), len(memoryExtraction.Claims))
+	}
+	if !reflect.DeepEqual(fileExtraction.Claims, memoryExtraction.Claims) {
+		t.Fatalf("in-memory claims differ from file extraction:\nfile:   %+v\nmemory: %+v", fileExtraction.Claims, memoryExtraction.Claims)
+	}
+	if !reflect.DeepEqual(fileExtraction.UnclassifiedTools, memoryExtraction.UnclassifiedTools) {
+		t.Fatalf("unclassified tools differ: file=%v memory=%v", fileExtraction.UnclassifiedTools, memoryExtraction.UnclassifiedTools)
+	}
+}
+
+// marshalAssessment renders the in-memory v4 contract to its wire document.
+func marshalAssessment(t *testing.T, a triage.AgentAssessment) map[string]any {
+	t.Helper()
+	b, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 func runDir(t *testing.T, asm, archive, falsifier, stage0 map[string]any) string {

@@ -72,6 +72,21 @@ type stage0Projection struct {
 		SourceID    string `json:"source_id"`
 		SelectedRef string `json:"selected_ref"`
 	} `json:"materialization"`
+	Dependency *struct {
+		AdvisoryID      string `json:"advisory_id"`
+		AdvisoryDigest  string `json:"advisory_digest"`
+		AffectedEntry   string `json:"affected_entry"`
+		ModulePath      string `json:"module_path"`
+		ObservedVersion string `json:"observed_version"`
+		VersionBasis    string `json:"version_basis"`
+		Result          string `json:"result"`
+		AffectedRanges  []struct {
+			Introduced   string `json:"introduced"`
+			Fixed        string `json:"fixed"`
+			LastAffected string `json:"last_affected"`
+			Limit        string `json:"limit"`
+		} `json:"affected_ranges"`
+	} `json:"dependency_applicability"`
 }
 
 // decisionProjection is the subset of decision.json carried as provenance
@@ -207,6 +222,145 @@ func decodeAssessment(b []byte) (lenientAssessment, error) {
 	return a, nil
 }
 
+// AssessmentInput is the in-memory counterpart of one persisted run's
+// extraction inputs. It exists so the verifier and the agent-auto orchestration
+// can normalize an assessment.v4 without a filesystem round trip; the
+// extraction rules are identical to ExtractRun's.
+type AssessmentInput struct {
+	Ticket       string
+	RunID        string
+	Assessment   triage.AgentAssessment
+	Observations []triage.RecordedObservation
+	Advisory     AdvisoryFacts
+}
+
+// ExtractAgentAssessment normalizes an in-memory assessment.v4 into the same
+// canonical claim model ExtractRun produces for persisted artifacts. It reads
+// structured evidence, observations and proposals only; the assessment's
+// verdict and prose remain labels. Callers retain per-role ownership: two
+// assessments with colliding local claim ids produce two separate
+// extractions, never one merged claim set.
+func ExtractAgentAssessment(in AssessmentInput) (*RunExtraction, error) {
+	a := in.Assessment
+	if a.SchemaVersion != triage.AssessmentV4SchemaVersion {
+		return nil, fmt.Errorf("assessment schema_version %q is not %s", a.SchemaVersion, triage.AssessmentV4SchemaVersion)
+	}
+	out := &RunExtraction{
+		SchemaVersion: ExtractionSchemaVersion,
+		Ticket:        in.Ticket,
+		RunID:         in.RunID,
+		FindingID:     a.FindingID,
+		Verdict:       string(a.Verdict),
+		HasAssessment: true,
+		Advisory:      in.Advisory,
+	}
+	ix := newObservationIndex(in.Observations)
+	out.BuildContext = consensusBuildContext(in.Observations)
+	if ids := ix.ambiguousIDs(); len(ids) > 0 {
+		sort.Strings(ids)
+		out.Limitations = append(out.Limitations,
+			"ambiguous recorded observation ids (normalized duplicates): "+strings.Join(ids, ", "))
+	}
+	claims := make([]assessmentClaim, 0, len(a.Claims))
+	for _, c := range a.Claims {
+		claims = append(claims, assessmentClaim{
+			ID:               c.ID,
+			Statement:        c.Statement,
+			Basis:            string(c.Basis),
+			Subject:          c.Subject,
+			Scope:            c.Scope,
+			DecisionRelevant: c.DecisionRelevant,
+			EvidenceRefs:     append([]string(nil), c.EvidenceRefs...),
+			DependsOn:        append([]string(nil), c.DependsOn...),
+			Binding:          agentClaimBinding(c.Binding),
+			Owner:            c.Owner,
+			Reason:           c.Reason,
+			ConflictsWith:    append([]string(nil), c.ConflictsWith...),
+		})
+	}
+	proposals := make([]lenientProposal, 0, len(a.FalsifierProposals))
+	for _, p := range a.FalsifierProposals {
+		proposals = append(proposals, lenientProposal{
+			ID:           p.ID,
+			ClaimID:      p.ClaimID,
+			ConditionID:  p.ConditionID,
+			Kind:         p.Kind,
+			Subjects:     append([]triage.FalsifierSubject(nil), p.Subjects...),
+			EvidenceRefs: append([]string(nil), p.EvidenceRefs...),
+		})
+	}
+	extractClaims(out, extractionSource{
+		Claims:       claims,
+		Evidence:     append([]triage.EvidenceRef(nil), a.Evidence...),
+		Proposals:    proposals,
+		Observations: in.Observations,
+	})
+	return out, nil
+}
+
+func agentClaimBinding(b *triage.PremiseBinding) *claimBinding {
+	if b == nil {
+		return nil
+	}
+	return &claimBinding{Kind: string(b.Kind), ReferenceID: b.ReferenceID}
+}
+
+// extractionSource is the schema-neutral claim surface shared by the file
+// reader and the in-memory assessment reader.
+type extractionSource struct {
+	Claims               []assessmentClaim
+	Evidence             []triage.EvidenceRef
+	Proposals            []lenientProposal
+	FactValidationDetail *triage.FactValidation
+	Observations         []triage.RecordedObservation
+	Proofs               map[string]triage.FalsifierProof
+}
+
+// extractClaims normalizes every claim of one extraction source into out. It
+// is structural only: no statement or verdict text reaches the classifier.
+func extractClaims(out *RunExtraction, src extractionSource) {
+	evidence := map[string]triage.EvidenceRef{}
+	for _, e := range src.Evidence {
+		evidence[e.ID] = e
+	}
+	proposalsByClaim := map[string][]lenientProposal{}
+	for _, p := range src.Proposals {
+		proposalsByClaim[p.ClaimID] = append(proposalsByClaim[p.ClaimID], p)
+	}
+	factStatus := map[string]string{}
+	if src.FactValidationDetail != nil {
+		for _, r := range src.FactValidationDetail.References {
+			factStatus[r.EvidenceID] = string(r.Status)
+		}
+	}
+	ix := newObservationIndex(src.Observations)
+
+	unclassifiedTools := map[string]bool{}
+	for i, c := range src.Claims {
+		claim := extractClaim(claimInput{
+			run:       out,
+			index:     i,
+			claim:     c,
+			evidence:  evidence,
+			proposals: proposalsByClaim[c.ID],
+			proofs:    src.Proofs,
+			factGate:  factStatus,
+			ix:        ix,
+			advisory:  out.Advisory,
+		})
+		for _, f := range claimFacets(claim) {
+			if f.Family == string(famUnclassified) && f.Tool != "" {
+				unclassifiedTools[f.Tool] = true
+			}
+		}
+		out.Claims = append(out.Claims, claim)
+	}
+	for t := range unclassifiedTools {
+		out.UnclassifiedTools = append(out.UnclassifiedTools, t)
+	}
+	sort.Strings(out.UnclassifiedTools)
+}
+
 // ExtractRun normalizes every claim of one persisted intake run into
 // canonical claims. The assessment's verdict, summary, mechanism and
 // recommendation are copied into the run record verbatim as labels; the
@@ -305,45 +459,14 @@ func ExtractRun(runDir, ticket string) (*RunExtraction, error) {
 	out.Verdict = assessment.Verdict
 	out.FactValidation = assessment.FactValidation
 
-	evidence := map[string]triage.EvidenceRef{}
-	for _, e := range assessment.Evidence {
-		evidence[e.ID] = e
-	}
-	proposalsByClaim := map[string][]lenientProposal{}
-	for _, p := range assessment.FalsifierProposals {
-		proposalsByClaim[p.ClaimID] = append(proposalsByClaim[p.ClaimID], p)
-	}
-	factStatus := map[string]string{}
-	if assessment.FactValidationDetail != nil {
-		for _, r := range assessment.FactValidationDetail.References {
-			factStatus[r.EvidenceID] = string(r.Status)
-		}
-	}
-
-	unclassifiedTools := map[string]bool{}
-	for i, c := range claims {
-		claim := extractClaim(claimInput{
-			run:       out,
-			index:     i,
-			claim:     c,
-			evidence:  evidence,
-			proposals: proposalsByClaim[c.ID],
-			proofs:    proofs,
-			factGate:  factStatus,
-			ix:        ix,
-			advisory:  out.Advisory,
-		})
-		for _, f := range claimFacets(claim) {
-			if f.Family == string(famUnclassified) && f.Tool != "" {
-				unclassifiedTools[f.Tool] = true
-			}
-		}
-		out.Claims = append(out.Claims, claim)
-	}
-	for t := range unclassifiedTools {
-		out.UnclassifiedTools = append(out.UnclassifiedTools, t)
-	}
-	sort.Strings(out.UnclassifiedTools)
+	extractClaims(out, extractionSource{
+		Claims:               claims,
+		Evidence:             assessment.Evidence,
+		Proposals:            assessment.FalsifierProposals,
+		FactValidationDetail: assessment.FactValidationDetail,
+		Observations:         archive.Observations,
+		Proofs:               proofs,
+	})
 	return out, nil
 }
 
@@ -984,6 +1107,27 @@ func advisoryFacts(s stage0Projection) AdvisoryFacts {
 			LastAffected: r.LastAffected,
 			Limit:        r.Limit,
 		})
+	}
+	if dep := s.Dependency; dep != nil {
+		out.DependencyBasis = dep.VersionBasis
+		out.DependencyDigest = dep.AdvisoryDigest
+		out.DependencyResult = dep.Result
+		out.DependencyModule = dep.ModulePath
+		out.DependencyVersion = dep.ObservedVersion
+		out.DependencyAttested = firstNonEmpty(dep.AffectedEntry, dep.Result)
+		if dep.ModulePath != "" {
+			out.Module = dep.ModulePath
+		}
+		if len(dep.AffectedRanges) > 0 {
+			out.AffectedRanges = nil
+			for _, r := range dep.AffectedRanges {
+				out.AffectedRanges = append(out.AffectedRanges, VersionRange{
+					Introduced:   r.Introduced,
+					Fixed:        r.Fixed,
+					LastAffected: r.LastAffected,
+				})
+			}
+		}
 	}
 	return out
 }

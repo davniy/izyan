@@ -14,11 +14,11 @@ import (
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
 
-	canonicalrepository "github.com/davniy/izyan/internal/repository"
 	"github.com/davniy/izyan/internal/exposure"
 	"github.com/davniy/izyan/internal/productb/affected"
 	domain "github.com/davniy/izyan/internal/productb/domain"
 	"github.com/davniy/izyan/internal/productb/repository"
+	canonicalrepository "github.com/davniy/izyan/internal/repository"
 )
 
 // MaterialAvailability is the deterministic availability verdict for one
@@ -63,11 +63,11 @@ type Material struct {
 // ModuleVersion is one resolved module edge of the snapshot's dependency
 // graph: the version that actually lands in the build (replace-resolved).
 type ModuleVersion struct {
-	Path       string `json:"path"`
+	Path         string `json:"path"`
 	DeclaredPath string `json:"declared_path,omitempty"`
-	Version    string `json:"version,omitempty"`
-	Main       bool   `json:"main,omitempty"`
-	ReplacedBy string `json:"replaced_by,omitempty"`
+	Version      string `json:"version,omitempty"`
+	Main         bool   `json:"main,omitempty"`
+	ReplacedBy   string `json:"replaced_by,omitempty"`
 }
 
 // ModuleGraph is the deterministic module-resolution fact derived from the
@@ -112,15 +112,19 @@ func (g ModuleGraph) ModulePath(path string) (ModuleVersion, bool) {
 	return ModuleVersion{}, false
 }
 
-// moduleAt is like ModulePath but matches either the declared path or the
-// replace-resolved path.
+// moduleAt matches an exact declared or effective module coordinate, never
+// a parent module that happens to own packages under the requested path.
 func (g ModuleGraph) moduleAt(path string) (ModuleVersion, bool) {
+	if path == "" {
+		return ModuleVersion{}, false
+	}
 	for _, m := range g.Modules {
-		if m.Path == path || (m.ReplacedBy != "" && strings.SplitN(m.ReplacedBy, "@", 2)[0] == path) {
+		replacement, _, _ := strings.Cut(m.ReplacedBy, "@")
+		if m.Path == path || m.DeclaredPath == path || replacement == path {
 			return m, true
 		}
 	}
-	return g.ModulePath(path)
+	return ModuleVersion{}, false
 }
 
 // DeployFacts is the deterministic deployment-exposure projection over the
@@ -149,10 +153,19 @@ type MaterialSet struct {
 	// PackageBuild is the independently probed build used for package listing.
 	// A missing compiler/build identity keeps inventory facts non-admitting.
 	PackageBuild *domain.BuildContext `json:"package_build,omitempty"`
-	Deploy      *DeployFacts `json:"deploy,omitempty"`
+	Deploy       *DeployFacts         `json:"deploy,omitempty"`
 	// Toolchain is populated by Stage 0 after ResolveReleaseToolchain; the
 	// package check consumes it for stdlib claims.
 	Toolchain *ReleaseToolchainFact `json:"toolchain,omitempty"`
+}
+
+// PrerequisiteBuildHash identifies the effective package-analysis build pinned
+// by Stage 0 for this snapshot, independently of any dependency fact.
+func (set MaterialSet) PrerequisiteBuildHash(snapshotHash string) string {
+	if set.PackageBuild == nil || snapshotHash == "" || set.PackageBuild.ContentHash != snapshotHash {
+		return ""
+	}
+	return hashCanonical(*set.PackageBuild)
 }
 
 // moduleManifests are the dependency-manifest files collected from the
@@ -167,7 +180,15 @@ var moduleManifests = []string{"go.mod", "go.sum", "vendor/modules.txt", "go.wor
 // limitations; every failure to read required evidence is a technical
 // error.
 func CollectMaterials(ctx context.Context, m SnapshotManifest, cfg SiteConfig, tool affected.GoTool) (MaterialSet, error) {
-	return collectMaterialsForTarget(ctx, m, cfg, tool, nil)
+	return CollectMaterialsForTarget(ctx, m, cfg, tool, nil)
+}
+
+// CollectMaterialsForTarget is the target-aware material acquisition entry
+// point. The package-build snapshot is measured under the exact product
+// GOOS/GOARCH/build-tag/CGO selection; a nil target keeps the historical
+// analyzer-host behavior for callers that have no product declaration.
+func CollectMaterialsForTarget(ctx context.Context, m SnapshotManifest, cfg SiteConfig, tool affected.GoTool, target *domain.ProductTarget) (MaterialSet, error) {
+	return collectMaterialsForTarget(ctx, m, cfg, tool, target)
 }
 
 func collectMaterialsForTarget(ctx context.Context, m SnapshotManifest, cfg SiteConfig, tool affected.GoTool, target *domain.ProductTarget) (MaterialSet, error) {
@@ -191,14 +212,18 @@ func collectMaterialsForTarget(ctx context.Context, m SnapshotManifest, cfg Site
 		opts.GoBin, opts.Env = bin, env
 		var err error
 		build, err = (canonicalrepository.Service{}).Snapshot(ctx, root, opts)
-		if err != nil { set.Limitations = append(set.Limitations, "package build identity: "+err.Error()) } else {
+		if err != nil {
+			set.Limitations = append(set.Limitations, "package build identity: "+err.Error())
+		} else {
 			if m.ContentHash != "" && build.ContentHash != m.ContentHash {
 				return set, fmt.Errorf("package inventory snapshot changed: measured %s, expected %s", build.ContentHash, m.ContentHash)
 			}
 			// A content-addressed snapshot is not a claimed git revision.
 			build.Commit, build.ExternalCommitSHA = m.ResolvedRevision, m.ResolvedRevision
 			identity := domain.EffectiveBuildContext(build)
-			if identifiedTool { set.PackageBuild = &identity } else {
+			if identifiedTool {
+				set.PackageBuild = &identity
+			} else {
 				set.Limitations = append(set.Limitations, "package inventory compiler identity unavailable for injected backend")
 			}
 		}
@@ -416,9 +441,9 @@ func moduleVersions(mods []affected.Module) []ModuleVersion {
 	for _, m := range mods {
 		mv := ModuleVersion{
 			DeclaredPath: m.Path,
-			Path:    m.EffectivePath(),
-			Version: m.EffectiveVersion(),
-			Main:    m.Main,
+			Path:         m.EffectivePath(),
+			Version:      m.EffectiveVersion(),
+			Main:         m.Main,
 		}
 		if m.Replace != nil {
 			mv.ReplacedBy = m.Replace.Path

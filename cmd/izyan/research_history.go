@@ -16,9 +16,15 @@ func runResearchHistory(args []string) error {
 	var run, out string
 	fs.StringVar(&run, "run", "", "saved research /1–/4 run directory")
 	fs.StringVar(&out, "out", "", "new historical playback directory")
-	if err := fs.Parse(args); err != nil { return err }
-	if run == "" || out == "" || fs.NArg() != 0 { return fmt.Errorf("research-replay requires --run <saved-run> --out <new-directory> and no positional arguments") }
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if run == "" || out == "" || fs.NArg() != 0 {
+		return fmt.Errorf("research-replay requires --run <saved-run> --out <new-directory> and no positional arguments")
+	}
 	history, err := research.PrepareHistoricalReplay(context.Background(), run)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	return history.Write(out)
 }

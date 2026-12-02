@@ -134,7 +134,8 @@ izyan eval --corpus eval/corpus-real.json -j 4
 обоснование, проверенные факты, отдельно помеченные интерпретации,
 неизвестные, вычисленный уровень support, условия изменения рекомендации
 и сохранение Accept/Reject. Прогон создаёт `decision.json`
-(`decision-package.v3`) и карточку `decision.md`.
+(`decision-package.v7`) и карточку `decision.md`: `ANSWERED` печатает
+бинарный ответ, остальные статусы — `Assessment: …` без полярности.
 
 ```bash
 # finding.v1 (компонент/репозиторий уже известны)

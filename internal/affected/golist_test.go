@@ -27,6 +27,8 @@ func TestPackageInventoryBuildIdentity(t *testing.T) {
 		bad := e
 		mutation(&bad)
 		g = AdmittedBuildGraph(product, []domain.Evidence{bad})
-		if g.Admitted || g.Paths != nil { t.Fatalf("mismatched inventory admitted: %+v", g) }
+		if g.Admitted || g.Paths != nil {
+			t.Fatalf("mismatched inventory admitted: %+v", g)
+		}
 	}
 }

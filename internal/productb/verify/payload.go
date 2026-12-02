@@ -257,6 +257,9 @@ func buildContextHashOf(o *triage.RecordedObservation, data, top map[string]any)
 	}
 	if sd := scopeDetailsMap(top); sd != nil {
 		if bc := mapOf(sd, "build_context"); bc != nil {
+			if targetHash := strOf(bc, "target_hash"); targetHash != "" {
+				return targetHash
+			}
 			return "sha256:" + shortHash(canonicalJSON(bc))
 		}
 	}

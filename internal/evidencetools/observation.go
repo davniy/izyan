@@ -7,8 +7,11 @@
 package evidencetools
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+
 	"github.com/davniy/izyan/internal/domain"
 )
 
@@ -118,6 +121,10 @@ const (
 	// EvidenceDepInvocation — a dep_invocation_state payload: in-module
 	// callers or an explicitly unbounded caller set are positive.
 	EvidenceDepInvocation EvidenceClass = "dep_invocation"
+	// EvidenceCallPath — a trace_call_path payload: only a resolved path
+	// whose every edge is COMPLETE and whose source is a recognized product
+	// entrypoint is positive. Partial chains and may-call hops are not.
+	EvidenceCallPath EvidenceClass = "call_path"
 )
 
 // valid reports whether the class is one of the registry's declared
@@ -125,7 +132,7 @@ const (
 // a silently inert contract.
 func (c EvidenceClass) valid() bool {
 	switch c {
-	case EvidenceNone, EvidenceSiteSet, EvidenceGovulncheck, EvidenceDepInvocation:
+	case EvidenceNone, EvidenceSiteSet, EvidenceGovulncheck, EvidenceDepInvocation, EvidenceCallPath:
 		return true
 	}
 	return false
@@ -184,6 +191,30 @@ func PositiveEvidence(class EvidenceClass, obs *Observation) bool {
 			return false
 		}
 		return d.CallersInsideModule > 0 || d.Unbounded
+	case EvidenceCallPath:
+		var d struct {
+			Resolved bool `json:"resolved"`
+			Path     *struct {
+				Complete            bool `json:"complete"`
+				EntrypointQualified bool `json:"entrypoint_qualified"`
+				Edges               []struct {
+					Completeness string `json:"completeness"`
+					Possible     bool   `json:"possible"`
+				} `json:"edges"`
+			} `json:"path"`
+		}
+		if err := json.Unmarshal(raw, &d); err != nil {
+			return false
+		}
+		if !d.Resolved || d.Path == nil || !d.Path.Complete || !d.Path.EntrypointQualified || len(d.Path.Edges) == 0 {
+			return false
+		}
+		for _, edge := range d.Path.Edges {
+			if edge.Completeness != string(CompletenessComplete) || edge.Possible {
+				return false
+			}
+		}
+		return true
 	default:
 		return false
 	}
@@ -216,23 +247,62 @@ type ScopeDetails struct {
 	CoverageRule     string            `json:"coverage_rule,omitempty"`
 	CoverageRuleVers string            `json:"coverage_rule_version,omitempty"`
 	InventoryRef     string            `json:"inventory_ref,omitempty"`
+	ReleaseScopeHash string            `json:"release_scope_hash,omitempty"`
 	Extra            map[string]string `json:"extra,omitempty"`
 }
 
 // BuildContext is the build configuration the analysis ran under.
 type BuildContext struct {
 	EffectiveBuild *domain.BuildContext `json:"effective_build,omitempty"`
-	GOOS       string   `json:"goos,omitempty"`
-	GOARCH     string   `json:"goarch,omitempty"`
-	CGOEnabled bool     `json:"cgo_enabled"`
-	BuildTags  []string `json:"build_tags,omitempty"`
-	GoVersion  string   `json:"go_version,omitempty"`
-	VendorMode bool     `json:"vendor_mode,omitempty"`
+	GOOS           string               `json:"goos,omitempty"`
+	GOARCH         string               `json:"goarch,omitempty"`
+	CGOEnabled     bool                 `json:"cgo_enabled"`
+	BuildTags      []string             `json:"build_tags,omitempty"`
+	GoVersion      string               `json:"go_version,omitempty"`
+	VendorMode     bool                 `json:"vendor_mode,omitempty"`
 	// Toolchain binds the check to the resolved toolchain identity —
 	// version when known, otherwise the binary path it ran through —
 	// so two observations taken under different toolchains can never
 	// share a build-context hash.
 	Toolchain string `json:"toolchain,omitempty"`
+	// TargetHash is the canonical digest of the independently pinned
+	// ProductTarget, when one was recorded. It is the one build identity
+	// shared by the evidence archive, the live verifier and replay; it does
+	// not depend on a session-local toolchain fallback.
+	TargetHash string `json:"target_hash,omitempty"`
+}
+
+// TargetBuildHash returns the canonical digest of one recorded product
+// target, or "" when no target is pinned. Every consumer that compares a
+// captured build context to a verification request uses this identity.
+func TargetBuildHash(target *domain.ProductTarget) string {
+	if target == nil {
+		return ""
+	}
+	raw, err := json.Marshal(target)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// PinnedBuildContextHash returns the identity stored with one recorded
+// scope_details.build_context. A pinned target digest wins; otherwise the
+// full context digest keeps the legacy no-target behavior.
+func PinnedBuildContextHash(bc *BuildContext) string {
+	if bc == nil {
+		return ""
+	}
+	if bc.TargetHash != "" {
+		return bc.TargetHash
+	}
+	raw, err := json.Marshal(bc)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 // ScopeLimits enumerates the limits that bounded the check. Fields are

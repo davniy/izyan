@@ -77,6 +77,9 @@ func (s *Session) findReferences(ctx context.Context, a symbolRefArgs) (*Observa
 	if err := a.valid(); err != nil {
 		return nil, err
 	}
+	if _, perr := s.probeSnapshot(ctx); perr != nil {
+		return nil, perr
+	}
 	ref := a.ref()
 	sites, err := s.Source.SearchSymbol(ctx, ref)
 	if err != nil {
@@ -106,6 +109,9 @@ type callersData struct {
 func (s *Session) findCallers(ctx context.Context, a symbolRefArgs) (*Observation, error) {
 	if err := a.valid(); err != nil {
 		return nil, err
+	}
+	if _, perr := s.probeSnapshot(ctx); perr != nil {
+		return nil, perr
 	}
 	ref := a.ref()
 	sites, err := s.Source.FindCallers(ctx, ref)
@@ -141,6 +147,9 @@ type mayCallersData struct {
 func (s *Session) findMayCallers(ctx context.Context, a symbolRefArgs) (*Observation, error) {
 	if err := a.valid(); err != nil {
 		return nil, err
+	}
+	if _, perr := s.probeSnapshot(ctx); perr != nil {
+		return nil, perr
 	}
 	ref := a.ref()
 	sites, partial, err := s.Source.MayCallSites(ctx, ref)
@@ -180,6 +189,9 @@ func (s *Session) findDepCallers(ctx context.Context, a symbolRefArgs) (*Observa
 	if err := a.valid(); err != nil {
 		return nil, err
 	}
+	if _, perr := s.probeSnapshot(ctx); perr != nil {
+		return nil, perr
+	}
 	ref := a.ref()
 	sites, err := s.Source.FindDepCallers(ctx, ref)
 	if err != nil {
@@ -198,6 +210,281 @@ func (s *Session) findDepCallers(ctx context.Context, a symbolRefArgs) (*Observa
 		callersData{CallSites: sites, Count: len(sites)}, sd, lims), nil
 }
 
+// ---- trace_call_path ----
+
+type traceCallPathArgs struct {
+	Package       string   `json:"package"`
+	Symbol        string   `json:"symbol,omitempty"`
+	Symbols       []string `json:"symbols,omitempty"`
+	SourcePackage string   `json:"source_package,omitempty"`
+	SourceSymbol  string   `json:"source_symbol,omitempty"`
+	Entrypoint    string   `json:"entrypoint,omitempty"`
+	Root          string   `json:"root,omitempty"`
+	MaxDepth      int      `json:"max_depth,omitempty"`
+	MaxNodes      int      `json:"max_nodes,omitempty"`
+}
+
+func (a traceCallPathArgs) valid() error {
+	if strings.TrimSpace(a.Package) == "" {
+		return fmt.Errorf("package is required")
+	}
+	hasSymbol := strings.TrimSpace(a.Symbol) != ""
+	hasSymbols := len(a.Symbols) > 0
+	if hasSymbol == hasSymbols {
+		return fmt.Errorf("exactly one of symbol or symbols is required")
+	}
+	if hasSymbols {
+		if len(a.Symbols) > goanalysis.MaxTraceCallPathTargets {
+			return fmt.Errorf("at most %d symbols are accepted per trace", goanalysis.MaxTraceCallPathTargets)
+		}
+		seen := map[string]bool{}
+		for _, symbol := range a.Symbols {
+			if strings.TrimSpace(symbol) == "" {
+				return fmt.Errorf("symbols must not contain empty symbols")
+			}
+			if seen[symbol] {
+				return fmt.Errorf("symbols contains duplicate %q", symbol)
+			}
+			seen[symbol] = true
+		}
+	}
+	if (a.SourcePackage == "") != (a.SourceSymbol == "") {
+		return fmt.Errorf("source_package and source_symbol must both be set or both omitted")
+	}
+	if a.SourcePackage != "" && strings.TrimSpace(a.Entrypoint) != "" {
+		return fmt.Errorf("source_package/source_symbol and entrypoint are mutually exclusive")
+	}
+	if a.MaxDepth < 0 || a.MaxNodes < 0 {
+		return fmt.Errorf("max_depth and max_nodes must be non-negative")
+	}
+	return nil
+}
+
+func (s *Session) traceCallPath(ctx context.Context, a traceCallPathArgs) (*Observation, error) {
+	if err := a.valid(); err != nil {
+		return nil, err
+	}
+	if len(a.Symbols) == 1 {
+		// A one-symbol symbols list is the historical single-target request;
+		// keep its data shape and closure semantics byte-compatible.
+		a.Symbol = a.Symbols[0]
+	}
+	if len(a.Symbols) > 1 {
+		return s.traceCallPaths(ctx, a)
+	}
+	if _, perr := s.probeSnapshot(ctx); perr != nil {
+		return nil, perr
+	}
+	census, censusLims := s.traceReleaseCensus(ctx)
+	q := goanalysis.TraceCallPathQuery{
+		Target:     domain.SymbolRef{Package: a.Package, Symbol: a.Symbol},
+		Entrypoint: a.Entrypoint,
+		Root:       a.Root,
+		MaxDepth:   a.MaxDepth,
+		MaxNodes:   a.MaxNodes,
+		Release:    census,
+	}
+	if a.SourcePackage != "" {
+		q.Source = &domain.SymbolRef{Package: a.SourcePackage, Symbol: a.SourceSymbol}
+	}
+	res, err := s.Source.TraceCallPath(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	sd, lims, serr := s.sourceScope(ctx, a.Package+"."+a.Symbol)
+	if serr != nil {
+		return nil, serr
+	}
+	lims = append(lims, censusLims...)
+	if census != nil && census.Complete {
+		sd.ReleaseScopeHash = census.ScopeHash
+	}
+	lims = append(lims, res.Limitations...)
+	sd.CoverageRule = "resolved reverse call path from a product entrypoint to the target, with every edge statically resolved"
+	if res.Closure == goanalysis.CallGraphClosureClosed {
+		sd.CoverageRule = "closed reverse static caller graph over the loaded product and dependency scope; every traversed hop is resolved"
+	}
+	if res.Closure == goanalysis.CallGraphClosureClosed && res.ReleaseBound {
+		sd.CoverageRule = "closed reverse static caller graph bound to the selected release import census; every traversed hop is resolved"
+	}
+	sd.Limits = &ScopeLimits{HopBudget: res.MaxDepth, OutputTruncated: res.Truncated && !res.Resolved && res.Closure != goanalysis.CallGraphClosureClosed}
+	lims = append(lims,
+		"trace_call_path reports a source call chain, not attacker control, runtime configuration, or execution in a shipped binary; a PARTIAL hop is a candidate relationship and never a proven call")
+
+	fact, completeness := traceCallPathFact(a.Package+"."+a.Symbol, res)
+	return s.ok("trace_call_path", fact,
+		fmt.Sprintf("bounded reverse call graph over product packages of %s, the target's dependency module and retained dependency packages", s.SnapshotRoot),
+		completeness, res, sd, lims), nil
+}
+
+// traceCallPathFact renders one target's measurement. It is shared by the
+// single and batched handlers so a target's fact is identical in either
+// request shape and no target inherits another target's outcome.
+func traceCallPathFact(target string, res goanalysis.TraceCallPathResult) (string, Completeness) {
+	completeness := CompletenessPartial
+	fact := ""
+	switch {
+	case res.Resolved && res.Path != nil:
+		completeness = CompletenessComplete
+		fact = fmt.Sprintf("COMPLETE call path from product entrypoint %s.%s to %s (%d edge(s))",
+			res.Path.Source.Package, res.Path.Source.Symbol, target, len(res.Path.Edges))
+	case res.StaticPathAbsent:
+		// A closed walk with no resolved path is a complete negative
+		// measurement of the loaded static caller graph, never a
+		// product-wide safety verdict.
+		completeness = CompletenessComplete
+		fact = fmt.Sprintf("CLOSED static caller graph: no path from a recognized product entrypoint to %s (%d edge(s) discovered, %d frontier node(s))",
+			target, len(res.Edges), len(res.Frontier))
+	case res.Path != nil && res.Path.Complete:
+		fact = fmt.Sprintf("COMPLETE call chain from %s.%s to %s (%d edge(s)); source is not a recognized product entrypoint",
+			res.Path.Source.Package, res.Path.Source.Symbol, target, len(res.Path.Edges))
+	case res.Path != nil:
+		fact = fmt.Sprintf("PARTIAL call chain from %s.%s to %s (%d edge(s), %d unresolved hop(s))",
+			res.Path.Source.Package, res.Path.Source.Symbol, target, len(res.Path.Edges), res.Path.PartialEdges)
+	default:
+		fact = fmt.Sprintf("no call path from a product entrypoint to %s within the caps (closure %s, %d edge(s) discovered, %d frontier node(s))",
+			target, res.Closure, len(res.Edges), len(res.Frontier))
+	}
+	return fact, completeness
+}
+
+// traceCallPathTargetData is one target of a batched trace. It embeds the
+// complete per-target result so downstream projections read each subject's
+// closure/path/absence independently instead of parsing a shared summary.
+type traceCallPathTargetData struct {
+	Package      string                          `json:"package"`
+	Symbol       string                          `json:"symbol"`
+	Fact         string                          `json:"fact,omitempty"`
+	Completeness Completeness                    `json:"completeness,omitempty"`
+	Error        string                          `json:"error,omitempty"`
+	Limitations  []string                        `json:"limitations,omitempty"`
+	Result       *goanalysis.TraceCallPathResult `json:"result,omitempty"`
+}
+
+type traceCallPathsData struct {
+	Package  string                         `json:"package"`
+	Symbols  []string                       `json:"symbols"`
+	Targets  []traceCallPathTargetData      `json:"targets"`
+	Stats    goanalysis.TraceCallPathsStats `json:"stats"`
+	MaxDepth int                            `json:"max_depth"`
+	MaxNodes int                            `json:"max_nodes"`
+}
+
+// traceCallPaths answers a multi-symbol request with one shared graph walk.
+// Every target keeps its own result, closure and limitations; the observation
+// is a container and must never be read as a single subject's fact.
+func (s *Session) traceCallPaths(ctx context.Context, a traceCallPathArgs) (*Observation, error) {
+	if _, perr := s.probeSnapshot(ctx); perr != nil {
+		return nil, perr
+	}
+	census, censusLims := s.traceReleaseCensus(ctx)
+	targets := make([]domain.SymbolRef, 0, len(a.Symbols))
+	for _, symbol := range a.Symbols {
+		targets = append(targets, domain.SymbolRef{Package: a.Package, Symbol: symbol})
+	}
+	q := goanalysis.TraceCallPathsQuery{
+		Targets:    targets,
+		Entrypoint: a.Entrypoint,
+		Root:       a.Root,
+		MaxDepth:   a.MaxDepth,
+		MaxNodes:   a.MaxNodes,
+		Release:    census,
+	}
+	if a.SourcePackage != "" {
+		q.Source = &domain.SymbolRef{Package: a.SourcePackage, Symbol: a.SourceSymbol}
+	}
+	res, err := s.Source.TraceCallPaths(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	sd, lims, serr := s.sourceScope(ctx, a.Package)
+	if serr != nil {
+		return nil, serr
+	}
+	lims = append(lims, censusLims...)
+	if census != nil && census.Complete {
+		sd.ReleaseScopeHash = census.ScopeHash
+	}
+	lims = append(lims,
+		"this batched trace is a container: every target in data.targets carries its own closure/path/absence and limitations; a fact must never be derived across targets",
+		"trace_call_path reports a source call chain, not attacker control, runtime configuration, or execution in a shipped binary; a PARTIAL hop is a candidate relationship and never a proven call")
+
+	data := traceCallPathsData{
+		Package:  a.Package,
+		Symbols:  append([]string(nil), a.Symbols...),
+		Stats:    res.Stats,
+		MaxDepth: res.MaxDepth,
+		MaxNodes: res.MaxNodes,
+	}
+	resolved, absent, errored, completeEntries := 0, 0, 0, 0
+	for _, target := range res.Targets {
+		entry := traceCallPathTargetData{
+			Package: target.Target.Package,
+			Symbol:  target.Target.Symbol,
+		}
+		entry.Limitations = append([]string(nil), censusLims...)
+		if target.Error != "" {
+			errored++
+			entry.Error = target.Error
+			entry.Completeness = CompletenessUnknown
+			entry.Limitations = append(entry.Limitations,
+				"target resolution failed; this target contributes no reachability fact: "+target.Error)
+			data.Targets = append(data.Targets, entry)
+			continue
+		}
+		result := target.Result
+		entry.Fact, entry.Completeness = traceCallPathFact(entry.Package+"."+entry.Symbol, result)
+		entry.Result = &result
+		entry.Limitations = append(entry.Limitations, result.Limitations...)
+		if result.Resolved {
+			resolved++
+		}
+		if result.StaticPathAbsent {
+			absent++
+		}
+		if entry.Completeness == CompletenessComplete {
+			completeEntries++
+		}
+		data.Targets = append(data.Targets, entry)
+	}
+	completeness := CompletenessPartial
+	switch {
+	case len(data.Targets) > 0 && completeEntries == len(data.Targets):
+		completeness = CompletenessComplete
+	case completeEntries == 0:
+		completeness = CompletenessUnknown
+	}
+	truncated := false
+	for _, entry := range data.Targets {
+		if entry.Result != nil && entry.Result.Truncated && !entry.Result.Resolved &&
+			entry.Result.Closure != goanalysis.CallGraphClosureClosed {
+			truncated = true
+		}
+	}
+	sd.CoverageRule = "per-target reverse static caller measurements over one shared loaded release scope; each target carries its own closure and path/absence"
+	if len(data.Targets) > 0 && completeEntries == len(data.Targets) {
+		sd.CoverageRule = "per-target closed reverse static caller measurements over one shared loaded release scope; each target carries its own resolved path or scoped absence"
+	}
+	sd.Limits = &ScopeLimits{HopBudget: res.MaxDepth, OutputTruncated: truncated}
+	if sd.Extra == nil {
+		sd.Extra = map[string]string{}
+	}
+	sd.Extra["batch_package"] = a.Package
+	sd.Extra["batch_symbols"] = strings.Join(a.Symbols, ",")
+	sd.Extra["batch_graph_walks"] = fmt.Sprint(res.Stats.GraphWalks)
+
+	fact := fmt.Sprintf("batched reverse trace for %d symbol(s) in %s: %d resolved complete path(s), %d closed static absence(s), %d unresolved or errored; one shared caller walk (%d expansion(s), %d reused, %d batched scan(s))",
+		len(data.Targets), a.Package, resolved, absent, len(data.Targets)-resolved-absent,
+		res.Stats.Expansions, res.Stats.ReusedExpansions, res.Stats.BatchedCallerScans)
+	if errored > 0 {
+		lims = append(lims, fmt.Sprintf("%d target(s) failed to resolve; their entries carry explicit errors and no fact", errored))
+	}
+	lims = append(lims, res.Limitations...)
+	return s.ok("trace_call_path", fact,
+		fmt.Sprintf("shared reverse call graph over product packages of %s, the targets' dependency scope and retained dependency packages", s.SnapshotRoot),
+		completeness, data, sd, lims), nil
+}
+
 // ---- find_entrypoints ----
 
 type entrypointsData struct {
@@ -206,6 +493,9 @@ type entrypointsData struct {
 }
 
 func (s *Session) findEntrypoints(ctx context.Context) (*Observation, error) {
+	if _, perr := s.probeSnapshot(ctx); perr != nil {
+		return nil, perr
+	}
 	eps, err := s.Source.FindEntrypoints(ctx)
 	if err != nil {
 		return nil, err
@@ -221,6 +511,42 @@ func (s *Session) findEntrypoints(ctx context.Context) (*Observation, error) {
 		fmt.Sprintf("product packages of %s", s.SnapshotRoot),
 		CompletenessPartial,
 		entrypointsData{Entrypoints: eps, Count: len(eps)}, sd, lims), nil
+}
+
+// ---- find_listeners ----
+
+type listenerSitesData struct {
+	Sites []domain.ExposureFact `json:"sites"`
+	Count int                   `json:"count"`
+}
+
+// findListeners enumerates every product-side network listener/server launch
+// as a typed call site. It is a census input: the caller still has to inspect
+// each launch path's guard/default/override evidence before a negative.
+func (s *Session) findListeners(ctx context.Context) (*Observation, error) {
+	if _, perr := s.probeSnapshot(ctx); perr != nil {
+		return nil, perr
+	}
+	sites, err := s.Source.ListenSites(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sd, lims, serr := s.sourceScope(ctx, "")
+	if serr != nil {
+		return nil, serr
+	}
+	completeness := CompletenessComplete
+	if len(sd.SkippedPackages) > 0 {
+		completeness = CompletenessPartial
+	}
+	lims = append(lims,
+		"listener census covers loaded product packages only; dynamic or external server processes are outside this static census",
+		"a listener call site is not proof of deployment exposure or of an enabled configuration")
+	return s.ok("find_listeners",
+		fmt.Sprintf("%d product listener/server launch site(s) found", len(sites)),
+		fmt.Sprintf("loaded product packages of %s", s.SnapshotRoot),
+		completeness,
+		listenerSitesData{Sites: sites, Count: len(sites)}, sd, lims), nil
 }
 
 // ---- read_function ----

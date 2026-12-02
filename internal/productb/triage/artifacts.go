@@ -154,6 +154,20 @@ type RunArtifacts struct {
 	CatalogBindingPath   string
 	AuditPath            string
 	RunID                string
+
+	// LLM-first decision-package.v5 provenance artifacts. They stay empty
+	// for historical v3/v4 runs.
+	AgentManifestPath        string
+	AgentRecommendationPath  string
+	AgentTranscriptsPath     string
+	AgentBlindAssessmentPath string
+	AgentRevealPath          string
+	AgentReviewPath          string
+	AgentRawReviewPath       string
+	AgentVerificationPath    string
+	AgentResolutionPath      string
+	AgentObservationPaths    map[string]string
+	AgentReplayPath          string
 }
 
 type factGateDocument struct {
@@ -613,7 +627,9 @@ func (w ArtifactWriter) WriteDecision(ctx context.Context, outDir string, pkg De
 	}
 	if w.Stdout != nil {
 		readiness := ""
-		if pkg.HumanReviewPlan != nil { readiness = " readiness=" + pkg.HumanReviewPlan.Readiness }
+		if pkg.HumanReviewPlan != nil {
+			readiness = " readiness=" + pkg.HumanReviewPlan.Readiness
+		}
 		fmt.Fprintf(w.Stdout, "triage %s action=%s support=%s machine=%s%s decision=%s\n",
 			pkg.FindingID, orDash(string(pkg.ProposedAction.Kind)), orDash(string(pkg.Support.Level)),
 			orDash(string(pkg.MachineDisposition.Recommendation)), readiness, decisionMDPath)
@@ -952,7 +968,11 @@ type stage0Document struct {
 	ReleaseToolchain     ReleaseToolchainFact         `json:"release_toolchain"`
 	Toolchain            toolchain.Toolchain          `json:"toolchain"`
 	PackageCheck         PackageCheckResult           `json:"package_check"`
-	Validation           IntakeValidation             `json:"validation"`
+	// Dependency is the typed advisory/version fact. It records the version
+	// basis explicitly so a declared requirement is never read as a shipped
+	// build fact.
+	Dependency *DependencyApplicability `json:"dependency_applicability,omitempty"`
+	Validation IntakeValidation         `json:"validation"`
 	// Investigation is the metadata projection of every captured advisory
 	// record/fix the run actually considered (manifest-supplied plus the
 	// Stage 0 selected frozen document). Complete bytes live under
@@ -960,8 +980,9 @@ type stage0Document struct {
 	Investigation *InvestigationProjection `json:"investigation,omitempty"`
 	// BuildTarget is the single product build selection this resolution
 	// identified; absent means no product target was supplied.
-	BuildTarget *domain.ProductTarget `json:"build_target,omitempty"`
-	Limitations []string              `json:"limitations,omitempty"`
+	BuildTarget       *domain.ProductTarget `json:"build_target,omitempty"`
+	MeasuredBuildHash string                `json:"measured_build_hash,omitempty"`
+	Limitations       []string              `json:"limitations,omitempty"`
 }
 
 // domain is used only for the persisted advisory projection in stage0.json.
@@ -1055,13 +1076,15 @@ func writeStage0Files(ctx context.Context, dir string, res Stage0Result, finding
 			}
 			return AdvisoryProjection{}
 		}(),
-		ReleaseToolchain: res.ReleaseToolchain,
-		Toolchain:        res.Toolchain,
-		PackageCheck:     res.PackageCheck,
-		Validation:       res.Validation,
-		Investigation:    investigationProjectionPtr(res.Investigation),
-		BuildTarget:      cloneBuildTarget(res.BuildTarget),
-		Limitations:      res.Limitations,
+		ReleaseToolchain:  res.ReleaseToolchain,
+		Toolchain:         res.Toolchain,
+		PackageCheck:      res.PackageCheck,
+		Dependency:        res.Dependency,
+		Validation:        res.Validation,
+		Investigation:     investigationProjectionPtr(res.Investigation),
+		BuildTarget:       cloneBuildTarget(res.BuildTarget),
+		MeasuredBuildHash: res.Materials.PrerequisiteBuildHash(res.Snapshot.ContentHash),
+		Limitations:       res.Limitations,
 	}
 	return writeJSONAtomicRedacted(ctx, filepath.Join(dir, "stage0.json"), doc)
 }

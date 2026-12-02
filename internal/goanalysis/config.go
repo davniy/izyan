@@ -236,9 +236,54 @@ func (ix *Index) checkCallSiteGuardLocked(ctx context.Context, site domain.CallS
 			if gated || deadCode {
 				return gated, deadCode, condSrc, nil
 			}
+			// A dominant early return is a guard for the remainder of the
+			// function. It is still a typed AST/config condition, not text
+			// proximity: only an if whose body unconditionally returns and
+			// whose condition evaluates as config-bound/dead qualifies.
+			if early, earlyDetail := ix.dominantEarlyReturnGuard(ctx, pkg, enc, site); early {
+				return true, false, earlyDetail, nil
+			}
 		}
 	}
 	return false, false, "", nil
+}
+
+func (ix *Index) dominantEarlyReturnGuard(ctx context.Context, pkg *packages.Package, enc *ast.FuncDecl, site domain.CallSite) (bool, string) {
+	if enc.Body == nil {
+		return false, ""
+	}
+	for _, stmt := range enc.Body.List {
+		early, ok := stmt.(*ast.IfStmt)
+		if !ok || early.Body == nil || early.Else != nil ||
+			ix.fset.Position(early.End()).Line >= site.Line {
+			continue
+		}
+		if !blockAlwaysReturns(early.Body) {
+			continue
+		}
+		gated, dead, detail := ix.evalGuardCondition(ctx, pkg, enc, early.Cond, site)
+		if gated || dead {
+			if detail == "" {
+				detail = fmt.Sprintf("%s:%d guarded by a dominant early-return config condition", site.File, site.Line)
+			}
+			return true, detail
+		}
+	}
+	return false, ""
+}
+
+func blockAlwaysReturns(block *ast.BlockStmt) bool {
+	if block == nil || len(block.List) == 0 {
+		return false
+	}
+	last := block.List[len(block.List)-1]
+	switch statement := last.(type) {
+	case *ast.ReturnStmt:
+		return true
+	case *ast.BlockStmt:
+		return blockAlwaysReturns(statement)
+	}
+	return false
 }
 
 func (ix *Index) evalGuardCondition(ctx context.Context, pkg *packages.Package, enc *ast.FuncDecl, cond ast.Expr, site domain.CallSite) (bool, bool, string) {

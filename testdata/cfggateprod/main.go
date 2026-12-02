@@ -46,3 +46,19 @@ func callVulnerableDynamic() {
 		vuln.Parse("dynamic")
 	}
 }
+
+func callAfterEarlyReturn() {
+	if os.Getenv("DYNAMIC_FEATURE") != "true" {
+		return
+	}
+	vuln.Parse("after-return")
+}
+
+func callAfterConditionalReturn(another bool) {
+	if os.Getenv("DYNAMIC_FEATURE") != "true" {
+		if another {
+			return
+		}
+	}
+	vuln.Parse("after-conditional-return")
+}

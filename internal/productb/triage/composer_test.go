@@ -2,6 +2,8 @@ package triage
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -558,5 +560,352 @@ func TestComposerDemotesUnstableVerifiedProof(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("unstable proof has no stability demotion: %v", unstable.MachineDisposition.Demotions)
+	}
+}
+
+// agentCompositionFixture adapts the shared deterministic fixture to the
+// assessment.v4 contract and builds one complete agent_auto evidence set
+// whose only assertion results are UNVERIFIED. It deliberately has no
+// falsifier proposals.
+func agentCompositionFixture(t *testing.T) (Stage0Result, AgentAssessment, AgentEvidenceInput) {
+	t.Helper()
+	s0 := goodStage0()
+	s0.Materials.Deploy = &DeployFacts{Perimeter: "unknown"}
+	legacy := goodAssessment()
+	candidate := AgentAssessment{
+		SchemaVersion: AssessmentV4SchemaVersion,
+		FindingID:     legacy.FindingID,
+		Verdict:       legacy.Verdict,
+		Summary:       legacy.Summary,
+		Mechanism:     "the captured module graph does not include the affected package",
+		Confidence: DecisionConfidence{
+			Level:  DecisionConfidenceHigh,
+			Reason: "the exclusion is grounded in the captured module graph",
+		},
+		Claims:         legacy.Claims,
+		Evidence:       legacy.Evidence,
+		ProposedAction: legacy.ProposedAction,
+		NegativeArgument: &NegativeArgument{
+			Prerequisite:           "the affected package is linked into the captured build",
+			Necessity:              "the advisory requires the vulnerable implementation to run",
+			SupportingClaimIDs:     []string{"c1"},
+			SupportingEvidenceRefs: []string{"ev-1"},
+			AlternativeImplementations: []string{
+				"a vendored copy of the affected package",
+			},
+			AlternativeEntrypoints: []string{
+				"the captured command entrypoint",
+			},
+			AlternativeDispatchPaths: []string{
+				"interface dispatch through a registered component",
+			},
+			AlternativeConfigurationPaths: []string{
+				"a configuration switch that enables the package",
+			},
+			GeneratedArtifactsConsidered: []string{
+				"generated bindings under the captured tree",
+			},
+			StrongestCounterexample: "a second module-graph edge includes the affected package",
+			DisconfirmationAttempts: []DisconfirmationAttempt{{
+				ClaimID:      "c1",
+				Method:       DisconfirmationSourceInspection,
+				Description:  "inspected the complete captured module graph",
+				ToolCallID:   "investigator-call-1",
+				EvidenceRefs: []string{"ev-1"},
+				Outcome:      DisconfirmationNoCounterexample,
+			}},
+		},
+	}
+	blind := candidate
+	blind.Summary = "the blind inspection independently found no shipping path"
+
+	deterministic, err := Composer{}.ComposeWithEvidence(
+		context.Background(), s0, legacy, completeValidation(), EvidenceInput{})
+	if err != nil {
+		t.Fatalf("deterministic fixture composition: %v", err)
+	}
+	buildContext := "captured-build"
+	verification := NewVerificationReport(legacy.FindingID, deterministic.Scope.SnapshotHash, buildContext, nil, nil)
+	review := AdversarialReview{
+		SchemaVersion:           AdversarialReviewSchemaVersion,
+		CandidateAssessmentHash: CanonicalAgentAssessmentHash(candidate),
+		BlindAssessmentHash:     CanonicalAgentAssessmentHash(blind),
+		ReviewedClaimIDs:        []string{"c1"},
+		Decision:                AdversarialReviewAccept,
+		Verdict:                 VerdictNotExploitable,
+		Confidence: DecisionConfidence{
+			Level:  DecisionConfidenceHigh,
+			Reason: "the decisive exclusion survived an independent source inspection",
+		},
+		DisconfirmationAttempts: []DisconfirmationAttempt{{
+			ClaimID:     "c1",
+			Method:      DisconfirmationSourceInspection,
+			Description: "reopened the captured module graph and entrypoints",
+			ToolCallID:  "reviewer-call-1",
+			Outcome:     DisconfirmationNoCounterexample,
+		}},
+	}
+	return s0, candidate, AgentEvidenceInput{
+		BlindAssessment:        &blind,
+		Review:                 &review,
+		Verification:           verification,
+		InvestigatorSessionID:  "session-investigator-compose",
+		BlindReviewerSessionID: "session-blind-compose",
+		BuildContext:           buildContext,
+		EvidenceIntegrityValid: true,
+		ArtifactsPersisted:     true,
+		ReviewerConfigured:     true,
+	}
+}
+
+// transitiveAgentFixture extends agentCompositionFixture with a c8 -> ... ->
+// c1 dependency chain. The proposed action names only the root c8, while the
+// derived premise set and the resolution must pin all eight claims. The
+// resulting legacy human plan exceeds the seven-premise first-screen limit and
+// therefore marks itself NOT_DECISION_READY; that presentation diagnostic must
+// not rewrite the investigator's unconditional CLOSE.
+func transitiveAgentFixture(t *testing.T) (Stage0Result, AgentAssessment, AgentEvidenceInput) {
+	t.Helper()
+	s0, candidate, evidence := agentCompositionFixture(t)
+	candidate.Claims = append([]Claim(nil), candidate.Claims...)
+	for i := 2; i <= 8; i++ {
+		candidate.Claims = append(candidate.Claims, Claim{
+			ID:               fmt.Sprintf("c%d", i),
+			Statement:        fmt.Sprintf("dependency step %d follows from the recorded module graph", i),
+			Basis:            PremiseInterpreted,
+			Subject:          fmt.Sprintf("dependency step %d", i),
+			Scope:            "recorded module graph",
+			DecisionRelevant: true,
+			DependsOn:        []string{fmt.Sprintf("c%d", i-1)},
+		})
+	}
+	candidate.ProposedAction.DecisiveClaimIDs = []string{"c8"}
+
+	blind := *evidence.BlindAssessment
+	blind.Claims = append([]Claim(nil), candidate.Claims...)
+	blind.ProposedAction.DecisiveClaimIDs = []string{"c8"}
+
+	review := *evidence.Review
+	review.ReviewedClaimIDs = []string{"c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"}
+	review.CandidateAssessmentHash = CanonicalAgentAssessmentHash(candidate)
+	review.BlindAssessmentHash = CanonicalAgentAssessmentHash(blind)
+
+	evidence.BlindAssessment = &blind
+	evidence.Review = &review
+	return s0, candidate, evidence
+}
+
+// TestComposeAgentDecisionTransitiveClosure pins two composition boundaries
+// together: the resolution carries the complete transitive decisive closure
+// while the preserved action keeps its original root, and the legacy
+// seven-premise human presentation limit cannot turn an automatically
+// authorized CLOSE into KEEP_OPEN.
+func TestComposeAgentDecisionTransitiveClosure(t *testing.T) {
+	s0, candidate, evidence := transitiveAgentFixture(t)
+	pkg, err := Composer{DecisionMode: DecisionModeAgentAuto}.ComposeAgentDecision(
+		context.Background(), s0, candidate, completeValidation(), evidence)
+	if err != nil {
+		t.Fatalf("ComposeAgentDecision: %v", err)
+	}
+	if err := pkg.Validate(); err != nil {
+		t.Fatalf("composed v5 package invalid: %v", err)
+	}
+	closure := []string{"c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"}
+	if len(pkg.Premises) != len(closure) {
+		t.Fatalf("premises = %d, want %d", len(pkg.Premises), len(closure))
+	}
+	if !sameStringSetList(pkg.Resolution.DecisiveClaimIDs, closure) {
+		t.Fatalf("resolution decisive claims = %v, want complete closure %v", pkg.Resolution.DecisiveClaimIDs, closure)
+	}
+	if pkg.ProposedAction == nil || !sameStringSetList(pkg.ProposedAction.DecisiveClaimIDs, []string{"c8"}) {
+		t.Fatalf("preserved action roots = %+v, want [c8]", pkg.ProposedAction)
+	}
+	if pkg.ProposedAction.Kind != HumanActionClose {
+		t.Fatalf("preserved action = %s, want CLOSE", pkg.ProposedAction.Kind)
+	}
+	if pkg.ProposedAction.Instruction != candidate.ProposedAction.Instruction {
+		t.Fatalf("preserved action instruction was rewritten: %q", pkg.ProposedAction.Instruction)
+	}
+	if pkg.Resolution.Action != ResolutionActionClose || !pkg.Resolution.Authorized ||
+		pkg.Resolution.Authority != ResolutionAuthorityAgentAuto {
+		t.Fatalf("resolution = %+v, want authorized CLOSE", pkg.Resolution)
+	}
+	if pkg.HumanReviewPlan == nil || pkg.HumanReviewPlan.Readiness != string(HumanBranchNotDecisionReady) {
+		t.Fatalf("fixture must expose the legacy NOT_DECISION_READY presentation diagnostic: %+v", pkg.HumanReviewPlan)
+	}
+}
+
+// TestComposeAgentDecisionDiagnosticsOnly pins the one-authority cutover in
+// composition: the deterministic recommendation can stay UNCHANGED or
+// DIVERGE_HUMAN and still not veto an otherwise valid agent resolution. The
+// v5 package publishes the resolution and has no automation field at all.
+func TestComposeAgentDecisionDiagnosticsOnly(t *testing.T) {
+	s0, candidate, evidence := agentCompositionFixture(t)
+	pkg, err := Composer{DecisionMode: DecisionModeAgentAuto}.ComposeAgentDecision(
+		context.Background(), s0, candidate, completeValidation(), evidence)
+	if err != nil {
+		t.Fatalf("ComposeAgentDecision: %v", err)
+	}
+	if err := pkg.Validate(); err != nil {
+		t.Fatalf("composed v5 package invalid: %v", err)
+	}
+	if pkg.Resolution.Outcome != ResolutionOutcomeDecided ||
+		pkg.Resolution.Verdict != ResolutionVerdictNotExploitable ||
+		pkg.Resolution.Action != ResolutionActionClose ||
+		pkg.Resolution.Authority != ResolutionAuthorityAgentAuto ||
+		!pkg.Resolution.Authorized {
+		t.Fatalf("resolution = %+v", pkg.Resolution)
+	}
+	if pkg.DeterministicAssessment == nil {
+		t.Fatal("deterministic diagnostics were dropped")
+	}
+	if pkg.DeterministicAssessment.Recommendation != RecommendationUnchanged {
+		t.Fatalf("fixture deterministic recommendation = %s, want the non-reducing diagnostic",
+			pkg.DeterministicAssessment.Recommendation)
+	}
+	if len(pkg.FalsifierProofs) != 0 {
+		t.Fatalf("fixture unexpectedly carries falsifier proofs: %+v", pkg.FalsifierProofs)
+	}
+	raw, err := json.Marshal(pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"automation"`) {
+		t.Fatalf("v5 package carries a machine automation authority:\n%s", raw)
+	}
+	if !strings.Contains(string(raw), `"resolution"`) {
+		t.Fatal("v5 package does not publish a resolution")
+	}
+	md := string(RenderAgentDecisionMarkdown(pkg))
+	for _, want := range []string{"Exploitability: **NOT_EXPLOITABLE (NO)**", "Evidence class: SUPPORTED", "## Audit detail", "AGENT_AUTO"} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("v5 markdown lacks %q:\n%s", want, md)
+		}
+	}
+	if strings.Contains(md, "Automation: ALLOW") || strings.Contains(md, "Automation: WARN") {
+		t.Fatalf("v7 markdown still presents machine automation as authority:\n%s", md)
+	}
+}
+
+// TestComposeAgentDecisionTerminalFailure shows a technical failure remains
+// publishable without fabricating a judgment, action, premise or support.
+func TestComposeAgentDecisionTerminalFailure(t *testing.T) {
+	s0, candidate, evidence := agentCompositionFixture(t)
+	evidence.TechnicalFailureReason = "provider refused before the final response"
+	pkg, err := Composer{DecisionMode: DecisionModeAgentAuto}.ComposeAgentDecision(
+		context.Background(), s0, candidate, completeValidation(), evidence)
+	if err != nil {
+		t.Fatalf("ComposeAgentDecision: %v", err)
+	}
+	if err := pkg.Validate(); err != nil {
+		t.Fatalf("terminal v5 package invalid: %v", err)
+	}
+	if pkg.Resolution.Outcome != ResolutionOutcomeFailed || pkg.Resolution.Authorized {
+		t.Fatalf("terminal resolution = %+v", pkg.Resolution)
+	}
+	if pkg.Judgment != nil || pkg.ProposedAction != nil || pkg.Support != nil || pkg.DeterministicAssessment != nil {
+		t.Fatalf("terminal failure fabricated substantive artifacts: %+v", pkg)
+	}
+}
+
+// TestComposeAgentDecisionTerminalInvalidDecisive: an INVALID decisive
+// claim check produces an operational INPUT_UNAVAILABLE resolution. The
+// primary answer must follow it to NOT_ASSESSED instead of publishing a
+// definite answer beside a terminal resolution.
+func TestComposeAgentDecisionTerminalInvalidDecisive(t *testing.T) {
+	s0, candidate, evidence := agentCompositionFixture(t)
+	assertion := ClaimCheckAssertion{
+		ID: "a1", ClaimID: "c1", Predicate: "source.symbol_present",
+		Subject:  ClaimCheckSubject{Kind: "symbol", Name: "example.com/vuln.Parse"},
+		Expected: ClaimCheckHolds, Scope: "product", EvidenceRefs: []string{"ev-1"},
+	}
+	candidate.ClaimCheckAssertions = []ClaimCheckAssertion{assertion}
+	evidence.Review.CandidateAssessmentHash = CanonicalAgentAssessmentHash(candidate)
+	evidence.Verification = NewVerificationReport(candidate.FindingID, s0.Snapshot.ContentHash, evidence.BuildContext,
+		[]ClaimCheckResult{{
+			Owner: VerificationOwner{
+				Role: VerificationRoleInvestigator, AssessmentHash: CanonicalAgentAssessmentHash(candidate),
+				SessionID: evidence.InvestigatorSessionID,
+			},
+			Assertion: assertion,
+			Status:    ClaimCheckInvalid,
+			Reason:    "the decisive check could not be evaluated",
+		}}, nil)
+	pkg, err := Composer{DecisionMode: DecisionModeAgentAuto}.ComposeAgentDecision(
+		context.Background(), s0, candidate, completeValidation(), evidence)
+	if err != nil {
+		t.Fatalf("ComposeAgentDecision: %v", err)
+	}
+	if pkg.Resolution.Outcome != ResolutionOutcomeInputUnavailable {
+		t.Fatalf("resolution = %+v, want INPUT_UNAVAILABLE", pkg.Resolution)
+	}
+	if pkg.Triage == nil || pkg.Triage.Status != TriageStatusNotAssessed ||
+		pkg.Triage.Exploitability != "" || pkg.Triage.Basis != TriageBasisInsufficientEvidence {
+		t.Fatalf("terminal triage = %+v", pkg.Triage)
+	}
+	if err := pkg.Validate(); err != nil {
+		t.Fatalf("terminal v7 package does not validate: %v", err)
+	}
+}
+
+// TestComposeAnsweredHeadlineSurvivesTerminalResolution is the v7
+// composition contract exposed by the live Caddy capture: acquisition can
+// establish an ANSWERED headline even when the first model/verifier
+// qualification is INPUT_UNAVAILABLE. The resolution stays non-decided and
+// without authority; the answered status, evidence class and references are
+// preserved.
+func TestComposeAnsweredHeadlineSurvivesTerminalResolution(t *testing.T) {
+	s0, candidate, evidence := agentCompositionFixture(t)
+	assertion := ClaimCheckAssertion{
+		ID: "a1", ClaimID: "c1", Predicate: "source.symbol_present",
+		Subject:  ClaimCheckSubject{Kind: "symbol", Name: "example.com/vuln.Parse"},
+		Expected: ClaimCheckHolds, Scope: "product", EvidenceRefs: []string{"ev-1"},
+	}
+	candidate.ClaimCheckAssertions = []ClaimCheckAssertion{assertion}
+	evidence.Review.CandidateAssessmentHash = CanonicalAgentAssessmentHash(candidate)
+	evidence.Verification = NewVerificationReport(candidate.FindingID, s0.Snapshot.ContentHash, evidence.BuildContext,
+		[]ClaimCheckResult{{
+			Owner: VerificationOwner{
+				Role: VerificationRoleInvestigator, AssessmentHash: CanonicalAgentAssessmentHash(candidate),
+				SessionID: evidence.InvestigatorSessionID,
+			},
+			Assertion: assertion,
+			Status:    ClaimCheckInvalid,
+			Reason:    "the decisive check could not be evaluated",
+		}}, nil)
+	acq := EvidenceAcquisition{
+		SchemaVersion: EvidenceAcquisitionSchemaVersionV1,
+		FindingID:     candidate.FindingID,
+		Findings: []AcquisitionFinding{{
+			Kind:         AcquisitionFindingProductServerRole,
+			Subject:      "example.com/vuln",
+			Qualified:    true,
+			Detail:       "product source calls the dependency server API",
+			EvidenceRefs: []string{"sha256:acquired-server-role"},
+		}},
+	}
+	acq.Hash = CanonicalAcquisitionHash(acq)
+	evidence.Acquisition = &acq
+	pkg, err := Composer{DecisionMode: DecisionModeAgentAuto}.ComposeAgentDecision(
+		context.Background(), s0, candidate, completeValidation(), evidence)
+	if err != nil {
+		t.Fatalf("ComposeAgentDecision: %v", err)
+	}
+	if pkg.Triage == nil || pkg.Triage.Status != TriageStatusAnswered ||
+		pkg.Triage.Exploitability != ExploitabilityExploitable ||
+		pkg.Triage.EvidenceClass != TriageEvidenceInferred {
+		t.Fatalf("answered headline was overwritten: %+v", pkg.Triage)
+	}
+	if pkg.Resolution.Outcome != ResolutionOutcomeInputUnavailable ||
+		pkg.Resolution.Authority != ResolutionAuthorityNone || pkg.Resolution.Authorized {
+		t.Fatalf("terminal resolution gained authority: %+v", pkg.Resolution)
+	}
+	if err := pkg.Validate(); err != nil {
+		t.Fatalf("answered package with terminal resolution does not validate: %v", err)
+	}
+	card := string(RenderAgentDecisionMarkdown(pkg))
+	if !strings.Contains(card, "Exploitability: **EXPLOITABLE (YES)**") ||
+		!strings.Contains(card, "Authority: No automated action authorized.") {
+		t.Fatalf("card does not present the answered headline and denied authority:\n%s", card)
 	}
 }

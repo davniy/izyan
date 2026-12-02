@@ -781,3 +781,140 @@ func TestDecisionArtifactsAtomic(t *testing.T) {
 		t.Fatal("decision.md missing after recovery")
 	}
 }
+
+// TestAgentHumanHandoff pins the self-contained HUMAN_REQUIRED packet: the
+// decisive uncertainty/conflict and exact references come first, the prepared
+// alternatives and one bounded question follow, every allowed answer
+// (including unknown) is named, and no answer asks for a new investigation.
+func TestAgentHumanHandoff(t *testing.T) {
+	pkg := agentHumanReviewPackage(t, true)
+	md := string(RenderAgentDecisionMarkdown(pkg))
+
+	for _, want := range []string{
+		"## Final resolution (code-owned)",
+		"Outcome: **HUMAN_REQUIRED**",
+		"### Decisive uncertainty or conflict",
+		"`INVESTIGATOR_CONFIDENCE_NOT_HIGH`",
+		"`HUMAN_REVIEW_REQUIRED`",
+		"### Exact references",
+		CanonicalAgentDecisionPackageHash(pkg),
+		pkg.Resolution.InvestigatorAssessmentHash,
+		pkg.Resolution.BlindAssessmentHash,
+		pkg.Resolution.AdversarialReviewHash,
+		pkg.Resolution.VerificationReportHash,
+		"### Prepared alternatives",
+		"**Focused question:**",
+		"deployment_perimeter",
+		"cluster-internal",
+		"public",
+		"unknown",
+		"ACCEPT_ENVIRONMENTAL_MITIGATION",
+		"### Record the human answer (offline)",
+		"--review-start",
+		"--review-finish",
+		"--projection-hash",
+		"Do not repeat the investigation",
+		"No answer creates a machine proof",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("human handoff lacks %q:\n%s", want, md)
+		}
+	}
+	if got := strings.Count(md, "--answer "); got == 0 || got > MaxEnvironmentQuestions {
+		t.Fatalf("human handoff presents %d answer flags, want 1..%d:\n%s", got, MaxEnvironmentQuestions, md)
+	}
+	resolution := strings.Index(md, "## Final resolution (code-owned)")
+	packet := strings.Index(md, "## Human review packet")
+	investigator := strings.Index(md, "## Investigator opinion")
+	if resolution < 0 || packet < 0 || investigator < 0 || !(resolution < packet && packet < investigator) {
+		t.Fatalf("human handoff is not ordered after the resolution and before the preserved opinions:\n%s", md)
+	}
+
+	t.Run("no prepared plan renders recordable package-only commands", func(t *testing.T) {
+		noPlan := agentHumanReviewPackage(t, false)
+		noPlan.HumanReviewPlan = nil
+		if err := noPlan.Validate(); err != nil {
+			t.Fatalf("no-plan human-required fixture: %v", err)
+		}
+		rendered := string(RenderAgentDecisionMarkdown(noPlan))
+		for _, want := range []string{
+			"## Human review packet",
+			"No prepared branch plan is attached",
+			HumanPackageOnlyBranchID,
+			"--review-start",
+			"--decision accept",
+			"--decision reject",
+			"--review-finish",
+			"Do not repeat the investigation",
+		} {
+			if !strings.Contains(rendered, want) {
+				t.Fatalf("no-plan human handoff lacks %q:\n%s", want, rendered)
+			}
+		}
+		if strings.Contains(rendered, "--answer ") {
+			t.Fatalf("no-plan human handoff invented an environment question:\n%s", rendered)
+		}
+	})
+
+	t.Run("unsupported deterministic semantics alone do not create a human task", func(t *testing.T) {
+		decided := agentContractValidPackage()
+		diagnostic := *decided.DeterministicAssessment
+		diagnostic.Recommendation = RecommendationUnchanged
+		diagnostic.Rationale.Summary = "the deterministic semantics remain UNVERIFIED"
+		diagnostic.Rationale.Basis = []string{"semantic verifier: UNVERIFIED"}
+		decided.DeterministicAssessment = &diagnostic
+		if err := decided.Validate(); err != nil {
+			t.Fatalf("deterministic-diagnostic fixture: %v", err)
+		}
+		rendered := string(RenderAgentDecisionMarkdown(decided))
+		if strings.Contains(rendered, "## Human review packet") || strings.Contains(rendered, "Decisive uncertainty or conflict") {
+			t.Fatalf("deterministic diagnostic created a human task:\n%s", rendered)
+		}
+		if !strings.Contains(rendered, "## Final resolution (code-owned)") || !strings.Contains(rendered, "DECIDED") {
+			t.Fatalf("decided resolution was lost:\n%s", rendered)
+		}
+	})
+}
+
+// TestAutoPremiseLimit proves the human first-screen bound is a presentation
+// limit only: an automatic CLOSE with more than seven decisive premises keeps
+// its complete premise graph and authorization, and no human packet is
+// fabricated from the presentation diagnostic.
+func TestAutoPremiseLimit(t *testing.T) {
+	s0, candidate, evidence := transitiveAgentFixture(t)
+	pkg, err := Composer{DecisionMode: DecisionModeAgentAuto}.ComposeAgentDecision(
+		context.Background(), s0, candidate, completeValidation(), evidence)
+	if err != nil {
+		t.Fatalf("ComposeAgentDecision: %v", err)
+	}
+	if len(pkg.Premises) <= MaxMandatoryPremises {
+		t.Fatalf("fixture exposes %d premises, want more than the human bound", len(pkg.Premises))
+	}
+	if pkg.HumanReviewPlan == nil || pkg.HumanReviewPlan.Readiness != string(HumanBranchNotDecisionReady) {
+		t.Fatalf("fixture must expose the presentation-only readiness diagnostic: %+v", pkg.HumanReviewPlan)
+	}
+	if pkg.Resolution.Outcome != ResolutionOutcomeDecided || !pkg.Resolution.Authorized ||
+		pkg.Resolution.Authority != ResolutionAuthorityAgentAuto || pkg.Resolution.Action != ResolutionActionClose {
+		t.Fatalf("human presentation bound changed the automatic resolution: %+v", pkg.Resolution)
+	}
+	md := string(RenderAgentDecisionMarkdown(pkg))
+	if strings.Contains(md, "## Human review packet") {
+		t.Fatalf("DECIDED agent_auto outcome was presented as human work:\n%s", md)
+	}
+	if !strings.Contains(md, "### Resolution (operational, not the primary answer)") ||
+		!strings.Contains(md, "Operational action: CLOSE") {
+		t.Fatalf("automatic resolution missing from the card:\n%s", md)
+	}
+	// The v7 card is a first-screen answer, not the v6 human-review card: it
+	// does not enumerate the model premise graph. Completeness is pinned on
+	// the package below, so the presentation bound cannot trim it. Ensure the
+	// card also does not claim that the bound altered the automatic result.
+	if strings.Contains(md, "first-screen premise bound") {
+		t.Fatalf("automatic card presented the human premise bound:\n%s", md)
+	}
+	for _, premise := range pkg.Premises {
+		if strings.TrimSpace(premise.ClaimID) == "" {
+			t.Fatalf("automatic premise graph lost a claim id: %+v", pkg.Premises)
+		}
+	}
+}

@@ -36,21 +36,28 @@ type AgentLimits struct {
 // writer and the operator what terminated the run without parsing the error
 // text. The provider class covers every chat-call error, transient or not.
 const (
-	ErrClassProvider   = "provider"
-	ErrClassTimeout    = "timeout"
-	ErrClassCanceled   = "canceled"
-	ErrClassStepBudget = "step_budget"
-	ErrClassToolBudget = "tool_budget"
-	ErrClassRefusal    = "refusal"
-	ErrClassProtocol   = "protocol"
-	ErrClassInternal   = "internal"
+	ErrClassProvider      = "provider"
+	ErrClassTimeout       = "timeout"
+	ErrClassCanceled      = "canceled"
+	ErrClassStepBudget    = "step_budget"
+	ErrClassAttemptBudget = "provider_attempt_budget"
+	ErrClassToolBudget    = "tool_budget"
+	ErrClassSourceBudget  = "source_budget"
+	ErrClassOutputBudget  = "output_budget"
+	ErrClassModelBinding  = "model_binding"
+	ErrClassRefusal       = "refusal"
+	ErrClassProtocol      = "protocol"
+	ErrClassInternal      = "internal"
 )
 
-// chatMaxAttempts bounds each chat call to 3 attempts: one initial call plus
-// two retries for transient provider failures, spaced by chatBackoff.
-const chatMaxAttempts = 3
+// chatMaxAttempts bounds each chat call to 7 attempts: one initial call plus
+// six retries for transient provider failures, spaced by chatBackoff. HTTP
+// 429/5xx and transport failures are retried; Retry-After is honored by the
+// caller when the provider supplies it. The long tail is deliberate for
+// provider admission-queue exhaustion.
+const chatMaxAttempts = 7
 
-var chatBackoff = []time.Duration{2 * time.Second, 5 * time.Second}
+var chatBackoff = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second, 60 * time.Second, 120 * time.Second, 120 * time.Second}
 
 // budgetNudgeSteps is the remaining-step threshold that triggers the one-shot
 // finalization nudge; budgetNudge demands the terminal assessment without any
@@ -114,6 +121,14 @@ type AgentRunner struct {
 	Tools     ToolExecutor
 	Limits    AgentLimits
 	Materials AgentMaterials
+	// Budget, when set, is the finding-wide budget shared with the reviewer
+	// sessions. The investigator phase cannot consume the reviewer's
+	// reservation; nil keeps the legacy per-run budgets only.
+	Budget *FindingBudget
+	// Observations, when set, is the finding-wide observation namespace.
+	// Investigator observations remain keyed by this session and are never
+	// visible to the blind reviewer.
+	Observations *ObservationNamespace
 	// Prologue carries verbatim messages of earlier pipeline stages (Stage 0
 	// intake extraction and ref selection): it is prefixed into the recorded
 	// raw-agent.json transcript so the artifact covers every model exchange
@@ -222,228 +237,69 @@ func (r AgentRunner) runInternal(parent context.Context, in FindingInput, manife
 	initial := []llm.ChatMessage{{Role: "user", Content: BuildDataMessage(in, manifest, r.Materials)}, {Role: "user", Content: "Assess the finding using the available read-only snapshot tools."}}
 	out.PromptInput = NewPromptInput(system, initial, defs)
 	out.PromptHash = out.PromptInput.PromptHash
-	messages := append([]llm.ChatMessage(nil), initial...)
-	// recorded prefixes the Stage 0 prologue into the persisted transcript;
-	// the live `messages` slice sent to the provider stays agent-run only.
-	recorded := func() []llm.ChatMessage {
-		return append(append([]llm.ChatMessage(nil), r.Prologue...), messages...)
-	}
 	maxSteps := r.Limits.MaxSteps
 	if maxSteps <= 0 {
 		maxSteps = 8
 	}
-	maxTools := r.Limits.MaxToolCalls
-	var lastContent, lastFinish string
-	var lastParseErr error
+	maxFact, maxFalsifier := clampFactFeedbackPasses(maxFeedbackPasses), clampFalsifierFeedbackPasses(maxFalsifierPasses)
+	// One total exchange budget covers the initial loop, the bounded
+	// finalization round and every feedback repair turn. The session engine
+	// reserves each exchange before the provider call, so a denied exchange
+	// never reaches the wire and the provider never sees more than this cap.
+	totalBudget := totalStepBudget(maxSteps, maxFact, maxFalsifier)
+	decode := func(content string) (any, error) {
+		return decodeAssessment(content, in.Finding.FindingID)
+	}
+	st, serr := (SessionRunner{Sleep: r.Sleep, Budget: r.Budget, Observations: r.Observations}).newState(ctx, SessionInput{
+		SessionID:        DeriveSessionID(in.Finding.FindingID, manifest.ContentHash, SessionRoleInvestigator, SessionPhaseInvestigation),
+		Role:             SessionRoleInvestigator,
+		Phase:            SessionPhaseInvestigation,
+		SystemPrompt:     system,
+		Messages:         initial,
+		Tools:            r.Tools,
+		Client:           r.Client,
+		MaxExchanges:     totalBudget,
+		InitialExchanges: maxSteps,
+		MaxToolCalls:     r.Limits.MaxToolCalls,
+		MaxSourceBytes:   r.Limits.MaxSourceBytes,
+		PromptSink:       r.PromptSink,
+		FinalSchemaName:  AssessmentSchemaVersion,
+		RepairMessage: func(parseErr error, finish string, truncated bool) string {
+			if truncated {
+				return repairMessage(parseErr, finish, true)
+			}
+			return repairMessage(parseErr, finish, false)
+		},
+		FinalizationMessage: finalizationMessage,
+		NudgeMessage:        budgetNudge,
+	}, decode)
+	if serr != nil {
+		out.ErrorClass = classifySessionPreflightError(serr)
+		out.RawMessages = append(append([]llm.ChatMessage(nil), r.Prologue...), initial...)
+		return out, fv, fmt.Errorf("agenttriage: session: %w", serr)
+	}
+	defer st.cancel()
+	// refresh projects the shared engine state, including its partial
+	// transcript and consumed budgets, onto the legacy AgentRun without
+	// discarding the fact-gate reports already recorded by this wrapper.
+	refresh := func() {
+		passes := out.FactPasses
+		out = st.agentRun(r.Prologue)
+		out.FactPasses = passes
+	}
 	// fail returns a technical error carrying the accumulated partial state:
 	// the verbatim transcript, consumed budgets and the failure class, so a
 	// dead run is still diagnosable from its artifacts.
 	fail := func(class string, err error) (AgentRun, FactValidation, error) {
-		out.ErrorClass = class
-		out.RawMessages = recorded()
-		if lastContent != "" {
-			out.ResponseHash = hashBytes([]byte(lastContent))
-		}
+		st.classErr(class, err)
+		refresh()
 		return out, fv, err
 	}
-	if r.Client == nil {
-		return fail(ErrClassInternal, errors.New("agenttriage: nil chat client"))
+	if rerr := st.runInitial(); rerr != nil {
+		refresh()
+		return out, fv, rerr
 	}
-	if r.PromptSink != nil {
-		if perr := r.PromptSink(out.PromptInput); perr != nil {
-			return fail(ErrClassInternal, fmt.Errorf("agenttriage: persist prompt input before the first exchange: %w", perr))
-		}
-	}
-	nudged := false
-	// protocolNudged latches once an assessment.v2 tool call was answered
-	// with in-band protocol feedback; a model that repeats the call after
-	// being told once is a contract violation the run fails on, not a
-	// shape error worth another correction.
-	protocolNudged := false
-	// The step counter is one total budget across every model exchange the
-	// run can issue: the initial loop (maxSteps), the bounded finalization
-	// round (1), and each bounded feedback repair turn — maxFact +
-	// maxFalsifier already-clamped turns of at most
-	// factFeedbackMaxToolRounds+1 chats each (the +2 in totalStepBudget
-	// covers the turn's repair chat and is deliberately conservative).
-	// spendStep reserves a slot BEFORE the provider call: an exchange that
-	// would overrun is denied without ever hitting the wire, so the
-	// provider sees at most totalBudget calls — no off-by-one exchange
-	// beyond the cap. A reserved-but-failed call still consumed the slot
-	// (it reached the wire); Steps therefore counts issued exchanges.
-	maxFact, maxFalsifier := clampFactFeedbackPasses(maxFeedbackPasses), clampFalsifierFeedbackPasses(maxFalsifierPasses)
-	totalBudget := totalStepBudget(maxSteps, maxFact, maxFalsifier)
-	spendStep := func(label string) error {
-		if out.Steps >= totalBudget {
-			return fmt.Errorf("agenttriage: %s: total step budget exceeded (%d)", label, totalBudget)
-		}
-		out.Steps++
-		return nil
-	}
-	accepted := false
-	for step := range maxSteps {
-		if err := ctx.Err(); err != nil {
-			return fail(classifyRunErr(err), fmt.Errorf("agenttriage: technical termination: %w", err))
-		}
-		if serr := spendStep("chat"); serr != nil {
-			return fail(ErrClassStepBudget, serr)
-		}
-		msg, finish, err := r.chat(ctx, system, messages, defs)
-		if err != nil {
-			return fail(classifyRunErr(err), fmt.Errorf("agenttriage: chat: %w", err))
-		}
-		messages = append(messages, msg)
-		lastContent, lastFinish = msg.Content, finish
-		if len(msg.ToolCalls) > 0 {
-			if err := r.execToolCalls(ctx, msg, maxTools, &protocolNudged, &out, &messages); err != nil {
-				return fail(out.ErrorClass, err)
-			}
-			// The run is almost out of steps and the agent still requests
-			// tools: nudge it once to return the final assessment.v2 JSON
-			// instead of burning the remaining steps on more tool calls.
-			if remaining := maxSteps - (step + 1); !nudged && remaining > 0 && remaining <= budgetNudgeSteps {
-				messages = append(messages, llm.ChatMessage{Role: "user", Content: budgetNudge})
-				nudged = true
-			}
-			continue
-		}
-		assessment, parseErr := decodeAssessment(msg.Content, in.Finding.FindingID)
-		if parseErr != nil {
-			lastParseErr = parseErr
-		}
-		if parseErr == nil {
-			out.Assessment = assessment
-			accepted = true
-			break
-		}
-		if llm.IsRefusal(msg.Content, finish) {
-			return fail(ErrClassRefusal, fmt.Errorf("agenttriage: technical refusal: %s", llm.DescribeBadOutput(msg.Content, finish)))
-		}
-		// instead of repeating the same shape. A malformed response is never
-		// accepted as evidence.
-		messages = append(messages, llm.ChatMessage{Role: "user", Content: repairMessage(parseErr, finish, looksTruncatedJSON(lastContent))})
-		if out.Steps >= maxSteps {
-			break
-		}
-		if serr := spendStep("repair chat"); serr != nil {
-			return fail(ErrClassStepBudget, serr)
-		}
-		msg, finish, err = r.chat(ctx, system, messages, defs)
-		if err != nil {
-			return fail(classifyRunErr(err), fmt.Errorf("agenttriage: repair chat: %w", err))
-		}
-		messages = append(messages, msg)
-		lastContent, lastFinish = msg.Content, finish
-		if llm.IsRefusal(msg.Content, finish) {
-			return fail(ErrClassRefusal, fmt.Errorf("agenttriage: technical refusal: %s", llm.DescribeBadOutput(msg.Content, finish)))
-		}
-		if a, err := decodeAssessment(msg.Content, in.Finding.FindingID); err == nil {
-			out.Assessment = a
-			accepted = true
-		} else {
-			lastParseErr = err
-		}
-		break
-	}
-	if !accepted {
-		if err := ctx.Err(); err != nil {
-			return fail(classifyRunErr(err), fmt.Errorf("agenttriage: technical termination: %w", err))
-		}
-		// Last-chance salvage: the final assistant message may have carried
-		// the assessment alongside tool calls, so its content was never
-		// decoded inside the loop.
-		if a, err := decodeAssessment(lastContent, in.Finding.FindingID); err == nil {
-			out.Assessment = a
-			accepted = true
-		}
-	}
-	if !accepted {
-		// One bounded finalization round: the request goes out with no
-		// tool definitions, so the model cannot spend the fallback on more
-		// calls, and a response that is not an assessment — tool calls
-		// included — keeps the step-budget failure with the full partial
-		// transcript.
-		messages = append(messages, llm.ChatMessage{Role: "user", Content: finalizationMessage})
-		if serr := spendStep("finalization chat"); serr != nil {
-			return fail(ErrClassStepBudget, serr)
-		}
-		msg, finish, err := r.chat(ctx, system, messages, nil)
-		if err != nil {
-			return fail(classifyRunErr(err), fmt.Errorf("agenttriage: finalization chat: %w", err))
-		}
-		messages = append(messages, msg)
-		lastContent, lastFinish = msg.Content, finish
-		if a, err := decodeAssessment(msg.Content, in.Finding.FindingID); err == nil && len(msg.ToolCalls) == 0 {
-			out.Assessment = a
-			out.Finalized = true
-			accepted = true
-		} else if len(msg.ToolCalls) > 0 {
-			lastParseErr = errors.New("finalization response requested tool calls; the finalization turn has no tools")
-		} else {
-			lastParseErr = err
-		}
-	}
-	if !accepted {
-		if lastParseErr != nil {
-			return fail(ErrClassStepBudget, fmt.Errorf("agenttriage: step budget exceeded (%d): %s (last decode error: %v)", maxSteps, llm.DescribeBadOutput(lastContent, lastFinish), lastParseErr))
-		}
-		return fail(ErrClassStepBudget, fmt.Errorf("agenttriage: step budget exceeded (%d): %s", maxSteps, llm.DescribeBadOutput(lastContent, lastFinish)))
-	}
-
-	// assessmentTurn runs one feedback repair turn: bounded tool rounds
-	// (factFeedbackMaxToolRounds) so the agent can look facts up, plus
-	// exactly one shape repair for an undecodable reply. It returns the
-	// failure class and error on a technical termination; (false, "", nil)
-	// means the turn produced no valid assessment without an error.
-	assessmentTurn := func(label string) (bool, string, error) {
-		repaired := false
-		for round := 0; round <= factFeedbackMaxToolRounds; round++ {
-			if serr := spendStep(label + " chat"); serr != nil {
-				return false, ErrClassStepBudget, serr
-			}
-			msg, finish, err := r.chat(ctx, system, messages, defs)
-			if err != nil {
-				return false, classifyRunErr(err), fmt.Errorf("agenttriage: %s chat: %w", label, err)
-			}
-			messages = append(messages, msg)
-			lastContent, lastFinish = msg.Content, finish
-			if len(msg.ToolCalls) > 0 {
-				if err := r.execToolCalls(ctx, msg, maxTools, &protocolNudged, &out, &messages); err != nil {
-					return false, out.ErrorClass, err
-				}
-				continue
-			}
-			assessment, parseErr := decodeAssessment(msg.Content, in.Finding.FindingID)
-			if parseErr == nil {
-				out.Assessment = assessment
-				return true, "", nil
-			}
-			if llm.IsRefusal(msg.Content, finish) {
-				return false, ErrClassRefusal, fmt.Errorf("agenttriage: technical refusal: %s", llm.DescribeBadOutput(msg.Content, finish))
-			}
-			messages = append(messages, llm.ChatMessage{Role: "user", Content: repairMessage(parseErr, finish, looksTruncatedJSON(lastContent))})
-			if serr := spendStep(label + " repair chat"); serr != nil {
-				return false, ErrClassStepBudget, serr
-			}
-			msg, finish, err = r.chat(ctx, system, messages, defs)
-			if err != nil {
-				return false, classifyRunErr(err), fmt.Errorf("agenttriage: %s repair chat: %w", label, err)
-			}
-			messages = append(messages, msg)
-			lastContent, lastFinish = msg.Content, finish
-			if llm.IsRefusal(msg.Content, finish) {
-				return false, ErrClassRefusal, fmt.Errorf("agenttriage: technical refusal: %s", llm.DescribeBadOutput(msg.Content, finish))
-			}
-			if a, err := decodeAssessment(msg.Content, in.Finding.FindingID); err == nil {
-				out.Assessment = a
-				repaired = true
-			} else {
-				lastParseErr = err
-			}
-			break
-		}
-		return repaired, "", nil
-	}
+	refresh()
 
 	if gate != nil {
 		// Observation evidence verifies against this run's own recorded
@@ -464,16 +320,17 @@ func (r AgentRunner) runInternal(parent context.Context, in FindingInput, manife
 		for sent := 0; needsFactRepair(fv) && sent < maxPasses; sent++ {
 			fb := gate.BuildFeedback(fv, sent+1)
 			out.FactPasses = append(out.FactPasses, FactGatePass{Pass: sent, Validation: fv, Feedback: &fb})
-			messages = append(messages, llm.ChatMessage{Role: "user", Content: factFeedbackMessage(fb)})
-			repaired, cls, ferr := assessmentTurn("fact feedback")
+			st.messages = append(st.messages, llm.ChatMessage{Role: "user", Content: factFeedbackMessage(fb)})
+			repaired, cls, ferr := st.feedbackTurn("fact feedback")
 			if ferr != nil {
 				return fail(cls, ferr)
 			}
 			if !repaired {
 				return fail(ErrClassStepBudget, fmt.Errorf(
 					"agenttriage: fact feedback pass %d produced no valid assessment (%s)",
-					sent+1, llm.DescribeBadOutput(lastContent, lastFinish)))
+					sent+1, llm.DescribeBadOutput(st.lastContent, st.lastFinish)))
 			}
+			refresh()
 			fv = gate.Validate(ctx, in, manifest, out.Assessment)
 		}
 		// The final gate report — whatever it concludes — is recorded too:
@@ -495,26 +352,22 @@ func (r AgentRunner) runInternal(parent context.Context, in FindingInput, manife
 		// invocation for the last repaired assessment so the stored
 		// report always describes it.
 		for pass := 1; falsifierFeedback != nil; pass++ {
-			var observations []RecordedObservation
-			if s, ok := r.Tools.(ObservationStore); ok {
-				observations = s.Observations()
-			}
-			message, retry, verr := falsifierFeedback(ctx, out.Assessment, fv, observations, pass)
+			message, retry, verr := falsifierFeedback(ctx, out.Assessment, fv, st.toolObservations(), pass)
 			if verr != nil {
 				return fail(ErrClassInternal, fmt.Errorf("agenttriage: falsifier feedback pass %d: %w", pass, verr))
 			}
 			if !retry || message == "" || pass > maxFalsifier {
 				break
 			}
-			messages = append(messages, llm.ChatMessage{Role: "user", Content: message})
-			repaired, cls, ferr := assessmentTurn("falsifier feedback")
+			st.messages = append(st.messages, llm.ChatMessage{Role: "user", Content: message})
+			repaired, cls, ferr := st.feedbackTurn("falsifier feedback")
 			if ferr != nil {
 				return fail(cls, ferr)
 			}
 			if !repaired {
 				return fail(ErrClassStepBudget, fmt.Errorf(
 					"agenttriage: falsifier feedback pass %d produced no valid assessment (%s)",
-					pass, llm.DescribeBadOutput(lastContent, lastFinish)))
+					pass, llm.DescribeBadOutput(st.lastContent, st.lastFinish)))
 			}
 			// The repair turn may have recorded fresh observations: re-index
 			// before the gate re-derives det:<id> bindings, so a newly cited
@@ -526,68 +379,14 @@ func (r AgentRunner) runInternal(parent context.Context, in FindingInput, manife
 					gate.Observations = idx
 				}
 			}
+			refresh()
 			fv = gate.Validate(ctx, in, manifest, out.Assessment)
 			out.FactPasses[len(out.FactPasses)-1].Validation = fv
 		}
 	}
 
-	if s, ok := r.Tools.(ObservationStore); ok {
-		out.Observations = s.Observations()
-	}
-	out.RawMessages = recorded()
-	out.ResponseHash = hashBytes([]byte(lastContent))
+	refresh()
 	return out, fv, nil
-}
-
-// execToolCalls executes the tool calls of one assistant message against
-// the run's read-only executor, appending the tool observations to the
-// transcript. It sets out.ErrorClass before returning an error so the
-// caller's fail() classifies the termination correctly. A call that names
-// assessment.v2 is a protocol violation, not a tool request: it is never
-// dispatched to the executor and never charged to the tool budget. The
-// first such call in the run is answered in-band with protocol feedback
-// paired to its tool call id; any repeat — in a later message or
-// duplicated inside the same one — ends the run as a contract violation.
-func (r AgentRunner) execToolCalls(ctx context.Context, msg llm.ChatMessage, maxTools int, protocolNudged *bool, out *AgentRun, messages *[]llm.ChatMessage) error {
-	violation := false
-	for _, call := range msg.ToolCalls {
-		if call.Function.Name == AssessmentSchemaVersion {
-			if *protocolNudged || violation {
-				// The run records protocol feedback exactly once: the
-				// model was told — in a delivered reply or in this very
-				// message — that assessment.v2 is a message format, and
-				// repeating the call spends no more budget on it.
-				out.ErrorClass = ErrClassProtocol
-				return fmt.Errorf("agenttriage: repeated %s tool call after protocol feedback", AssessmentSchemaVersion)
-			}
-			violation = true
-			*messages = append(*messages, llm.ChatMessage{Role: "tool", ToolCallID: call.ID, Content: assessmentToolFeedback})
-			continue
-		}
-		if maxTools > 0 && out.ToolCalls >= maxTools {
-			out.ErrorClass = ErrClassToolBudget
-			return fmt.Errorf("agenttriage: tool budget exceeded")
-		}
-		if r.Tools == nil {
-			out.ErrorClass = ErrClassInternal
-			return fmt.Errorf("agenttriage: tool requested without executor")
-		}
-		obs := r.Tools.Call(ctx, call.Function.Name, json.RawMessage(call.Function.Arguments))
-		out.ToolCalls++
-		data, _ := json.Marshal(obs)
-		*messages = append(*messages, llm.ChatMessage{Role: "tool", ToolCallID: call.ID, Content: string(data)})
-	}
-	if violation {
-		*protocolNudged = true
-	}
-	return nil
-}
-
-// chat calls the provider with up to chatMaxAttempts attempts: transient
-// failures (transport errors, HTTP 429 and HTTP 5xx) retry after chatBackoff,
-// while every other error is terminal on the first attempt.
-func (r AgentRunner) chat(ctx context.Context, system string, messages []llm.ChatMessage, defs []llm.ToolDefinition) (llm.ChatMessage, string, error) {
-	return chatWithTransientRetry(ctx, r.Sleep, r.Client, llm.Analyze, system, messages, defs)
 }
 
 // classifyRunErr maps a run error onto the stable failure class recorded in

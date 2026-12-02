@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,6 +10,15 @@ import (
 	"github.com/davniy/izyan/internal/productb/claimshape"
 	triage "github.com/davniy/izyan/internal/productb/triage"
 )
+
+// ReplayClaimVerification re-derives the narrow claim-verification report
+// from frozen in-memory artifacts. It never reads the live working tree and
+// rejects a live caller; quotations resolve against the request's captured
+// spans. Two calls with the same request produce identical owner-qualified
+// answers.
+func ReplayClaimVerification(ctx context.Context, req triage.ClaimVerificationRequest) (triage.VerificationReport, error) {
+	return AssessmentVerifier{Offline: true}.VerifyClaims(ctx, req)
+}
 
 // ReplayRun re-derives the verification report of one persisted run
 // directory without any LLM call: the same extraction inputs Task 1

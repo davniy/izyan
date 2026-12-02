@@ -567,10 +567,10 @@ func TestHumanDecisionRejectsInvalidRecord(t *testing.T) {
 	f, pkg := humanDecisionFixture(t)
 
 	for name, in := range map[string]HumanDecisionInput{
-		"missing decision":    {Actor: "alice", Reason: "reviewed"},
-		"unknown decision":    {Decision: "MAYBE", Actor: "alice", Reason: "reviewed"},
-		"accept blank actor":  {Decision: HumanDecisionAccept, Actor: "   ", Reason: "reviewed"},
-		"reject blank actor":  {Decision: HumanDecisionReject, Actor: "", Reason: "reviewed"},
+		"missing decision":   {Actor: "alice", Reason: "reviewed"},
+		"unknown decision":   {Decision: "MAYBE", Actor: "alice", Reason: "reviewed"},
+		"accept blank actor": {Decision: HumanDecisionAccept, Actor: "   ", Reason: "reviewed"},
+		"reject blank actor": {Decision: HumanDecisionReject, Actor: "", Reason: "reviewed"},
 	} {
 		t.Run("write/"+name, func(t *testing.T) {
 			_, path, err := (ArtifactWriter{Clock: replayClockA}).WriteHumanDecision(context.Background(), f.runDir, in)
@@ -623,7 +623,9 @@ func TestHumanDecisionRejectsInvalidRecord(t *testing.T) {
 		RecordedAt:          replayClockA(),
 	}
 	projection, err := ApplyEnvironmentAssertions(pkg, nil)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	base.BranchID, base.ProjectionHash, base.AssertionIDs = projection.BranchID, projection.ProjectionHash, projection.AssertionIDs
 	base.ReasonCode = "HUMAN_ACCEPT"
 	base.ID = humanDecisionRecordID(base)
@@ -719,6 +721,196 @@ func TestHumanDecisionRejectsInvalidRecord(t *testing.T) {
 		}
 		if len(history) != 1 || history[0].ID != rec.ID {
 			t.Fatalf("history after audit failure = %+v", history)
+		}
+	})
+}
+
+// TestHumanResolutionBinding pins the v5 Accept/Reject contract: the record
+// binds to the exact canonical package hash and selected projection, the
+// package and its resolution are never rewritten, and the human artifact
+// remains separate from machine proof and authority.
+func TestHumanResolutionBinding(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("v5 unconditional package", func(t *testing.T) {
+		dir := t.TempDir()
+		pkg := agentHumanReviewPackage(t, false)
+		writeAgentDecisionJSON(t, dir, pkg)
+		before := append([]byte(nil), mustRead(t, filepath.Join(dir, "decision.json"))...)
+		wantHash := CanonicalAgentDecisionPackageHash(pkg)
+
+		accept, acceptPath, err := (ArtifactWriter{Clock: replayClockA}).WriteHumanDecision(ctx, dir, HumanDecisionInput{
+			Decision: HumanDecisionAccept, Actor: "alice", Reason: "reviewed the prepared packet",
+		})
+		if err != nil {
+			t.Fatalf("accept: %v", err)
+		}
+		if accept.SchemaVersion != HumanDecisionSchemaVersion || accept.DecisionPackageHash != wantHash ||
+			accept.BranchID != "unconditional" || accept.ProjectionHash == "" ||
+			accept.ReasonCode != "HUMAN_ACCEPT" || acceptPath == "" {
+			t.Fatalf("accept binding = %+v path=%q", accept, acceptPath)
+		}
+		reject, _, err := (ArtifactWriter{Clock: replayClockB}).WriteHumanDecision(ctx, dir, HumanDecisionInput{
+			Decision: HumanDecisionReject, Actor: "bob", Reason: "prepared alternative rejected",
+		})
+		if err != nil {
+			t.Fatalf("reject: %v", err)
+		}
+		if reject.ProjectionHash != accept.ProjectionHash || reject.BranchID != accept.BranchID {
+			t.Fatalf("same package/projection produced different bindings: %+v / %+v", accept, reject)
+		}
+		history, err := ReadAgentHumanDecisions(dir, pkg)
+		if err != nil || len(history) != 2 || history[0].Decision != HumanDecisionAccept || history[1].Decision != HumanDecisionReject {
+			t.Fatalf("v5 history = %+v %v", history, err)
+		}
+		if after := mustRead(t, filepath.Join(dir, "decision.json")); !bytes.Equal(before, after) {
+			t.Fatal("a human decision rewrote the v5 decision package")
+		}
+		if pkg.Resolution.Outcome != ResolutionOutcomeHumanRequired || pkg.Resolution.Authorized ||
+			pkg.Resolution.Authority != ResolutionAuthorityNone {
+			t.Fatalf("human acceptance changed machine resolution: %+v", pkg.Resolution)
+		}
+		other := pkg
+		judgment := *pkg.Judgment
+		judgment.Summary = "a foreign conclusion"
+		other.Judgment = &judgment
+		if _, err := ReadAgentHumanDecisions(dir, other); err == nil || !strings.Contains(err.Error(), "decision_package_hash") {
+			t.Fatalf("foreign v5 package matched human records: %v", err)
+		}
+	})
+
+	t.Run("v5 environment answers select only prepared branches", func(t *testing.T) {
+		dir := t.TempDir()
+		pkg := agentHumanReviewPackage(t, true)
+		writeAgentDecisionJSON(t, dir, pkg)
+		before := append([]byte(nil), mustRead(t, filepath.Join(dir, "decision.json"))...)
+
+		projection, err := (ArtifactWriter{Clock: replayClockB}).WriteEnvironmentAnswers(ctx, dir, "alice", []string{"deployment_perimeter=cluster-internal"})
+		if err != nil {
+			t.Fatalf("answer: %v", err)
+		}
+		if projection.Status != HumanBranchComplete || projection.Action.Kind != HumanActionAcceptEnvironmentalMitigation ||
+			projection.PackageHash != CanonicalAgentDecisionPackageHash(pkg) || len(projection.AssertionIDs) != 1 {
+			t.Fatalf("projection = %+v", projection)
+		}
+		if projection.Support.Level == SupportLevelProvedWithinScope || projection.Support.Level == SupportLevelSubstantiated {
+			t.Fatalf("human environment assertion became machine support: %+v", projection.Support)
+		}
+		if _, _, err := (ArtifactWriter{Clock: replayClockB}).WriteHumanDecision(ctx, dir, HumanDecisionInput{
+			Decision: HumanDecisionAccept, Actor: "alice", ProjectionHash: strings.Repeat("f", 64),
+		}); err == nil || !strings.Contains(err.Error(), "projection changed") {
+			t.Fatalf("stale projection accepted: %v", err)
+		}
+		record, _, err := (ArtifactWriter{Clock: replayClockB}).WriteHumanDecision(ctx, dir, HumanDecisionInput{
+			Decision: HumanDecisionAccept, Actor: "alice", ProjectionHash: projection.ProjectionHash,
+		})
+		if err != nil {
+			t.Fatalf("accept after answer: %v", err)
+		}
+		if record.ProjectionHash != projection.ProjectionHash || record.BranchID != projection.BranchID ||
+			!jsonEqual(record.AssertionIDs, projection.AssertionIDs) {
+			t.Fatalf("record projection binding = %+v, want %+v", record, projection)
+		}
+		assertions, err := ReadAgentEnvironmentAssertions(dir, pkg)
+		if err != nil || len(assertions) != 1 || assertions[0].Value != "cluster-internal" {
+			t.Fatalf("v5 assertions = %+v %v", assertions, err)
+		}
+		if after := mustRead(t, filepath.Join(dir, "decision.json")); !bytes.Equal(before, after) {
+			t.Fatal("environment answers rewrote the v5 decision package")
+		}
+
+		unknownDir := t.TempDir()
+		writeAgentDecisionJSON(t, unknownDir, pkg)
+		unknown, err := (ArtifactWriter{Clock: replayClockA}).WriteEnvironmentAnswers(ctx, unknownDir, "bob", []string{"deployment_perimeter=unknown"})
+		if err != nil {
+			t.Fatalf("unknown answer: %v", err)
+		}
+		if unknown.Status != HumanBranchComplete || unknown.Action.Kind != HumanActionKeepOpen {
+			t.Fatalf("unknown answer did not keep the prepared branch open: %+v", unknown)
+		}
+	})
+
+	t.Run("v5 human-required package without a prepared plan records package-only", func(t *testing.T) {
+		dir := t.TempDir()
+		pkg := agentHumanReviewPackage(t, false)
+		pkg.HumanReviewPlan = nil
+		if err := pkg.Validate(); err != nil {
+			t.Fatalf("no-plan human-required fixture: %v", err)
+		}
+		writeAgentDecisionJSON(t, dir, pkg)
+		before := append([]byte(nil), mustRead(t, filepath.Join(dir, "decision.json"))...)
+
+		projection, err := (ArtifactWriter{Clock: replayClockA}).WriteEnvironmentAnswers(ctx, dir, "alice", nil)
+		if err != nil {
+			t.Fatalf("package-only projection: %v", err)
+		}
+		if projection.BranchID != HumanPackageOnlyBranchID || projection.Status != HumanBranchNotDecisionReady ||
+			projection.Action.Kind != HumanActionKeepOpen || projection.ProjectionHash == "" {
+			t.Fatalf("package-only projection = %+v", projection)
+		}
+		if _, err := (ArtifactWriter{Clock: replayClockA}).WriteEnvironmentAnswers(ctx, dir, "alice", []string{
+			"deployment_perimeter=public",
+		}); err == nil || !strings.Contains(err.Error(), "no prepared environment questions") {
+			t.Fatalf("a no-plan package accepted a fabricated question: %v", err)
+		}
+		record, _, err := (ArtifactWriter{Clock: replayClockA}).WriteHumanDecision(ctx, dir, HumanDecisionInput{
+			Decision: HumanDecisionAccept, Actor: "alice",
+		})
+		if err != nil {
+			t.Fatalf("package-only human decision: %v", err)
+		}
+		if record.BranchID != HumanPackageOnlyBranchID || record.ProjectionHash != projection.ProjectionHash ||
+			record.DecisionPackageHash != CanonicalAgentDecisionPackageHash(pkg) {
+			t.Fatalf("package-only record = %+v", record)
+		}
+		start, _, err := (ArtifactWriter{Clock: replayClockA}).WriteReviewSessionEvent(ctx, dir, ReviewSessionInput{
+			Kind: ReviewEventStart, Actor: "alice",
+		})
+		if err != nil {
+			t.Fatalf("package-only review start: %v", err)
+		}
+		if _, _, err := (ArtifactWriter{Clock: replayClockB}).WriteReviewSessionEvent(ctx, dir, ReviewSessionInput{
+			Kind: ReviewEventFinish, Actor: "alice", SessionID: start.SessionID,
+		}); err != nil {
+			t.Fatalf("package-only review finish: %v", err)
+		}
+		work, err := ReadAgentReviewWorkload(dir, pkg)
+		if err != nil || !work.Measured || work.Completed != 1 {
+			t.Fatalf("package-only workload = %+v %v", work, err)
+		}
+		if after := mustRead(t, filepath.Join(dir, "decision.json")); !bytes.Equal(before, after) {
+			t.Fatal("package-only review rewrote decision.json")
+		}
+		if pkg.Resolution.Outcome != ResolutionOutcomeHumanRequired || pkg.Resolution.Authorized {
+			t.Fatalf("package-only review changed machine resolution: %+v", pkg.Resolution)
+		}
+	})
+
+	t.Run("decided agent_auto package survives handoff unchanged", func(t *testing.T) {
+		dir := t.TempDir()
+		pkg := agentContractValidPackage()
+		legacy := validDecisionPackage()
+		pkg.HumanReviewPlan = legacy.HumanReviewPlan
+		if err := pkg.Validate(); err != nil {
+			t.Fatalf("decided fixture: %v", err)
+		}
+		writeAgentDecisionJSON(t, dir, pkg)
+		before := append([]byte(nil), mustRead(t, filepath.Join(dir, "decision.json"))...)
+		record, _, err := (ArtifactWriter{Clock: replayClockA}).WriteHumanDecision(ctx, dir, HumanDecisionInput{
+			Decision: HumanDecisionAccept, Actor: "alice",
+		})
+		if err != nil {
+			t.Fatalf("record on decided package: %v", err)
+		}
+		if record.DecisionPackageHash != CanonicalAgentDecisionPackageHash(pkg) || record.BranchID != "unconditional" {
+			t.Fatalf("decided record binding = %+v", record)
+		}
+		if after := mustRead(t, filepath.Join(dir, "decision.json")); !bytes.Equal(before, after) {
+			t.Fatal("recording on a DECIDED package rewrote decision.json")
+		}
+		if pkg.Resolution.Outcome != ResolutionOutcomeDecided || !pkg.Resolution.Authorized ||
+			pkg.Resolution.Authority != ResolutionAuthorityAgentAuto {
+			t.Fatalf("decided resolution changed: %+v", pkg.Resolution)
 		}
 	})
 }

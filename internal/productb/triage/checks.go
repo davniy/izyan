@@ -816,10 +816,9 @@ func checkFalsifierProof(_ context.Context, in CheckInput) CheckResult {
 		proposals[p.ID] = p
 	}
 	verified := 0
-	snap := in.Stage0.Snapshot.ContentHash
 	for i := range r.Proofs {
 		p := r.Proofs[i]
-		violations := ValidateProofCertificate(p, proposals, snap)
+		violations := ValidateProofCertificateWithStage0(p, proposals, in.Stage0)
 		aborted := len(violations) == 1 && violations[0].Class == ViolationNoProposal
 		for _, v := range violations {
 			worst(CheckInvalid, v.Reason, v.Repair)

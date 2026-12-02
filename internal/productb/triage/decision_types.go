@@ -6,13 +6,24 @@ import (
 	"fmt"
 )
 
-// DecisionPackageSchemaVersion is the only decision package schema the live
-// pipeline emits or admits. The package carries four structurally separate
-// axes — the model judgment, the proposed human action, the derived support
-// and the machine disposition — so no consumer can read one as another.
+// DecisionPackageSchemaVersion is the decision-package.v4 schema of the
+// existing single-investigator pipeline. The LLM-first agent_auto result is
+// decision-package.v5 (DecisionPackageV5SchemaVersion in agent_contract.go):
+// one code-owned resolution replaces machine_disposition.automation as the
+// live triage authority, and the deterministic recommendation becomes a
+// diagnostic. Until the runtime cutover this constant remains what the
+// legacy pipeline emits.
+//
 // decision-package.v2 is history: its offline readers keep their own
 // explicitly historical DTOs and never re-admit the artifact.
 const DecisionPackageSchemaVersion = "decision-package.v4"
+
+// HistoricalDecisionPackageV4SchemaVersion pins the last package schema of
+// the machine-authority era. After the decision-package.v5 cutover this
+// reader remains the only entry point for v4 records, preserving their
+// original machine_disposition.automation meaning without upgrading them to
+// v5 resolution authority.
+const HistoricalDecisionPackageV4SchemaVersion = "decision-package.v4"
 
 // Technical readiness statuses. NEEDS_ARBITRATION marks a package where the
 // machine rules and the model judgment disagree: the machine disposition is
@@ -186,6 +197,10 @@ type ConditionalProfile struct {
 // the baseline it started from, the selected profile, the demotion record
 // and the machine-only policy outcome. A human action or a support level is
 // never an input to any of it.
+//
+// It is the decision-package.v4 shape. decision-package.v5 carries the same
+// diagnostic axes as DeterministicAssessment and deliberately has no
+// Automation field: FinalResolution is the one live triage authority.
 type MachineDisposition struct {
 	Recommendation       Recommendation       `json:"recommendation"`
 	Baseline             *Baseline            `json:"baseline,omitempty"`
@@ -197,6 +212,41 @@ type MachineDisposition struct {
 	Demotions            []string             `json:"demotions,omitempty"`
 	Arbitration          string               `json:"arbitration,omitempty"`
 	Automation           AutomationStatus     `json:"automation"`
+}
+
+// DeterministicAssessment is the decision-package.v5 diagnostic projection
+// of the deterministic recommendation. It is intentionally incomplete as an
+// authority: it has no automation policy field, no authorization and no
+// final outcome. Consumers may render it as a cross-check, but only
+// FinalResolution can authorize a live triage action.
+type DeterministicAssessment struct {
+	Recommendation       Recommendation       `json:"recommendation"`
+	Baseline             *Baseline            `json:"baseline,omitempty"`
+	RecommendedProfile   ProfileApplication   `json:"recommended_profile"`
+	Rationale            Rationale            `json:"rationale"`
+	ResidualAssumptions  []Condition          `json:"residual_assumptions,omitempty"`
+	ReassessmentTriggers []Trigger            `json:"reassessment_triggers,omitempty"`
+	ConditionalProfiles  []ConditionalProfile `json:"conditional_profiles,omitempty"`
+	Demotions            []string             `json:"demotions,omitempty"`
+	Arbitration          string               `json:"arbitration,omitempty"`
+}
+
+// deterministicAssessmentFromMachine projects the legacy v4 machine
+// disposition onto the v5 diagnostic. The historical automation policy field
+// is intentionally dropped: it is not an authority in decision-package.v5 and
+// must not be carried forward as one.
+func deterministicAssessmentFromMachine(m MachineDisposition) *DeterministicAssessment {
+	return &DeterministicAssessment{
+		Recommendation:       m.Recommendation,
+		Baseline:             m.Baseline,
+		RecommendedProfile:   m.RecommendedProfile,
+		Rationale:            m.Rationale,
+		ResidualAssumptions:  m.ResidualAssumptions,
+		ReassessmentTriggers: m.ReassessmentTriggers,
+		ConditionalProfiles:  m.ConditionalProfiles,
+		Demotions:            m.Demotions,
+		Arbitration:          m.Arbitration,
+	}
 }
 
 type DecisionAudit struct {
@@ -242,7 +292,7 @@ type DecisionPackage struct {
 	Counterarguments    []Counterargument   `json:"counterarguments,omitempty"`
 	Unknowns            []Unknown           `json:"unknowns,omitempty"`
 	Support             DecisionSupport     `json:"support"`
-	HumanReviewPlan *HumanReviewPlan `json:"human_review_plan,omitempty"`
+	HumanReviewPlan     *HumanReviewPlan    `json:"human_review_plan,omitempty"`
 	TechnicalAssessment TechnicalAssessment `json:"technical_assessment"`
 	MachineDisposition  MachineDisposition  `json:"machine_disposition"`
 	Facts               []DecisionFact      `json:"facts"`
@@ -337,7 +387,7 @@ func (p DecisionPackage) validateSchema(version string) error {
 	if err := validateFalsifierProofs(p); err != nil {
 		return err
 	}
-	if version == DecisionPackageSchemaVersion && p.HumanReviewPlan == nil {
+	if version == HistoricalDecisionPackageV4SchemaVersion && p.HumanReviewPlan == nil {
 		return fmt.Errorf("human_review_plan is required for %s", version)
 	}
 	if p.HumanReviewPlan != nil {
@@ -351,7 +401,11 @@ func (p DecisionPackage) validateSchema(version string) error {
 			return fmt.Errorf("unselected human review plan cannot carry a reducing base action")
 		}
 		for _, branch := range p.HumanReviewPlan.Branches {
-			for _, id := range branch.Support.ProofIDs { if !proofIDs[id] { return fmt.Errorf("human branch cites proof %q the package does not carry", id) } }
+			for _, id := range branch.Support.ProofIDs {
+				if !proofIDs[id] {
+					return fmt.Errorf("human branch cites proof %q the package does not carry", id)
+				}
+			}
 		}
 	}
 	return nil
@@ -375,51 +429,70 @@ func validateDecisionScope(s DecisionScope) error {
 }
 
 // validateMachineDisposition checks the machine axis independently of every
-// human field: the recommendation, the optional baseline, the selected
-// profile, the machine conditions and the derived policy outcome.
+// human field: the diagnostic recommendation and its conditions, plus the
+// historical v4-only automation policy outcome.
 func validateMachineDisposition(m MachineDisposition) error {
-	if !m.Recommendation.Valid() {
-		return fmt.Errorf("invalid recommendation %q", m.Recommendation)
+	if err := validateDeterministicAssessment(DeterministicAssessment{
+		Recommendation:       m.Recommendation,
+		Baseline:             m.Baseline,
+		RecommendedProfile:   m.RecommendedProfile,
+		Rationale:            m.Rationale,
+		ResidualAssumptions:  m.ResidualAssumptions,
+		ReassessmentTriggers: m.ReassessmentTriggers,
+		ConditionalProfiles:  m.ConditionalProfiles,
+		Demotions:            m.Demotions,
+		Arbitration:          m.Arbitration,
+	}); err != nil {
+		return err
 	}
-	if m.Baseline != nil {
-		if err := m.Baseline.validate(); err != nil {
+	if !m.Automation.Valid() {
+		return fmt.Errorf("invalid automation %q", m.Automation)
+	}
+	return nil
+}
+
+// validateDeterministicAssessment checks the v5 diagnostic recommendation.
+// It has no automation field: a valid diagnostic never authorizes anything.
+func validateDeterministicAssessment(d DeterministicAssessment) error {
+	if !d.Recommendation.Valid() {
+		return fmt.Errorf("invalid recommendation %q", d.Recommendation)
+	}
+	if d.Baseline != nil {
+		if err := d.Baseline.validate(); err != nil {
 			return err
 		}
 	}
-	if m.RecommendedProfile.ID == "" {
+	if d.RecommendedProfile.ID == "" {
 		return fmt.Errorf("recommended_profile id is required")
 	}
-	if err := validateCondition(m.RecommendedProfile.Applicability); err != nil {
+	if err := validateCondition(d.RecommendedProfile.Applicability); err != nil {
 		return fmt.Errorf("recommended_profile: %w", err)
 	}
-	for i, c := range m.ResidualAssumptions {
+	for i, c := range d.ResidualAssumptions {
 		if err := validateCondition(c); err != nil {
 			return fmt.Errorf("residual_assumptions[%d]: %w", i, err)
 		}
 	}
-	for i, t := range m.ReassessmentTriggers {
+	for i, t := range d.ReassessmentTriggers {
 		if t.ID == "" || t.When.Op == "" || t.Effect == "" || !t.State.Valid() {
 			return fmt.Errorf("reassessment_triggers[%d]: invalid trigger", i)
 		}
 	}
-	for i, c := range m.ConditionalProfiles {
+	for i, c := range d.ConditionalProfiles {
 		if c.Profile == "" || !c.ExpectedDisposition.Valid() {
 			return fmt.Errorf("conditional_profiles[%d]: invalid profile", i)
 		}
 		if err := validateCondition(c.Applicability); err != nil {
 			return fmt.Errorf("conditional_profiles[%d]: %w", i, err)
 		}
-		if c.ExpectedDisposition == m.Recommendation {
+		if c.ExpectedDisposition == d.Recommendation {
 			return fmt.Errorf("conditional_profiles[%d]: profile does not change recommendation", i)
 		}
 	}
-	switch m.Arbitration {
+	switch d.Arbitration {
 	case "", ArbitrationAgreeDismiss, ArbitrationAgreeLower, ArbitrationAgreeKeep, ArbitrationDivergeHuman:
 	default:
-		return fmt.Errorf("invalid arbitration %q", m.Arbitration)
-	}
-	if !m.Automation.Valid() {
-		return fmt.Errorf("invalid automation %q", m.Automation)
+		return fmt.Errorf("invalid arbitration %q", d.Arbitration)
 	}
 	return nil
 }
@@ -532,4 +605,19 @@ func ValidateDecisionPackageJSON(data []byte) (DecisionPackage, error) {
 		return p, err
 	}
 	return p, p.Validate()
+}
+
+// DecodeHistoricalDecisionPackageV4 strictly decodes a decision-package.v4
+// record and validates it against its own schema. It never re-admits the
+// record as decision-package.v5 and never upgrades its
+// machine_disposition.automation field into resolution authority.
+func DecodeHistoricalDecisionPackageV4(data []byte) (DecisionPackage, error) {
+	var p DecisionPackage
+	if err := json.Unmarshal(data, &p); err != nil {
+		return p, err
+	}
+	if err := p.validateSchema(HistoricalDecisionPackageV4SchemaVersion); err != nil {
+		return p, err
+	}
+	return p, nil
 }

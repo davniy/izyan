@@ -141,13 +141,12 @@ func (t ExecGoTool) ListModules(ctx context.Context, dir string, _ domain.Produc
 }
 
 func (t ExecGoTool) ListBuildPackages(ctx context.Context, dir string, build domain.ProductSnapshot) ([]byte, error) {
-	return (canonicalaffected.ExecGoTool{Bin:t.Bin, Env:t.Env, Version:t.Version}).ListPackagesScope(ctx, dir, build, false)
+	return (canonicalaffected.ExecGoTool{Bin: t.Bin, Env: t.Env, Version: t.Version}).ListPackagesScope(ctx, dir, build, false)
 }
 
 func (t ExecGoTool) ListPackages(ctx context.Context, dir string, build domain.ProductSnapshot) ([]byte, error) {
-	return (canonicalaffected.ExecGoTool{Bin:t.Bin, Env:t.Env, Version:t.Version}).ListPackagesScope(ctx, dir, build, true)
+	return (canonicalaffected.ExecGoTool{Bin: t.Bin, Env: t.Env, Version: t.Version}).ListPackagesScope(ctx, dir, build, true)
 }
-
 
 func runGo(ctx context.Context, bin, version, dir string, env []string, args ...string) ([]byte, error) {
 	stdout, stderr, err := toolaudit.Run(ctx, "go", version, dir, bin, env, args...)
@@ -283,4 +282,48 @@ type PackageInventoryMeasurement = canonicalaffected.PackageInventoryMeasurement
 var (
 	CompletePackageInventory = canonicalaffected.CompletePackageInventory
 	RecordPackageInventory   = canonicalaffected.RecordPackageInventory
+)
+
+// ReleasePackageScope and its binding are the canonical release-recipe
+// selection types. The adapter re-exports them so triage can carry the
+// prepared scope without importing the canonical analyzer package directly
+// (the Product B boundary keeps its V2 projection authoritative).
+type ReleasePackageScope = canonicalaffected.ReleasePackageScope
+type ReleasePackageScopeBinding = canonicalaffected.ReleasePackageScopeBinding
+
+// BindReleasePackageScope is the canonical binding implementation.
+func BindReleasePackageScope(root string, snapshot domain.ProductSnapshot, scope ReleasePackageScope) (ReleasePackageScopeBinding, error) {
+	return canonicalaffected.BindReleasePackageScope(root, snapshot, scope)
+}
+
+// Rooted module-selection and membership types are canonical decisions. The
+// adapter re-exports them so triage projects an archived inventory without
+// restating admission, exact-coordinate matching or exclusion rules.
+type ModuleSelectionMeasurement = canonicalaffected.ModuleSelectionMeasurement
+type ModuleSelectionStatus = canonicalaffected.ModuleSelectionStatus
+type ModuleLinkageStatus = canonicalaffected.ModuleLinkageStatus
+type RootedModuleCoordinate = canonicalaffected.RootedModuleCoordinate
+type RootedModuleOwner = canonicalaffected.RootedModuleOwner
+type RootedModuleMembership = canonicalaffected.RootedModuleMembership
+
+const (
+	ModuleSelectionCommand     = canonicalaffected.ModuleSelectionCommand
+	ReleaseModuleSelectionBase = canonicalaffected.ReleaseModuleSelectionBase
+
+	ModuleSelected         = canonicalaffected.ModuleSelected
+	ModuleNotSelected      = canonicalaffected.ModuleNotSelected
+	ModuleSelectionUnknown = canonicalaffected.ModuleSelectionUnknown
+
+	ModuleLinked         = canonicalaffected.ModuleLinked
+	ModuleNotLinked      = canonicalaffected.ModuleNotLinked
+	ModuleLinkageUnknown = canonicalaffected.ModuleLinkageUnknown
+)
+
+// Release selected-module execution and admission are canonical release
+// rules; the adapter re-exports them for triage integration tests.
+var (
+	RecordModuleSelection         = canonicalaffected.RecordModuleSelection
+	RecordReleaseModuleSelection  = canonicalaffected.RecordReleaseModuleSelection
+	ReleaseModuleSelectionArgs    = canonicalaffected.ReleaseModuleSelectionArgs
+	ReleaseModuleSelectionCommand = canonicalaffected.ReleaseModuleSelectionCommand
 )

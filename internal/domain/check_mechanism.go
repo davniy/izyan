@@ -62,7 +62,7 @@ func ParseCheckMechanism(text string, check SymbolRef) CheckMechanismStatements 
 		if !sentenceMentionsCheck(sentence, check, name) {
 			continue
 		}
-		if m := reInvocation.FindStringSubmatch(sentence); m != nil {
+		if m := checkMechanismInvocationMatch(sentence, check, name); m != nil {
 			if statements.Invocation &&
 				(!strings.EqualFold(statements.ArgName, m[1]) ||
 					normalizeAdvisoryLiteral(statements.ArgValue) != normalizeAdvisoryLiteral(m[2])) {
@@ -74,18 +74,13 @@ func ParseCheckMechanism(text string, check SymbolRef) CheckMechanismStatements 
 			statements.Quote = sentence
 			statements.Effect = sentence
 		}
-		if !negatedOmission(sentence) {
-			for _, re := range reOmission {
-				if re.MatchString(sentence) {
-					statements.Omission = true
-					if statements.OmissionQuote == "" {
-						statements.OmissionQuote = sentence
-					}
-					if statements.Quote == "" {
-						statements.Quote = sentence
-					}
-					break
-				}
+		if !negatedOmission(sentence) && checkMechanismOmissionSubjectMatches(sentence, check, name) {
+			statements.Omission = true
+			if statements.OmissionQuote == "" {
+				statements.OmissionQuote = sentence
+			}
+			if statements.Quote == "" {
+				statements.Quote = sentence
 			}
 		}
 		if len(statements.Shapes) == 0 {
@@ -159,6 +154,191 @@ func sentenceMentionsCheck(sentence string, check SymbolRef, name string) bool {
 	}
 	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
 	return re.MatchString(sentence)
+}
+
+// checkMechanismInvocationMatch returns the invocation match only when the
+// sentence's invocation subject is the candidate declaration. A sentence that
+// merely mentions the candidate next to another call must not ground an
+// invocation for it.
+func checkMechanismInvocationMatch(sentence string, check SymbolRef, name string) []string {
+	indices := reInvocation.FindAllStringSubmatchIndex(sentence, -1)
+	if len(indices) == 0 {
+		return nil
+	}
+	matches := reInvocation.FindAllStringSubmatch(sentence, -1)
+	for i, loc := range indices {
+		if checkMechanismSubjectBeforeMatches(sentence, loc[0], check, name) {
+			return matches[i]
+		}
+	}
+	return nil
+}
+
+// checkMechanismOmissionSubjectMatches reports whether the candidate is the
+// subject of an omission predicate (or the direct object of an omission verb
+// such as "omits"). A sentence that contains another omitted call while only
+// mentioning the candidate must not ground an omission for it.
+func checkMechanismOmissionSubjectMatches(sentence string, check SymbolRef, name string) bool {
+	for _, re := range reOmission {
+		for _, loc := range re.FindAllStringIndex(sentence, -1) {
+			subjectAt := checkMechanismSkipAuxiliaryWords(sentence, loc[0])
+			if checkMechanismSubjectBeforeMatches(sentence, subjectAt, check, name) {
+				return true
+			}
+			if checkMechanismObjectMatches(sentence, loc[1], check, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func checkMechanismSkipAuxiliaryWords(sentence string, index int) int {
+	for {
+		token, begin := checkMechanismTokenBefore(sentence, index)
+		switch strings.ToLower(token) {
+		case "is", "are", "was", "were", "be", "been", "being", "not", "never", "also", "still":
+			index = begin
+		default:
+			return index
+		}
+	}
+}
+
+func checkMechanismSubjectBeforeMatches(sentence string, index int, check SymbolRef, name string) bool {
+	token, begin := checkMechanismTokenBefore(sentence, index)
+	if checkMechanismTokenIsSubject(token, check, name) {
+		return true
+	}
+	if checkMechanismGenericSubjectNoun(token) {
+		previous, _ := checkMechanismTokenBefore(sentence, begin)
+		return checkMechanismTokenIsSubject(previous, check, name)
+	}
+	return false
+}
+
+func checkMechanismTokenIsSubject(token string, check SymbolRef, name string) bool {
+	token = strings.Trim(token, "`'\"()[]{}<>,;:!?")
+	token = strings.TrimPrefix(token, "*")
+	if token == "" || name == "" {
+		return false
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) == 0 || parts[len(parts)-1] != name {
+		return false
+	}
+	checkType, _ := splitSymbol(check.Symbol)
+	if checkType == "" || len(parts) == 1 {
+		return true
+	}
+	return parts[len(parts)-2] == checkType
+}
+
+func checkMechanismGenericSubjectNoun(token string) bool {
+	switch strings.ToLower(strings.Trim(token, "`'\"()[]{}<>,;:!?")) {
+	case "check", "checks", "method", "methods", "function", "functions",
+		"call", "calls", "invocation", "invocations", "helper", "helpers", "routine", "routines":
+		return true
+	}
+	return false
+}
+
+// checkMechanismTokenBefore returns the identifier token immediately before
+// index, unwrapping a surrounding quote, plus the token's start offset.
+func checkMechanismTokenBefore(sentence string, index int) (string, int) {
+	i := index
+	for i > 0 && unicode.IsSpace(rune(sentence[i-1])) {
+		i--
+	}
+	if i == 0 {
+		return "", 0
+	}
+	if quote := sentence[i-1]; quote == '`' || quote == '"' || quote == '\'' {
+		i--
+		end := i
+		for i > 0 && sentence[i-1] != quote {
+			i--
+		}
+		if i > 0 {
+			i--
+		}
+		return strings.TrimSpace(sentence[i:end]), i
+	}
+	end := i
+	for i > 0 {
+		c := sentence[i-1]
+		if checkMechanismIdentifierByte(c) || c == '.' || c == '*' {
+			i--
+			continue
+		}
+		break
+	}
+	return sentence[i:end], i
+}
+
+func checkMechanismObjectMatches(sentence string, index int, check SymbolRef, name string) bool {
+	for range 8 {
+		token, next, ok := checkMechanismTokenAfter(sentence, index)
+		if !ok {
+			return false
+		}
+		if checkMechanismTokenIsSubject(token, check, name) {
+			return true
+		}
+		if !checkMechanismObjectStopWord(token) {
+			return false
+		}
+		index = next
+	}
+	return false
+}
+
+func checkMechanismTokenAfter(sentence string, index int) (string, int, bool) {
+	for i := index; i < len(sentence); {
+		c := sentence[i]
+		if unicode.IsSpace(rune(c)) {
+			i++
+			continue
+		}
+		if c == '`' || c == '"' || c == '\'' {
+			end := strings.IndexByte(sentence[i+1:], c)
+			if end < 0 {
+				return "", len(sentence), false
+			}
+			return strings.TrimSpace(sentence[i+1 : i+1+end]), i + 1 + end + 1, true
+		}
+		if checkMechanismIdentifierByte(c) || c == '.' || c == '*' {
+			start := i
+			for i < len(sentence) {
+				next := sentence[i]
+				if checkMechanismIdentifierByte(next) || next == '.' || next == '*' {
+					i++
+					continue
+				}
+				break
+			}
+			return sentence[start:i], i, true
+		}
+		i++
+	}
+	return "", len(sentence), false
+}
+
+func checkMechanismObjectStopWord(token string) bool {
+	switch strings.ToLower(strings.Trim(token, "`'\"()[]{}<>,;:!?")) {
+	case "the", "a", "an", "to", "of", "from", "in", "by", "for", "on", "at",
+		"call", "calls", "called", "calling", "invocation", "invocations",
+		"invoke", "invokes", "invoking", "execute", "executes", "executing",
+		"check", "checks", "method", "methods", "function", "functions",
+		"helper", "helpers", "routine", "routines", "is", "are", "was", "were",
+		"be", "been", "being", "not", "never", "also", "it":
+		return true
+	}
+	return false
+}
+
+func checkMechanismIdentifierByte(b byte) bool {
+	return b == '_' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
 }
 
 func negatedOmission(sentence string) bool {

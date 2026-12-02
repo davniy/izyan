@@ -526,8 +526,8 @@ func recordTwoAttemptProposalRun(t *testing.T, repoDir, outDir string, clock fun
 			"expected_subjects":     []map[string]string{{"package": "example.com/dep", "symbol": "Fn"}},
 			"coverage_rule_version": evidencetools.CodeAbsenceCoverageRuleVersion,
 			"import_closure": map[string]any{
-				"inventory_raw":inventory.InventoryRaw, "inventory_reference":inventory.InventoryReference,
-				"inventory_build":inventory.InventoryBuild, "inventory_run":inventory.InventoryRun, "inventory_scope":inventory.InventoryScope,
+				"inventory_raw": inventory.InventoryRaw, "inventory_reference": inventory.InventoryReference,
+				"inventory_build": inventory.InventoryBuild, "inventory_run": inventory.InventoryRun, "inventory_scope": inventory.InventoryScope,
 				"complete": true, "hash": "closure-hash-1", "scope_hash": "scope-hash-1",
 				"scope_rule": evidencetools.CodeAbsenceScopeRule, "scope_complete": true,
 				"dynamic_relevance_rule":     evidencetools.CodeAbsenceDynamicRule,

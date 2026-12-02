@@ -32,6 +32,8 @@ func ShapePredicate(s Shape) string {
 		return "the named exposure surface exists"
 	case ShapeClosureComplete:
 		return "the closed scope covers the relevant universe"
+	case ShapeBuildPackageInImportClosure:
+		return "the named package is inside (or absent from) the selected release entrypoint's static Go import closure"
 	case ShapeProvenanceBound:
 		return "subject is bound to an authoritative source"
 	case ShapeDerivedMandatoryCondition:
@@ -60,6 +62,7 @@ var shapeCapabilities = map[Shape][]string{
 	ShapeEnvironmentBuildGate:        {"build_context_checker"},
 	ShapePerimeterExposure:           {"deployment_classifier"},
 	ShapeClosureComplete:             {"scope.closed"},
+	ShapeBuildPackageInImportClosure: {"package_import_closure"},
 	ShapeProvenanceBound:             {"advisory_record"},
 	ShapeDerivedMandatoryCondition:   {"entailment_graph"},
 	ShapeDerivedTriageDisposition:    {"entailment_graph"},

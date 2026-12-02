@@ -87,9 +87,19 @@ type ExploitModel = shadowdomain.ExploitModel
 // premise. They are data shapes whose derivation methods live on the
 // canonical type; the adapter never re-derives a premise from names, prose or
 // evidence prefixes.
+type ConditionID = shadowdomain.ConditionID
 type DefectSemanticsContract = shadowdomain.DefectSemanticsContract
+type DefectSemanticsMode = shadowdomain.DefectSemanticsMode
+type DefectSemanticsGround = shadowdomain.DefectSemanticsGround
+type DefectSemanticsGroundClaim = shadowdomain.DefectSemanticsGroundClaim
+type CheckMechanismStatements = shadowdomain.CheckMechanismStatements
 type DeadnessPremise = shadowdomain.DeadnessPremise
+type EvidenceKind = shadowdomain.EvidenceKind
+
 var RequireDeadnessPremise = shadowdomain.RequireDeadnessPremise
+var CheckMechanismText = shadowdomain.CheckMechanismText
+var ParseCheckMechanism = shadowdomain.ParseCheckMechanism
+var EvidenceContentDigest = shadowdomain.EvidenceContentDigest
 
 var ErrDeadnessPremiseUnavailable = shadowdomain.ErrDeadnessPremiseUnavailable
 
@@ -97,6 +107,24 @@ const (
 	ConditionSymbolReachable = shadowdomain.ConditionSymbolReachable
 	ConditionBuild           = shadowdomain.ConditionBuild
 	ConditionMissingCall     = shadowdomain.ConditionMissingCall
+)
+
+const (
+	DefectSemanticsUnresolved     = shadowdomain.DefectSemanticsUnresolved
+	DefectSemanticsDefectiveCheck = shadowdomain.DefectSemanticsDefectiveCheck
+	DefectSemanticsOmittedCheck   = shadowdomain.DefectSemanticsOmittedCheck
+)
+
+const (
+	EvidenceAdvisory = shadowdomain.EvidenceAdvisory
+	EvidenceFixDiff  = shadowdomain.EvidenceFixDiff
+)
+
+const (
+	SemanticsGroundAdvisoryInvocation = shadowdomain.SemanticsGroundAdvisoryInvocation
+	SemanticsGroundAdvisoryOmission   = shadowdomain.SemanticsGroundAdvisoryOmission
+	SemanticsGroundFixChangesCheck    = shadowdomain.SemanticsGroundFixChangesCheck
+	SemanticsGroundFixAddsInvocation  = shadowdomain.SemanticsGroundFixAddsInvocation
 )
 
 // Deployment-perimeter classification constants — identical strings the

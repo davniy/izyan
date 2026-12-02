@@ -126,10 +126,15 @@ func (b LocalSnapshotBuilder) Build(ctx context.Context, in FindingInput) (Snaps
 			return m, err
 		}
 		if m.Revision != "" {
-			m.RevisionStatus = FactInvalid
-			if _, sha, rerr := repository.ResolveRef(ctx, root, m.Revision); rerr == nil {
-				m.RevisionStatus = FactValid
-				m.ResolvedRevision = sha
+			// A bare exported tree has no revision metadata at all. Treat the
+			// commit as unavailable rather than invalid: it may still be the
+			// exact prepared benchmark tree, and no git command can disprove it.
+			if _, statErr := os.Stat(filepath.Join(root, ".git")); statErr == nil {
+				m.RevisionStatus = FactInvalid
+				if _, sha, rerr := repository.ResolveRef(ctx, root, m.Revision); rerr == nil {
+					m.RevisionStatus = FactValid
+					m.ResolvedRevision = sha
+				}
 			}
 		}
 		// One pass over the tree yields both the canonical hash and the

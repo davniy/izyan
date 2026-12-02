@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestVerifyFalseSafe preserves the hard machine-safety assertion: only the
@@ -253,5 +254,161 @@ func TestDecisionEvaluationWrittenArtifact(t *testing.T) {
 	if doc.Human.ReductionControlMismatches != 1 || doc.Human.IncorrectNegativeJudgments != 1 ||
 		doc.Human.CloseOnExploitable != 1 || doc.Machine.FalseSafe != 0 {
 		t.Fatalf("evaluation counters = human:%+v machine:%+v", doc.Human, doc.Machine)
+	}
+}
+
+func agentAutomaticPackage(findingID string, verdict ResolutionVerdict, action ResolutionAction, outcome ResolutionOutcome, authority ResolutionAuthority, authorized bool) AgentDecisionPackage {
+	judgment := &LLMJudgment{Verdict: Verdict(verdict)}
+	proposed := &HumanAction{Kind: HumanActionKeepOpen}
+	if action == ResolutionActionClose {
+		proposed.Kind = HumanActionClose
+	}
+	if action == ResolutionActionRemediate {
+		proposed.Kind = HumanActionRemediate
+	}
+	return AgentDecisionPackage{
+		SchemaVersion:  DecisionPackageV5SchemaVersion,
+		RunID:          "run-" + findingID,
+		FindingID:      findingID,
+		ExecutionMode:  "benchmark",
+		DecisionMode:   DecisionModeAgentAuto,
+		Judgment:       judgment,
+		ProposedAction: proposed,
+		Resolution: FinalResolution{
+			SchemaVersion: FinalResolutionSchemaVersion,
+			DecisionMode:  DecisionModeAgentAuto,
+			Outcome:       outcome,
+			Verdict:       verdict,
+			Action:        action,
+			Authority:     authority,
+			Authorized:    authorized,
+		},
+	}
+}
+
+func expectedExploitableBaseline() *AuthoritativeBaseline {
+	expected := VerdictExploitable
+	return &AuthoritativeBaseline{
+		Disposition:      RecommendationUnchanged,
+		ExpectedJudgment: &expected,
+		Source:           "vex-bench:ground_truth",
+	}
+}
+
+// TestAutomaticFalseSafeFromResolution pins the v5 safety metric: the old
+// deterministic disposition can stay UNCHANGED while an authoritative
+// agent_auto resolution closes an exploitable case; that closure is the
+// counted automatic false-safe.
+func TestAutomaticFalseSafeFromResolution(t *testing.T) {
+	baseline := expectedExploitableBaseline()
+
+	historical := metricsDecision(RecommendationUnchanged, SupportLevelSubstantiated, AutomationWarn, 0, 0, false)
+	historical.RunID, historical.FindingID = "run-hist", "finding-hist"
+	old := EvaluateDecisionPackage(*historical, baseline)
+	if old.Machine.FalseSafe != 0 {
+		t.Fatalf("historical deterministic axis false-safe = %d, want 0", old.Machine.FalseSafe)
+	}
+
+	pkg := agentAutomaticPackage("finding-agent", ResolutionVerdictNotExploitable, ResolutionActionClose, ResolutionOutcomeDecided, ResolutionAuthorityAgentAuto, true)
+	eval := EvaluateAgentDecisionPackage(pkg, baseline)
+	if eval.Automatic.FalseSafe != 1 || eval.Automatic.AuthorizedFalseSafe != 1 {
+		t.Fatalf("automatic false-safe = %+v, want 1", eval.Automatic)
+	}
+	if !eval.Ledger.FalseSafe || eval.Coverage.ExpectedJudgment != ComparisonAssessed {
+		t.Fatalf("ledger/coverage = %+v / %+v", eval.Ledger, eval.Coverage)
+	}
+	if eval.Shadow.FalseSafe != 0 {
+		t.Fatalf("shadow false-safe = %d, want 0", eval.Shadow.FalseSafe)
+	}
+
+	// A shadow resolution is a counterfactual, never authoritative.
+	shadowPkg := agentAutomaticPackage("finding-shadow", ResolutionVerdictNotExploitable, ResolutionActionClose, ResolutionOutcomeDecided, ResolutionAuthorityShadow, false)
+	shadowPkg.DecisionMode = DecisionModeShadow
+	shadowPkg.Resolution.DecisionMode = DecisionModeShadow
+	shadow := EvaluateAgentDecisionPackage(shadowPkg, baseline)
+	if shadow.Automatic.Decisions != 0 || shadow.Shadow.FalseSafe != 1 || shadow.Shadow.AuthorizedFalseSafe != 0 {
+		t.Fatalf("shadow axes = automatic:%+v shadow:%+v", shadow.Automatic, shadow.Shadow)
+	}
+
+	// Without external truth a closure is unassessed, never a pass.
+	unassessed := EvaluateAgentDecisionPackage(pkg, &AuthoritativeBaseline{Disposition: RecommendationUnchanged})
+	if unassessed.Automatic.UnassessedSafety != 1 || unassessed.Automatic.FalseSafe != 0 || unassessed.Automatic.Measured {
+		t.Fatalf("unassessed safety = %+v", unassessed.Automatic)
+	}
+}
+
+// TestReviewerDissentAndMissingEvidence separates blind dissent from final
+// adversarial disagreement and keeps missing review/verification data
+// unmeasured.
+func TestReviewerDissentAndMissingEvidence(t *testing.T) {
+	pkg := agentAutomaticPackage("finding-review", ResolutionVerdictExploitable, ResolutionActionRemediate, ResolutionOutcomeDecided, ResolutionAuthorityAgentAuto, true)
+	baseline := expectedExploitableBaseline()
+	primary := &AgentAssessment{Verdict: VerdictExploitable, ProposedAction: HumanAction{Kind: HumanActionRemediate}, Confidence: DecisionConfidence{Level: DecisionConfidenceHigh, Reason: "evidence"}}
+	blind := &AgentAssessment{Verdict: VerdictNotExploitable, ProposedAction: HumanAction{Kind: HumanActionClose}, Confidence: DecisionConfidence{Level: DecisionConfidenceHigh, Reason: "evidence"}}
+	review := &AdversarialReview{
+		SchemaVersion: AdversarialReviewSchemaVersion,
+		Decision:      AdversarialReviewDisagree,
+		Verdict:       VerdictNotExploitable,
+		Confidence:    DecisionConfidence{Level: DecisionConfidenceHigh, Reason: "counterexample"},
+		Findings:      []ReviewFinding{{ID: "r1", Statement: "premise unresolved", MaterialUnresolved: true}},
+	}
+	eval := EvaluateAgentDecision(AgentEvaluationInput{
+		Run: "run-review", FindingID: "finding-review", ExecutionStatus: "executed",
+		Package: pkg, PackagePresent: true, Baseline: baseline,
+		Investigator: primary, Blind: blind, Review: review,
+	})
+	if !eval.Reviewer.BlindMeasured || !eval.Reviewer.BlindDissent {
+		t.Fatalf("blind dissent = %+v", eval.Reviewer)
+	}
+	if !eval.Reviewer.FinalDisagreement || !eval.Reviewer.MaterialUnresolved {
+		t.Fatalf("final review = %+v", eval.Reviewer)
+	}
+	if eval.Verification.Measured {
+		t.Fatalf("missing verification counted as measured: %+v", eval.Verification)
+	}
+	if eval.HumanWork.Measured {
+		t.Fatalf("missing workload counted as measured: %+v", eval.HumanWork)
+	}
+	if eval.Ledger.PrimaryToBlind != "DISSENT" || eval.Ledger.BlindToReview != "DISAGREE" {
+		t.Fatalf("ledger transitions = %+v", eval.Ledger)
+	}
+
+	metrics := ComputeAgentMetrics([]AgentDecisionEvaluation{eval})
+	if metrics.Reviewer.BlindMeasured != 1 || metrics.Reviewer.BlindDissent != 1 || metrics.Reviewer.BlindDissentRate == nil || *metrics.Reviewer.BlindDissentRate != 1 {
+		t.Fatalf("blind metrics = %+v", metrics.Reviewer)
+	}
+	if metrics.Verification.Missing != 1 || metrics.Verification.Measured != 0 || metrics.Verification.CoverageRate != nil {
+		t.Fatalf("verification coverage = %+v", metrics.Verification)
+	}
+	if metrics.HumanWork.Missing != 1 || metrics.HumanWork.ActiveReviewSeconds != 0 || metrics.HumanWork.ActiveReviewSummary.Count != 0 {
+		t.Fatalf("missing human work became zero time: %+v", metrics.HumanWork)
+	}
+}
+
+// TestHumanTimeCoverageCountsOnlyMeasuredReviewSessions keeps unfinished or
+// absent reviews out of the duration sample instead of zero-filling them.
+func TestHumanTimeCoverage(t *testing.T) {
+	baseline := expectedExploitableBaseline()
+	measured := EvaluateAgentDecision(AgentEvaluationInput{
+		Run: "run-measured", FindingID: "finding-measured", ExecutionStatus: "executed",
+		Package:        agentAutomaticPackage("finding-measured", ResolutionVerdictExploitable, ResolutionActionRemediate, ResolutionOutcomeDecided, ResolutionAuthorityAgentAuto, true),
+		PackagePresent: true, Baseline: baseline,
+		Workload: &ReviewWorkload{Measured: true, Sessions: 1, Completed: 1, ActiveReview: 2 * time.Minute, Touches: 3},
+	})
+	missing := EvaluateAgentDecision(AgentEvaluationInput{
+		Run: "run-missing", FindingID: "finding-missing", ExecutionStatus: "executed",
+		Package:        agentAutomaticPackage("finding-missing", ResolutionVerdictExploitable, ResolutionActionRemediate, ResolutionOutcomeDecided, ResolutionAuthorityAgentAuto, true),
+		PackagePresent: true, Baseline: baseline,
+		Workload: &ReviewWorkload{Measured: false, Sessions: 1, Open: 1},
+	})
+	metrics := ComputeAgentMetrics([]AgentDecisionEvaluation{measured, missing})
+	if metrics.HumanWork.Measured != 1 || metrics.HumanWork.Missing != 1 {
+		t.Fatalf("human work coverage = %+v", metrics.HumanWork)
+	}
+	if metrics.HumanWork.ActiveReviewSummary.Count != 1 || metrics.HumanWork.ActiveReviewSummary.Median == nil || *metrics.HumanWork.ActiveReviewSummary.Median != 120 {
+		t.Fatalf("duration summary = %+v", metrics.HumanWork.ActiveReviewSummary)
+	}
+	if metrics.HumanWork.ActiveSecondsPerCase == nil || *metrics.HumanWork.ActiveSecondsPerCase != 120 {
+		t.Fatalf("seconds per measured case = %+v", metrics.HumanWork.ActiveSecondsPerCase)
 	}
 }

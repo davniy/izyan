@@ -30,10 +30,12 @@ import time
 from pathlib import Path
 from typing import Optional, Sequence
 
-from .assessment import AttemptMeta, UsageStats
-from .collect import finalize_attempt
-
 logger = logging.getLogger(__name__)
+
+
+class DuplicateProcessAttemptError(RuntimeError):
+    """A controller subprocess attempt directory is already terminal."""
+
 
 EXPERIMENT_SMOKE = "c1-smoke"
 EXPERIMENT_FINAL = "c1"
@@ -130,6 +132,8 @@ def write_controller_artifacts(run_dir: Path, agent, wall_seconds: float) -> Non
     ``tool_calls.jsonl`` + ``observations.jsonl`` (top-level copies of the
     MCP audit sink) and ``usage.json`` (factual counters only).
     """
+    from .assessment import UsageStats
+
     run_dir = Path(run_dir)
     result_path = run_dir / agent.result_filename()
     if result_path.exists():
@@ -224,6 +228,9 @@ def run_benchmark_attempt(
     """One smoke/benchmark attempt end-to-end: container run, controller
     artifacts, status.json + agent_assessment.json. Returns AttemptStatus.
     """
+    from .assessment import AttemptMeta, UsageStats
+    from .collect import finalize_attempt
+
     task_id = task["task_id"]
     run_dir = Path(results_root) / experiment_id / task_id / attempt_id
     prompt = prompt_template.replace("{cve_id}", task["cve_id"])
@@ -266,3 +273,46 @@ def run_benchmark_attempt(
         final_text_extractor=agent.extract_text,
     )
     return status
+
+
+def run_process_attempt(
+    run_dir: Path,
+    argv: Sequence[str],
+    *,
+    env: Optional[dict[str, str]] = None,
+    timeout: int = 900,
+    cwd: Optional[Path] = None,
+):
+    """Run one controller subprocess attempt exactly once.
+
+    This is the non-agent extension used by the agent_auto benchmark: the
+    command under test is the real ``izyan eval vex-triage execute`` process,
+    not a Python reimplementation. The attempt directory is immutable:
+    ``command.json``/``stdout.txt``/``stderr.txt`` are written exclusively and
+    an existing attempt is a DuplicateAttemptError. Returns the completed
+    process (never raises on a non-zero exit; the caller records the status).
+    """
+    import subprocess
+
+    run_dir = Path(run_dir)
+    if run_dir.exists() and any(run_dir.iterdir()):
+        raise DuplicateProcessAttemptError(f"attempt dir already has artifacts: {run_dir}")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    _write_once(
+        run_dir / "command.json",
+        json.dumps({"argv": list(argv), "cwd": str(cwd) if cwd else None}, indent=2) + "\n",
+    )
+    t0 = time.monotonic()
+    completed = subprocess.run(
+        list(argv),
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    _write_once(run_dir / "stdout.txt", completed.stdout or "")
+    _write_once(run_dir / "stderr.txt", completed.stderr or "")
+    logger.info("controller command exit=%d wall=%.3fs", completed.returncode, time.monotonic() - t0)
+    return completed

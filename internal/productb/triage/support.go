@@ -60,8 +60,12 @@ type AdvisoryRecordRef struct {
 // record boundary and the boundaries that stay open. It never manufactures a
 // CVE-wide scope from a single advisory or from the first requested id.
 type DecisionScope struct {
-	SnapshotHash   string              `json:"snapshot_hash,omitempty"`
-	RequestedIDs   []string            `json:"requested_ids,omitempty"`
+	SnapshotHash string   `json:"snapshot_hash,omitempty"`
+	RequestedIDs []string `json:"requested_ids,omitempty"`
+	// AffectedEntry names the exact reviewed advisory entry the decision
+	// answers when the request is narrower than a whole advisory/CVE. It is
+	// empty for a whole-record scope.
+	AffectedEntry  string              `json:"affected_entry,omitempty"`
 	Records        []AdvisoryRecordRef `json:"records,omitempty"`
 	Boundary       string              `json:"boundary"`
 	OpenBoundaries []string            `json:"open_boundaries,omitempty"`
@@ -508,7 +512,7 @@ func newSupportContext(in SupportInput) (*supportContext, error) {
 			return nil, fmt.Errorf("derive support: %s", proofViolationText("falsifier report", violations))
 		}
 		for _, proof := range in.Falsifiers.Proofs {
-			if violations := ValidateProofCertificate(proof, ctx.proposals, ctx.snapshotHash); len(violations) > 0 {
+			if violations := ValidateProofCertificateWithStage0(proof, ctx.proposals, ctx.in.Stage0); len(violations) > 0 {
 				return nil, fmt.Errorf("derive support: %s", proofViolationText("falsifier proof "+proof.ID, violations))
 			}
 			ctx.proofs[proof.ID] = proof

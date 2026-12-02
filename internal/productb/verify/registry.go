@@ -18,6 +18,7 @@ const (
 	CapAdvisoryRecord        = "advisory_record"
 	CapDeclarationResolver   = "declaration_resolver"
 	CapScopeClosed           = "scope.closed"
+	CapPackageImportClosure  = "package_import_closure"
 	CapReachability          = "reachability_analyzer"
 	CapNegativeReachability  = "negative_reachability"
 	CapProvenanceTracer      = "provenance_tracer"
@@ -320,6 +321,32 @@ var registry = []Capability{
 				RequiredScope:  "the relevant product universe (import closure / module graph)",
 				CompleteMeans:  "every member's edges enumerated, source hashed, no skipped member, no open dynamic exception, load budget intact",
 				GapBlockers:    append([]string(nil), dynamicGaps...),
+			},
+		},
+	},
+	{
+		ID:          CapPackageImportClosure,
+		Description: "replays one pinned release entrypoint's static Go import closure and answers exact package membership; never symbol, call-graph or product-wide absence",
+		Implemented: true,
+		LiveTools:   []string{"package-inventory"},
+		Contracts: []ShapeContract{
+			{
+				Shape:             claimshape.ShapeBuildPackageInImportClosure,
+				NegativeResult:    ResultRefutes,
+				PredicateEvidence: true,
+				// A present package is a concrete graph witness: the
+				// existential floor is enough.
+				Supports: dirExistential,
+				// Absence is universal in the selected graph: it requires
+				// a closed, replay-admitted closure under the pinned scope.
+				Refutes: DirectionContract{
+					MinCompleteness: evidencetools.CompletenessComplete,
+					ClosedScope:     true,
+					Provenance:      universal,
+				},
+				RequiredScope: "one literal release entrypoint's static Go import closure under the pinned recipe/build context",
+				CompleteMeans: "the `go list -deps -json` stream completed, decoded to EOF, closed with one expected main root, every resolved edge present and the recorded raw/binding digests replay-admitted",
+				GapBlockers:   []string{"truncated_scope", "incomplete_closure", "scope_mismatch"},
 			},
 		},
 	},

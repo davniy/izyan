@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
 )
@@ -28,6 +29,10 @@ const (
 	PermissionVulnSource ToolPermission = "vuln_source"
 	// PermissionPatchSource — a configured patch provider is required.
 	PermissionPatchSource ToolPermission = "patch_source"
+	// PermissionAcquisitionCensus — the session is the code-owned bounded
+	// acquisition role and may derive a rooted operation or launcher census.
+	// It is never available to agent role sessions.
+	PermissionAcquisitionCensus ToolPermission = "acquisition_census"
 )
 
 // valid reports whether the permission is one of the registry's declared
@@ -35,7 +40,8 @@ const (
 func (p ToolPermission) valid() bool {
 	switch p {
 	case PermissionNone, PermissionExec, PermissionToolchain,
-		PermissionToolchainOrVendor, PermissionVulnSource, PermissionPatchSource:
+		PermissionToolchainOrVendor, PermissionVulnSource, PermissionPatchSource,
+		PermissionAcquisitionCensus:
 		return true
 	}
 	return false
@@ -159,6 +165,14 @@ const (
 	needVulnSource
 	// needPatchSource requires a configured patch provider.
 	needPatchSource
+	// needAcquisitionCensus requires the code-owned acquisition session
+	// capability; agent role sessions never hold it.
+	needAcquisitionCensus
+	// needPreparedLauncherCensus requires the same acquisition capability
+	// plus an installed prepared launcher pin: the reviewed authority,
+	// canonical catalogue and authorized requirement hashes are code-owned
+	// session inputs, never caller inputs.
+	needPreparedLauncherCensus
 )
 
 // permission names the requirement as published contract metadata. It never
@@ -179,6 +193,8 @@ func (n checkNeed) permission() ToolPermission {
 		return PermissionVulnSource
 	case needPatchSource:
 		return PermissionPatchSource
+	case needAcquisitionCensus, needPreparedLauncherCensus:
+		return PermissionAcquisitionCensus
 	}
 	return ""
 }
@@ -226,10 +242,18 @@ var checkEntryTable = []checkEntry{
 	// dependencies & build
 	{id: "package-inventory", tool: "package-inventory", args: reflect.TypeOf(PackageInventoryArgs{}), need: needToolchain,
 		coverageRule: "successful edge-closed package stream for ./... under the identified effective build",
-		description: "Enumerate build packages and dependencies with optional tests; full digest-bound stdout, not source/load or whole-upstream completeness"},
+		description:  "Enumerate build packages and dependencies with optional tests; full digest-bound stdout, not source/load or whole-upstream completeness"},
 	{id: "get_product_snapshot", tool: "get_product_snapshot", args: reflect.TypeOf(getProductSnapshotArgs{}), maxCalls: 1,
 		coverageRule: "single product snapshot probe (go version + manifest scan, no git history)",
 		description:  "Snapshot identity and build facts: content hash, external SHA, go directive, release toolchain evidence, GOOS/GOARCH/tags, replaces"},
+	{id: RootedOperationCensusTool, tool: RootedOperationCensusTool, args: reflect.TypeOf(RootedOperationCensusArgs{}),
+		maxCalls: 1, runCalls: 1, need: needAcquisitionCensus,
+		coverageRule: "byte-anchored source capture of the prepared release entrypoint closure plus the rooted operation census derived from it",
+		description:  "Acquisition-only: derive the exact rooted operation census from the release entrypoint inventory already measured in this session and the snapshot-anchored source bytes; only a COMPLETE NO_INVOCATION_ROUTE result can support an absence projection"},
+	{id: RootedLauncherCensusTool, tool: RootedLauncherCensusTool, args: reflect.TypeOf(RootedLauncherCensusArgs{}),
+		maxCalls: 1, runCalls: 1, need: needPreparedLauncherCensus,
+		coverageRule: "byte-anchored source capture of the prepared release entrypoint closure plus the exact reviewed launcher catalogue; coverage closure and every retained route's polarity are measured from those bytes",
+		description:  "Acquisition-only: derive the exact rooted launcher census from the release entrypoint inventory already measured in this session, the independently pinned reviewed catalogue and snapshot-anchored source bytes; only a complete COMPLETE_EMPTY or ALL_DISABLED certificate can support an absence projection"},
 	{id: "get_dependency_graph", tool: "get_dependency_graph", args: reflect.TypeOf(getDependencyGraphArgs{}), maxCalls: 1, need: needToolchain,
 		coverageRule: "enumerated module list of the snapshot's main module graph",
 		description:  "Enumerated module list of the snapshot (resolved + effective versions, replace info, vendor fallback)"},
@@ -256,9 +280,15 @@ var checkEntryTable = []checkEntry{
 	{id: "find_dep_callers", tool: "find_dep_callers", args: reflect.TypeOf(symbolRefArgs{}),
 		coverageRule: "call sites inside the subject's own dependency package/module",
 		description:  "Call sites of a symbol inside its own dependency package/module"},
+	{id: "trace_call_path", tool: "trace_call_path", evidence: EvidenceCallPath, args: reflect.TypeOf(traceCallPathArgs{}),
+		coverageRule: "bounded reverse call-path search over product packages, the target's dependency module and retained dependency packages; a symbols[] batch walks the shared graph once and keeps per-target closure/path/absence",
+		description:  "Bounded reverse call path from a product entrypoint/source to a target symbol: explicit caller->callee edges with per-edge COMPLETE/PARTIAL resolution, depth/node caps and frontier; a partial or unresolved path is never proof. Pass symbols[] for several symbols of one package in one shared graph walk; each target keeps its own result"},
 	{id: "find_entrypoints", tool: "find_entrypoints", args: reflect.TypeOf(struct{}{}), maxCalls: 1,
 		coverageRule: "recognized product entrypoints (main/init, exported, net/http handlers) in loaded scope",
 		description:  "Recognized product entrypoints (main/init, exported, net/http handlers)"},
+	{id: "find_listeners", tool: "find_listeners", evidence: EvidenceSiteSet, args: reflect.TypeOf(struct{}{}), maxCalls: 1,
+		coverageRule: "census of product listener/server launch call sites in loaded product packages",
+		description:  "Typed census of every product-side network listener/server launch call site; a launch site is not exposure and still needs guard/default/override evidence"},
 	{id: "read_function", tool: "read_function", args: reflect.TypeOf(readFunctionArgs{}),
 		coverageRule: "verbatim source of one function declaration inside the snapshot",
 		description:  "Verbatim source of a function in a file inside the snapshot"},
@@ -345,7 +375,7 @@ type checkCatalog struct {
 // the session's capabilities are decided; the capability-gated view is
 // Session.CheckCatalog.
 func DefaultCheckCatalog() CheckCatalog {
-	c, err := buildCheckCatalog(nil)
+	c, err := buildCheckCatalog(nil, false)
 	if err != nil {
 		// The catalog is compile-time data: a bad entry is a defect and
 		// must fail fast, never degrade into an empty/permissive catalog.
@@ -375,10 +405,15 @@ func (s *Session) CheckCatalog() CheckCatalog {
 			return s.VulnSource != nil
 		case needPatchSource:
 			return s.PatchSource != nil
+		case needAcquisitionCensus:
+			return s.AllowAcquisitionCensus && s.ReleaseScope != nil && s.Strict && s.AllowToolchain && strings.TrimSpace(s.ToolVer) != ""
+		case needPreparedLauncherCensus:
+			return s.AllowAcquisitionCensus && s.launcherCensus != nil && s.ReleaseScope != nil &&
+				s.Strict && s.AllowToolchain && strings.TrimSpace(s.ToolVer) != ""
 		default:
 			return true
 		}
-	})
+	}, s.ReleaseScope != nil)
 	if err != nil {
 		panic(fmt.Sprintf("evidencetools: check catalog is malformed: %v", err))
 	}
@@ -390,7 +425,7 @@ func (s *Session) CheckCatalog() CheckCatalog {
 // MCP handler decodes, so plan-time admission and runtime decoding can
 // never disagree about a field's existence or type. A nil avail grants
 // every capability (the session-independent view).
-func buildCheckCatalog(avail func(checkNeed) bool) (*checkCatalog, error) {
+func buildCheckCatalog(avail func(checkNeed) bool, releaseBound bool) (*checkCatalog, error) {
 	c := &checkCatalog{
 		specs:    map[string]CheckSpec{},
 		resolved: map[string]*jsonschema.Resolved{},
@@ -415,7 +450,13 @@ func buildCheckCatalog(avail func(checkNeed) bool) (*checkCatalog, error) {
 		if _, dup := c.specs[e.id]; dup {
 			return nil, fmt.Errorf("check entry %q is registered twice", e.id)
 		}
-		schema, err := jsonschema.ForType(e.args, nil)
+		entry := e
+		if e.id == "package-inventory" && releaseBound {
+			entry.args = reflect.TypeOf(ReleasePackageInventoryArgs{})
+			entry.description = "Measure the prepared release_entrypoint's static Go import closure and report each advisory affected package as present or absent; an empty request selects the pinned scope and never enumerates ./..."
+			entry.coverageRule = "successful edge-closed `go list -deps -json` stream for exactly one literal release entrypoint under the pinned recipe/build context; no tests"
+		}
+		schema, err := jsonschema.ForType(entry.args, nil)
 		if err != nil {
 			return nil, fmt.Errorf("check %q argument schema: %w", e.id, err)
 		}
@@ -437,8 +478,8 @@ func buildCheckCatalog(avail func(checkNeed) bool) (*checkCatalog, error) {
 		c.specs[e.id] = CheckSpec{
 			ID:                e.id,
 			Tool:              e.tool,
-			Description:       e.description,
-			CoverageRule:      e.coverageRule,
+			Description:       entry.description,
+			CoverageRule:      entry.coverageRule,
 			ArgumentSchema:    json.RawMessage(raw),
 			Permission:        permission,
 			MaxCalls:          e.maxCalls,
@@ -533,6 +574,10 @@ func needReason(n checkNeed) string {
 		return "no advisory source is configured (captured advisory set absent; network research disabled)"
 	case needPatchSource:
 		return "no patch provider is configured (captured fix set absent; network research disabled)"
+	case needAcquisitionCensus:
+		return "the session is not the code-owned bounded acquisition role; the rooted operation census cannot run here"
+	case needPreparedLauncherCensus:
+		return "the session is not a prepared bounded acquisition role with an installed launcher authority pin; the rooted launcher census cannot run here"
 	default:
 		return "required session capability is unavailable"
 	}

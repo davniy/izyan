@@ -195,6 +195,39 @@ func TestDetToolsCallErrorMapping(t *testing.T) {
 	}
 }
 
+// TestDetToolsAcquisitionKeepsFullPayloadWithinBudget verifies the model
+// preview remains capped while deterministic acquisition retains the full
+// digest-bound payload inside its own byte allowance.
+func TestDetToolsAcquisitionKeepsFullPayloadWithinBudget(t *testing.T) {
+	large := strings.Repeat("x", maxObservationBytes+1024)
+	fake := &fakeDetCaller{fn: func(name string, _ json.RawMessage) (*evidencetools.Observation, error) {
+		return &evidencetools.Observation{
+			ID: "ev-large", Tool: name, Fact: "large", Completeness: evidencetools.CompletenessComplete,
+			ToolStatus: evidencetools.StatusOK, Data: map[string]any{"blob": large},
+		}, nil
+	}}
+	d := &DeterministicTools{Caller: fake, Catalog: fakeCatalog()}
+	d.SetSourceByteLimit(AcquisitionMaxSourceBytes)
+	obs := d.Call(context.Background(), "find_symbol", json.RawMessage(`{}`))
+	if obs.Status != string(ToolStatusOK) {
+		t.Fatalf("within-budget acquisition payload was rejected: %+v", obs)
+	}
+	if len(obs.Data) > maxObservationBytes {
+		t.Fatalf("model preview was not capped: %d bytes", len(obs.Data))
+	}
+	full := toolObservationPayload(obs)
+	if int64(len(full)) <= maxObservationBytes || int64(len(full)) > AcquisitionMaxSourceBytes {
+		t.Fatalf("full payload size = %d, want > %d and <= %d", len(full), maxObservationBytes, AcquisitionMaxSourceBytes)
+	}
+	sum := sha256.Sum256(full)
+	if obs.DataSHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("full payload digest drifted")
+	}
+	if !strings.Contains(strings.Join(obs.Limitations, "\n"), "tool output truncated by size cap") {
+		t.Fatalf("preview cap limitation was dropped: %v", obs.Limitations)
+	}
+}
+
 // TestDetToolsCache: a repeated (name,args) call replays the stored
 // observation verbatim plus a "served from cache" limitation, without a
 // second caller invocation; different args are a different cache key.

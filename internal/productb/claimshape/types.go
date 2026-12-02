@@ -35,6 +35,11 @@ const (
 	ShapeEnvironmentBuildGate        Shape = "environment.build_gate"
 	ShapePerimeterExposure           Shape = "perimeter.exposure"
 	ShapeClosureComplete             Shape = "closure.complete"
+	// ShapeBuildPackageInImportClosure is a narrowly scoped build claim:
+	// one exact package is (or is not) inside the static Go import closure
+	// of one pinned release entrypoint. It is not a symbol or call-graph
+	// absence predicate.
+	ShapeBuildPackageInImportClosure Shape = "build.package_in_import_closure"
 	ShapeProvenanceBound             Shape = "provenance.bound"
 	ShapeDerivedMandatoryCondition   Shape = "derived.mandatory_condition"
 	ShapeDerivedTriageDisposition    Shape = "derived.triage_disposition"
@@ -63,6 +68,7 @@ var canonical = []Shape{
 	ShapeEnvironmentBuildGate,
 	ShapePerimeterExposure,
 	ShapeClosureComplete,
+	ShapeBuildPackageInImportClosure,
 	ShapeProvenanceBound,
 	ShapeDerivedMandatoryCondition,
 	ShapeDerivedTriageDisposition,
@@ -231,6 +237,15 @@ type AdvisoryFacts struct {
 	AffectedSymbols []Subject      `json:"affected_symbols,omitempty"`
 	AffectedRanges  []VersionRange `json:"affected_ranges,omitempty"`
 	Environments    []string       `json:"environments,omitempty"`
+	// Dependency binding for applicability assertions. A declared
+	// requirement and a resolved build are distinct facts: the verifier
+	// never lets a declared-only result establish a build-scoped assertion.
+	DependencyBasis    string `json:"dependency_basis,omitempty"`
+	DependencyDigest   string `json:"dependency_digest,omitempty"`
+	DependencyResult   string `json:"dependency_result,omitempty"`
+	DependencyModule   string `json:"dependency_module,omitempty"`
+	DependencyVersion  string `json:"dependency_version,omitempty"`
+	DependencyAttested string `json:"dependency_attested,omitempty"`
 }
 
 // VersionRange is one advisory affected range in flattened event form.

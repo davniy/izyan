@@ -10,8 +10,8 @@ import (
 	"strings"
 
 	"errors"
-	domain "github.com/davniy/izyan/internal/productb/domain"
 	"github.com/davniy/izyan/internal/evidencetools"
+	domain "github.com/davniy/izyan/internal/productb/domain"
 )
 
 type MandatoryConditionLookup struct {
@@ -71,37 +71,37 @@ const (
 )
 
 type FalsifierCoverage struct {
-	Scope                    string             `json:"scope"`
-	Completeness             string             `json:"completeness"`
-	SnapshotHash             string             `json:"snapshot_hash,omitempty"`
-	BuildContextHash         string             `json:"build_context_hash,omitempty"`
-	ClosureHash              string             `json:"closure_hash,omitempty"`
-	ClosureComplete          bool               `json:"closure_complete,omitempty"`
-	CoverageRuleVersion      string             `json:"coverage_rule_version,omitempty"`
-	Inventory *evidencetools.ImportClosureReport `json:"inventory,omitempty"`
-	UnreachabilityPayloads []json.RawMessage `json:"unreachability_payloads,omitempty"`
-	UnreachabilityBuild *domain.BuildContext           `json:"unreachability_build,omitempty"`
-	DeadnessContract    *domain.DefectSemanticsContract `json:"deadness_contract,omitempty"`
-	ScopeRule                string             `json:"scope_rule,omitempty"`
-	ScopeComplete            bool               `json:"scope_complete,omitempty"`
-	ScopeHash                string             `json:"scope_hash,omitempty"`
-	ShippingRoots            []string           `json:"shipping_roots,omitempty"`
-	PackageStates            map[string]string  `json:"package_states,omitempty"`
-	ScopeUnknown             []string           `json:"scope_unknown,omitempty"`
-	DiscardedUnreachable     []string           `json:"discarded_unreachable,omitempty"`
-	DynamicRelevanceRule     string             `json:"dynamic_relevance_rule,omitempty"`
-	DynamicRelevanceComplete bool               `json:"dynamic_relevance_complete,omitempty"`
-	ObservedDynamicMarkers   []string           `json:"observed_dynamic_markers,omitempty"`
-	IgnoredDynamicMarkers    []string           `json:"ignored_dynamic_markers,omitempty"`
-	ExpectedSubjects         []FalsifierSubject `json:"expected_subjects,omitempty"`
-	CheckedSubjects          []FalsifierSubject `json:"checked_subjects,omitempty"`
-	AbsentSubjects           []FalsifierSubject `json:"absent_subjects,omitempty"`
-	PresentSubjects          []FalsifierSubject `json:"present_subjects,omitempty"`
-	SkippedPackages          []string           `json:"skipped_packages,omitempty"`
-	OpenExceptions           []string           `json:"open_exceptions,omitempty"`
-	ClosedExceptions         []string           `json:"closed_exceptions,omitempty"`
-	UnresolvedDispatch       []string           `json:"unresolved_dispatch,omitempty"`
-	DynamicMarkers           []string           `json:"dynamic_markers,omitempty"`
+	Scope                    string                             `json:"scope"`
+	Completeness             string                             `json:"completeness"`
+	SnapshotHash             string                             `json:"snapshot_hash,omitempty"`
+	BuildContextHash         string                             `json:"build_context_hash,omitempty"`
+	ClosureHash              string                             `json:"closure_hash,omitempty"`
+	ClosureComplete          bool                               `json:"closure_complete,omitempty"`
+	CoverageRuleVersion      string                             `json:"coverage_rule_version,omitempty"`
+	Inventory                *evidencetools.ImportClosureReport `json:"inventory,omitempty"`
+	UnreachabilityPayloads   []json.RawMessage                  `json:"unreachability_payloads,omitempty"`
+	UnreachabilityBuild      *domain.BuildContext               `json:"unreachability_build,omitempty"`
+	DeadnessContract         *domain.DefectSemanticsContract    `json:"deadness_contract,omitempty"`
+	ScopeRule                string                             `json:"scope_rule,omitempty"`
+	ScopeComplete            bool                               `json:"scope_complete,omitempty"`
+	ScopeHash                string                             `json:"scope_hash,omitempty"`
+	ShippingRoots            []string                           `json:"shipping_roots,omitempty"`
+	PackageStates            map[string]string                  `json:"package_states,omitempty"`
+	ScopeUnknown             []string                           `json:"scope_unknown,omitempty"`
+	DiscardedUnreachable     []string                           `json:"discarded_unreachable,omitempty"`
+	DynamicRelevanceRule     string                             `json:"dynamic_relevance_rule,omitempty"`
+	DynamicRelevanceComplete bool                               `json:"dynamic_relevance_complete,omitempty"`
+	ObservedDynamicMarkers   []string                           `json:"observed_dynamic_markers,omitempty"`
+	IgnoredDynamicMarkers    []string                           `json:"ignored_dynamic_markers,omitempty"`
+	ExpectedSubjects         []FalsifierSubject                 `json:"expected_subjects,omitempty"`
+	CheckedSubjects          []FalsifierSubject                 `json:"checked_subjects,omitempty"`
+	AbsentSubjects           []FalsifierSubject                 `json:"absent_subjects,omitempty"`
+	PresentSubjects          []FalsifierSubject                 `json:"present_subjects,omitempty"`
+	SkippedPackages          []string                           `json:"skipped_packages,omitempty"`
+	OpenExceptions           []string                           `json:"open_exceptions,omitempty"`
+	ClosedExceptions         []string                           `json:"closed_exceptions,omitempty"`
+	UnresolvedDispatch       []string                           `json:"unresolved_dispatch,omitempty"`
+	DynamicMarkers           []string                           `json:"dynamic_markers,omitempty"`
 }
 
 func validateAdmittingCodeAbsenceCoverage(c FalsifierCoverage) error {
@@ -137,7 +137,9 @@ func validateAdmittingCodeAbsenceCoverage(c FalsifierCoverage) error {
 		return errors.New("dynamic relevance contract is incomplete")
 	}
 	if len(c.OpenExceptions) != 0 || len(c.DynamicMarkers) != 0 || len(c.UnresolvedDispatch) != 0 || len(c.SkippedPackages) != 0 {
-		return errors.New("coverage contains open exceptions")
+		exceptions := dedupeStrings(append(append(append(append([]string(nil),
+			c.OpenExceptions...), c.DynamicMarkers...), c.UnresolvedDispatch...), c.SkippedPackages...))
+		return fmt.Errorf("coverage contains open exceptions: %s", strings.Join(exceptions, "; "))
 	}
 	if !sameSubjects(c.ExpectedSubjects, c.CheckedSubjects) || !sameSubjects(c.ExpectedSubjects, c.AbsentSubjects) {
 		return errors.New("subject sets are incomplete")
@@ -379,7 +381,9 @@ func (v *deterministicFalsifierVerifier) verifyOne(ctx context.Context, in Falsi
 	// The proof binds to the module identity the snapshot actually resolved:
 	// an intake that names no version still has one — the module graph's
 	// resolved version of the vulnerable package — and that is the identity
-	// the deterministic tools recorded.
+	// the deterministic tools recorded. The selected affected dependency is
+	// authoritative whenever Stage 0 bound one; the product component is
+	// Echo's own identity and never names the vulnerable module.
 	module := in.Stage0.Input.Finding.Component.Package
 	if module == "" {
 		module = in.Stage0.Input.Finding.Component.Name
@@ -390,6 +394,14 @@ func (v *deterministicFalsifierVerifier) verifyOne(ctx context.Context, in Falsi
 	version := in.Stage0.Input.Finding.Component.Version
 	if version == "" {
 		version = in.Stage0.PackageCheck.ResolvedVersion
+	}
+	if dependency := in.Stage0.Dependency; dependency != nil {
+		if boundModule := strings.TrimSpace(dependency.ModulePath); boundModule != "" {
+			module = boundModule
+		}
+		if boundVersion := strings.TrimSpace(dependency.ObservedVersion); boundVersion != "" {
+			version = boundVersion
+		}
 	}
 	if v.source == nil {
 		fail("mandatory condition source unsupported", FalsifierUnknown, BasisUnsupported)
@@ -438,36 +450,25 @@ func (v *deterministicFalsifierVerifier) verifyOne(ctx context.Context, in Falsi
 	pr.Coverage.ExpectedSubjects = append([]FalsifierSubject(nil), cond.ExpectedSubjects...)
 	pr.Coverage.SnapshotHash = snap
 	obs := selectObservations(in.Observations, observationIDs)
-	cov := coverageFor(obs, cond.ExpectedSubjects, coverageToolFor(p.Kind))
+	observationBuildHash := cond.BuildContextHash
+	var targetHash string
 	if p.Kind == FalsifierLocusFunctionAbsent {
-		cov.UnreachabilityBuild = in.Stage0.Materials.PackageBuild
+		targetHash = unreachabilityTargetHash(in.Stage0)
+		if targetHash != "" {
+			observationBuildHash = targetHash
+		}
+	}
+	cov := coverageFor(obs, cond.ExpectedSubjects, coverageToolFor(p.Kind), targetHash != "")
+	if p.Kind == FalsifierLocusFunctionAbsent {
+		if targetHash == "" {
+			cov.UnreachabilityBuild = in.Stage0.Materials.PackageBuild
+		}
 		cov.DeadnessContract = cond.DefectSemantics
 	}
 	pr.Coverage = cov
 	if p.Kind == FalsifierLocusFunctionAbsent {
-		if err := validateAdmittingUnreachabilityCoverage(cov); err != nil {
-			fail("function unreached requires complete inventory and semantic payload: " + err.Error(), FalsifierInsufficientScope, BasisCheckerVerified)
-			pr.Coverage = cov
-			return pr
-		}
-		// The unreachability kind is admissible only through the
-		// deterministic kernel's own observation: a complete
-		// symbol-unreachability proof over the declared subjects.
-		approved := false
-		var why string
-		for _, o := range obs {
-			if ok, reason := UnreachabilityObservationApproved(o, in.Stage0); ok {
-				approved = true
-				break
-			} else if why == "" {
-				why = reason
-			}
-		}
-		if !approved {
-			if why == "" {
-				why = "no symbol-unreachability observation was recorded"
-			}
-			fail("function unreached requires the kernel proof: "+why, FalsifierInsufficientScope, BasisCheckerVerified)
+		if err := validateAdmittingUnreachabilityCoverageWithStage0(cov, in.Stage0); err != nil {
+			fail("function unreached requires complete inventory and semantic payload: "+err.Error(), FalsifierInsufficientScope, BasisCheckerVerified)
 			pr.Coverage = cov
 			return pr
 		}
@@ -536,7 +537,7 @@ func (v *deterministicFalsifierVerifier) verifyOne(ctx context.Context, in Falsi
 			pr.Coverage = cov
 			return pr
 		}
-		if o.BuildContextHash == "" || o.BuildContextHash != cond.BuildContextHash {
+		if o.BuildContextHash == "" || o.BuildContextHash != observationBuildHash {
 			fail("build context provenance mismatch", FalsifierUnknown, BasisUnsupported)
 			pr.Coverage = cov
 			return pr
@@ -583,16 +584,8 @@ func (v *deterministicFalsifierVerifier) verifyOne(ctx context.Context, in Falsi
 			}
 		}
 	}
-	approved := false
+	approved := p.Kind == FalsifierLocusFunctionAbsent // the kernel payload was admitted above
 	for _, o := range obs {
-		if p.Kind == FalsifierLocusFunctionAbsent {
-			// The unreachability kind is approved by the kernel's own
-			// closure record, never by an absence scan.
-			if ok, _ := UnreachabilityObservationApproved(o, in.Stage0); ok {
-				approved = true
-			}
-			continue
-		}
 		if p.Kind == FalsifierCodeAbsent && o.Tool == "verify_code_absence" && o.Status == ToolStatusOK && o.Completeness == evidencetools.CompletenessComplete && len(o.Limitations) == 0 && o.SnapshotHash == snap {
 			approved = true
 		}
@@ -711,7 +704,7 @@ func coverageToolFor(kind FalsifierKind) string {
 // observations carrying different closure hashes describe different
 // inventories; the conflict is recorded as an open exception so the
 // proof can never claim a single closed scope.
-func coverageFor(obs []RecordedObservation, expected []FalsifierSubject, tool string) FalsifierCoverage {
+func coverageFor(obs []RecordedObservation, expected []FalsifierSubject, tool string, measuredLocus bool) FalsifierCoverage {
 	c := FalsifierCoverage{ExpectedSubjects: append([]FalsifierSubject(nil), expected...)}
 	for _, o := range obs {
 		if tool != "" && o.Tool != tool {
@@ -738,17 +731,17 @@ func coverageFor(obs []RecordedObservation, expected []FalsifierSubject, tool st
 			c.SnapshotHash = o.SnapshotHash
 		}
 		var d struct {
-			CheckedSubjects     []FalsifierSubject `json:"checked_subjects"`
-			Subjects            []FalsifierSubject `json:"subjects"`
-			AbsentSubjects      []FalsifierSubject `json:"absent_subjects"`
-			PresentSubjects     []FalsifierSubject `json:"present_subjects"`
-			DynamicMarkers      []string           `json:"dynamic_markers"`
-			UnresolvedDispatch  []string           `json:"unresolved_dispatch"`
-			BuildContextHash    string             `json:"build_context_hash"`
-			CoverageRuleVersion string             `json:"coverage_rule_version"`
-			ImportClosure *evidencetools.ImportClosureReport `json:"import_closure"`
+			CheckedSubjects     []FalsifierSubject                 `json:"checked_subjects"`
+			Subjects            []FalsifierSubject                 `json:"subjects"`
+			AbsentSubjects      []FalsifierSubject                 `json:"absent_subjects"`
+			PresentSubjects     []FalsifierSubject                 `json:"present_subjects"`
+			DynamicMarkers      []string                           `json:"dynamic_markers"`
+			UnresolvedDispatch  []string                           `json:"unresolved_dispatch"`
+			BuildContextHash    string                             `json:"build_context_hash"`
+			CoverageRuleVersion string                             `json:"coverage_rule_version"`
+			ImportClosure       *evidencetools.ImportClosureReport `json:"import_closure"`
 		}
-		if c.BuildContextHash == "" {
+		if !measuredLocus && c.BuildContextHash == "" {
 			c.BuildContextHash = o.BuildContextHash
 		}
 		// The archived payload is the serialized Observation: typed tool
@@ -840,16 +833,25 @@ func coverageFor(obs []RecordedObservation, expected []FalsifierSubject, tool st
 			c.Completeness = string(evidencetools.CompletenessPartial)
 			c.SkippedPackages = append(c.SkippedPackages, "verify_code_absence: import closure missing")
 		}
-		if d.BuildContextHash != "" {
+		if !measuredLocus && c.BuildContextHash == "" && d.BuildContextHash != "" {
+			// The archive projection (ScopeDetails.BuildContext) is the
+			// canonical identity when it exists; the payload copy is the
+			// legacy fallback for historical records without one.
 			c.BuildContextHash = d.BuildContextHash
 		}
 		if o.Tool == evidencetools.SymbolUnreachabilityTool {
 			if payload, ok := parseUnreachabilityPayload(o.Payload); ok {
+				if scope := payload.ScopeDetails; measuredLocus && scope != nil && scope.BuildContext != nil && scope.BuildContext.EffectiveBuild != nil {
+					c.UnreachabilityBuild = scope.BuildContext.EffectiveBuild
+					c.BuildContextHash = hashCanonical(*c.UnreachabilityBuild)
+				}
 				c.UnreachabilityPayloads = append(c.UnreachabilityPayloads, append(json.RawMessage(nil), o.Payload...))
 				for _, sub := range payload.Data.Result.Subjects {
 					c.CheckedSubjects = append(c.CheckedSubjects, FalsifierSubject{Package: sub.Package, Symbol: sub.Symbol})
 				}
-				for _, marker := range payload.Data.Result.DynamicMarkers { c.DynamicMarkers = append(c.DynamicMarkers, marker.Kind) }
+				for _, marker := range payload.Data.Result.DynamicMarkers {
+					c.DynamicMarkers = append(c.DynamicMarkers, marker.Kind)
+				}
 				if err := payload.Data.Result.ValidateComplete(payload.Data.Result.Build); err != nil {
 					c.Completeness = string(evidencetools.CompletenessPartial)
 					c.SkippedPackages = append(c.SkippedPackages, err.Error())

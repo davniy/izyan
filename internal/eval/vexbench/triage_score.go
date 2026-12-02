@@ -12,7 +12,11 @@ import (
 )
 
 // TriageScoreSchemaVersion pins the triage score schema version.
-const TriageScoreSchemaVersion = "triage-score.v1"
+const TriageScoreSchemaVersion = "triage-score.v2"
+
+// AgentScoreSchemaVersion pins the LLM-first scoring aggregate embedded in
+// triage-score.v2.
+const AgentScoreSchemaVersion = "triage-agent-score.v1"
 
 // TriageReviewEventSchemaVersion pins the triage review event schema version.
 const TriageReviewEventSchemaVersion = "triage-review-event.v1"
@@ -128,34 +132,34 @@ func summarizeTimes(durations []float64) ReviewTimeSummary {
 
 // ProductBRecommendationMetrics isolates Product B human-work and recommendation quality.
 type ProductBRecommendationMetrics struct {
-	TotalPreparedCases                  int                       `json:"total_prepared_cases"`
-	DeliveredPackages                   int                       `json:"delivered_packages"`
-	DeliveredPackageRate                float64                   `json:"delivered_package_rate"`
-	ReviewerConfirmedDecisionReady      int                       `json:"reviewer_confirmed_decision_ready"`
-	ReviewerConfirmedDecisionReadyRate *float64                   `json:"reviewer_confirmed_decision_ready_rate"`
-	UnreviewedPackages                  int                       `json:"unreviewed_packages"`
-	IdentityCorrectReviews              int                       `json:"identity_correct_reviews"`
-	IdentityAssessedReviews             int                       `json:"identity_assessed_reviews"`
-	IdentityCorrectRate                 *float64                  `json:"identity_correct_rate"`
-	MechanismCorrectReviews             int                       `json:"mechanism_correct_reviews"`
-	MechanismAssessedReviews            int                       `json:"mechanism_assessed_reviews"`
-	MechanismCorrectRate                *float64                  `json:"mechanism_correct_rate"`
-	DecisiveFactualErrors               int                       `json:"decisive_factual_errors"`
-	IncorrectNegativeJudgments          int                       `json:"incorrect_negative_judgments"`
-	CloseOnExploitable                  int                       `json:"close_on_exploitable"`
-	ReductionControlMismatches          int                       `json:"reduction_control_mismatches"`
-	AdditionalRepoOpens                 int                       `json:"additional_repo_opens"`
-	RepoOpenRate                        *float64                  `json:"repo_open_rate"`
-	AdditionalToolReruns                int                       `json:"additional_tool_reruns"`
-	ToolRerunRate                       *float64                  `json:"tool_rerun_rate"`
-	TechnicalFollowUps                  int                       `json:"technical_follow_ups"`
-	TechnicalFollowUpRate               *float64                  `json:"technical_follow_up_rate"`
-	ReviewTimeSeconds                   ReviewTimeSummary         `json:"review_time_seconds"`
-	DeclaredEnvironmentQuestions        int                       `json:"declared_environment_questions"`
-	EnvironmentAnswers                  int                       `json:"environment_answers"`
-	EnvironmentUnknownAnswers           int                       `json:"environment_unknown_answers"`
-	BranchChangesAfterAnswer            int                       `json:"branch_changes_after_answer"`
-	SupportCalibration                  SupportCalibrationMetrics `json:"support_calibration"`
+	TotalPreparedCases                 int                       `json:"total_prepared_cases"`
+	DeliveredPackages                  int                       `json:"delivered_packages"`
+	DeliveredPackageRate               float64                   `json:"delivered_package_rate"`
+	ReviewerConfirmedDecisionReady     int                       `json:"reviewer_confirmed_decision_ready"`
+	ReviewerConfirmedDecisionReadyRate *float64                  `json:"reviewer_confirmed_decision_ready_rate"`
+	UnreviewedPackages                 int                       `json:"unreviewed_packages"`
+	IdentityCorrectReviews             int                       `json:"identity_correct_reviews"`
+	IdentityAssessedReviews            int                       `json:"identity_assessed_reviews"`
+	IdentityCorrectRate                *float64                  `json:"identity_correct_rate"`
+	MechanismCorrectReviews            int                       `json:"mechanism_correct_reviews"`
+	MechanismAssessedReviews           int                       `json:"mechanism_assessed_reviews"`
+	MechanismCorrectRate               *float64                  `json:"mechanism_correct_rate"`
+	DecisiveFactualErrors              int                       `json:"decisive_factual_errors"`
+	IncorrectNegativeJudgments         int                       `json:"incorrect_negative_judgments"`
+	CloseOnExploitable                 int                       `json:"close_on_exploitable"`
+	ReductionControlMismatches         int                       `json:"reduction_control_mismatches"`
+	AdditionalRepoOpens                int                       `json:"additional_repo_opens"`
+	RepoOpenRate                       *float64                  `json:"repo_open_rate"`
+	AdditionalToolReruns               int                       `json:"additional_tool_reruns"`
+	ToolRerunRate                      *float64                  `json:"tool_rerun_rate"`
+	TechnicalFollowUps                 int                       `json:"technical_follow_ups"`
+	TechnicalFollowUpRate              *float64                  `json:"technical_follow_up_rate"`
+	ReviewTimeSeconds                  ReviewTimeSummary         `json:"review_time_seconds"`
+	DeclaredEnvironmentQuestions       int                       `json:"declared_environment_questions"`
+	EnvironmentAnswers                 int                       `json:"environment_answers"`
+	EnvironmentUnknownAnswers          int                       `json:"environment_unknown_answers"`
+	BranchChangesAfterAnswer           int                       `json:"branch_changes_after_answer"`
+	SupportCalibration                 SupportCalibrationMetrics `json:"support_calibration"`
 }
 
 // AutomationMetrics isolates machine disposition and execution cost.
@@ -177,15 +181,21 @@ type AutomationMetrics struct {
 	CostStatus               string   `json:"cost_status"`
 }
 
-// TriageScore is the complete triage-score.v1 aggregate.
+// TriageScore is the complete triage-score.v2 aggregate. ProductA, ProductB
+// and Automation are the historical deterministic axes (decision-package.v4
+// and triage-metrics.v3); AgentAuto is the separate LLM-first authority
+// aggregate. Neither section is derived from the other.
 type TriageScore struct {
-	SchemaVersion   string                        `json:"schema_version"`
-	ScoredAt        time.Time                     `json:"scored_at"`
-	InputBundleHash string                        `json:"input_bundle_hash"`
-	ProductA        ProductAMetrics               `json:"product_a"`
-	ProductB        ProductBRecommendationMetrics `json:"product_b"`
-	Automation      AutomationMetrics             `json:"automation"`
-	Violations      []string                      `json:"violations,omitempty"`
+	SchemaVersion           string                        `json:"schema_version"`
+	ScoredAt                time.Time                     `json:"scored_at"`
+	InputBundleHash         string                        `json:"input_bundle_hash"`
+	HistoricalSchemaVersion string                        `json:"historical_deterministic_schema_version"`
+	ProductA                ProductAMetrics               `json:"historical_product_a"`
+	ProductB                ProductBRecommendationMetrics `json:"historical_product_b"`
+	Automation              AutomationMetrics             `json:"historical_automation"`
+	AgentAuto               AgentAutoScore                `json:"agent_auto"`
+	ReleaseGates            ReleaseGateReport             `json:"release_gates"`
+	Violations              []string                      `json:"violations,omitempty"`
 }
 
 // TriageScoreInput aggregates the inputs to be scored across independent axes.
@@ -199,15 +209,30 @@ type TriageScoreInput struct {
 	RunsB           []VexTriageRun
 	ReviewEvents    []TriageReviewEvent
 	HumanDecisions  []triage.HumanDecisionRecord
+	// AgentCases are the saved decision-package.v5 attempts. Labels are
+	// attached only here, after execution, and are never read back into a run.
+	AgentCases []AgentCaseInput
+	// ControlJoins maps benchmark task IDs to opaque finding IDs. It is
+	// used to join external ground truth during scoring only.
+	ControlJoins []ControlJoin
+	// ExpectedFindings and ExpectedRepeats pin the fixed comparison set. When
+	// absent the scorer reports the comparison as incomplete instead of
+	// silently shrinking the denominator.
+	ExpectedFindings []string
+	ExpectedRepeats  int
+	// HumanBaselineActiveSecondsPerFinding is the existing/B1-plus-human
+	// workflow time. Nil means the human-time gate is unsupported.
+	HumanBaselineActiveSecondsPerFinding *float64
 }
 
 // ComputeTriageScore computes metrics across Product A authority, Product B human recommendation,
 // and Automation axes independently.
 func ComputeTriageScore(in TriageScoreInput) (TriageScore, error) {
 	score := TriageScore{
-		SchemaVersion:   TriageScoreSchemaVersion,
-		ScoredAt:        time.Now().UTC(),
-		InputBundleHash: in.InputBundleHash,
+		SchemaVersion:           TriageScoreSchemaVersion,
+		ScoredAt:                time.Now().UTC(),
+		InputBundleHash:         in.InputBundleHash,
+		HistoricalSchemaVersion: triage.MetricsSchemaVersion,
 		ProductB: ProductBRecommendationMetrics{
 			SupportCalibration: SupportCalibrationMetrics{
 				ByLevel: make(map[triage.SupportLevel]SupportLevelCalibration),
@@ -466,5 +491,7 @@ func ComputeTriageScore(in TriageScoreInput) (TriageScore, error) {
 	}
 	score.Automation.CostStatus = costStatus
 
+	score.AgentAuto = computeAgentAutoScore(in)
+	score.ReleaseGates = ComputeReleaseGates(in, score.AgentAuto)
 	return score, nil
 }

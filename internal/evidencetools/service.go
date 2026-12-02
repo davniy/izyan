@@ -179,6 +179,28 @@ type SessionConfig struct {
 	PatchSource fix.Provider
 	// GoTool overrides module listing; nil = ExecGoTool.
 	GoTool affected.GoTool
+	// ReleaseScope pins one selected release build recipe for the
+	// release_entrypoint package-inventory mode. Nil leaves that mode
+	// unavailable: no agent-supplied path or pattern can substitute for a
+	// prepared, digest-bound scope.
+	ReleaseScope *affected.ReleasePackageScope
+	// AllowAcquisitionCensus admits the acquisition-only rooted operation
+	// census. The CLI/agent-auto acquisition factory sets it only for the
+	// code-owned acquisition role; investigator, blind and challenge
+	// sessions never hold it.
+	AllowAcquisitionCensus bool
+	// LauncherCensus installs the code-owned prepared launcher census pin:
+	// one independently bound release scope, the reviewed authority digest,
+	// the canonical reviewed catalogue and the exact authorized requirement
+	// hashes. Nil leaves the acquisition-only launcher tool unavailable; the
+	// handler re-checks the pin against the session inventory and request.
+	LauncherCensus *PreparedLauncherCensus
+	// MeasuredBuild pins the independently measured Stage 0 effective build.
+	// When present it must match this session's snapshot hash and target
+	// axes; the session records that identity instead of constructing a
+	// second, possibly differently formatted one. Nil preserves historical
+	// behavior for callers with no independent measurement.
+	MeasuredBuild *domain.BuildContext
 	// GVRunner overrides govulncheck execution; nil = ExecRunner.
 	GVRunner goanalysis.Runner
 	// Artifact requests the bounded release-artifact channel for the
@@ -192,6 +214,66 @@ type SessionConfig struct {
 	// supplies ReleaseModules, or a NOT_RUN/RELEASE_METADATA_INVALID
 	// failure summary.
 	ReleaseMetadata *domain.ReleaseEvidenceSummary
+}
+
+// pinMeasuredSessionBuild replaces the reconstructed build identity with the
+// independently measured Stage 0 identity after checking the snapshot and
+// target axes. The runtime environment still comes from the session config;
+// only the recorded identity is unified.
+func pinMeasuredSessionBuild(build *domain.ProductSnapshot, measured domain.BuildContext,
+	hash, goos, goarch string, cfg SessionConfig) error {
+	if measured.ContentHash == "" || measured.ContentHash != hash {
+		return fmt.Errorf("measured build belongs to snapshot %q, session snapshot is %q", measured.ContentHash, hash)
+	}
+	if measured.GOOS != goos || measured.GOARCH != goarch || measured.CGOEnabled != cfg.CGOEnabled ||
+		!equalBuildTagSets(measured.BuildTags, cfg.BuildTags) {
+		return fmt.Errorf("measured build target %s/%s cgo=%t tags=%v does not match the session target %s/%s cgo=%t tags=%v",
+			measured.GOOS, measured.GOARCH, measured.CGOEnabled, measured.BuildTags,
+			goos, goarch, cfg.CGOEnabled, cfg.BuildTags)
+	}
+	build.Repository = measured.Repository
+	build.Commit = measured.Commit
+	build.ExternalCommitSHA = measured.ExternalCommitSHA
+	build.ContentHash = measured.ContentHash
+	build.GOOS = measured.GOOS
+	build.GOARCH = measured.GOARCH
+	build.BuildTags = append([]string(nil), measured.BuildTags...)
+	build.CGOEnabled = measured.CGOEnabled
+	build.GoVersion = measured.GoVersion
+	build.GoModDirective = measured.GoModDirective
+	build.VendorMode = measured.VendorMode
+	build.GoWorkFile = measured.GoWorkFile
+	build.GoFlags = measured.GoFlags
+	build.ReplaceDirectives = append([]domain.ReplaceDirective(nil), measured.ReplaceDirectives...)
+	build.BinaryPath = measured.BinaryPath
+	target := domain.ProductTarget{}
+	if build.Target != nil {
+		target = *build.Target
+		target.BuildTags = append([]string(nil), build.Target.BuildTags...)
+	}
+	target.ArtifactSHA256 = measured.BinarySHA256
+	build.Target = &target
+	if got := domain.EffectiveBuildContext(*build); got.Matches(measured) != nil {
+		return fmt.Errorf("measured build identity does not reproduce from the session snapshot")
+	}
+	return nil
+}
+
+func equalBuildTagSets(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := make(map[string]int, len(a))
+	for _, tag := range a {
+		seen[tag]++
+	}
+	for _, tag := range b {
+		if seen[tag] == 0 {
+			return false
+		}
+		seen[tag]--
+	}
+	return true
 }
 
 // Session is one attempt's evidence-tool context: a single confined
@@ -239,6 +321,21 @@ type Session struct {
 	ToolEnv       []string
 	ToolVer       string
 	GoWorkPresent bool
+	// ReleaseScope is the prepared release-recipe selection this session may
+	// measure. It is data, never a command supplied by the agent.
+	ReleaseScope *affected.ReleasePackageScope
+	// AllowAcquisitionCensus is the code-owned acquisition capability. It
+	// gates one read-only check and is never a model-role capability.
+	AllowAcquisitionCensus bool
+	// launcherCensus is the defensive copy of the prepared launcher pin.
+	// Only SessionConfig can install it; the handler re-checks it against
+	// the actual session inventory and the caller's restated hashes.
+	launcherCensus *PreparedLauncherCensus
+	// releaseInventory caches the actual release entrypoint measurements
+	// this session took. The census producer consumes this cache and never
+	// reruns package-inventory in pass 2.
+	releaseInventoryMu sync.Mutex
+	releaseInventory   map[string]releaseInventoryCapture
 	// declaredGOOS/declaredGOARCH are the platform axes the caller actually
 	// declared (empty when not). The snapshot probe passes only these: the
 	// host-filled analysis defaults in Build must never be promoted to an
@@ -256,6 +353,13 @@ type Session struct {
 	vulnErr error
 	vulnGot bool
 	snap    *domain.ProductSnapshot
+
+	// releaseCensus caches the selected release import census used to bind
+	// trace_call_path closure. It is measured at most once per session.
+	releaseCensusMu   sync.Mutex
+	releaseCensus     *goanalysis.TraceReleaseCensus
+	releaseCensusLims []string
+	releaseCensusDone bool
 }
 
 // NewSession validates the snapshot containment, canonicalizes the root
@@ -453,29 +557,41 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 		target := *cfg.Target
 		ix.Build.Target = &target
 	}
+	if cfg.MeasuredBuild != nil {
+		if err := pinMeasuredSessionBuild(&ix.Build, *cfg.MeasuredBuild, hash, goos, goarch, cfg); err != nil {
+			return nil, err
+		}
+	}
 
+	launcherCensus, err := normalizePreparedLauncherCensus(cfg.LauncherCensus)
+	if err != nil {
+		return nil, err
+	}
 	s := &Session{
-		CVEID:           cfg.CVEID,
-		SnapshotRoot:    root,
-		SnapshotHash:    hash,
-		ExternalSHA:     sha,
-		Build:           ix.Build,
-		AllowExec:       cfg.AllowExec,
-		AllowNet:        cfg.AllowNet,
-		Strict:          cfg.Strict,
-		AllowToolchain:  cfg.AllowToolchain,
-		GovulnDBRoot:    govulnDB,
-		ModCacheRoot:    modCache,
-		BuildCacheRoot:  buildCache,
-		ToolTimeout:     cfg.ToolTimeout,
-		Source:          ix,
-		ToolBin:         toolBin,
-		ToolEnv:         toolEnv,
-		ToolVer:         toolVer,
-		declaredGOOS:    cfg.DeclaredGOOS,
-		declaredGOARCH:  cfg.DeclaredGOARCH,
-		Artifact:        cfg.Artifact,
-		ReleaseMetadata: cfg.ReleaseMetadata,
+		CVEID:                  cfg.CVEID,
+		SnapshotRoot:           root,
+		SnapshotHash:           hash,
+		ExternalSHA:            sha,
+		Build:                  ix.Build,
+		AllowExec:              cfg.AllowExec,
+		AllowNet:               cfg.AllowNet,
+		Strict:                 cfg.Strict,
+		AllowToolchain:         cfg.AllowToolchain,
+		GovulnDBRoot:           govulnDB,
+		ModCacheRoot:           modCache,
+		BuildCacheRoot:         buildCache,
+		ToolTimeout:            cfg.ToolTimeout,
+		Source:                 ix,
+		ToolBin:                toolBin,
+		ToolEnv:                toolEnv,
+		ToolVer:                toolVer,
+		ReleaseScope:           cloneReleaseScope(cfg.ReleaseScope),
+		AllowAcquisitionCensus: cfg.AllowAcquisitionCensus,
+		launcherCensus:         launcherCensus,
+		declaredGOOS:           cfg.DeclaredGOOS,
+		declaredGOARCH:         cfg.DeclaredGOARCH,
+		Artifact:               cfg.Artifact,
+		ReleaseMetadata:        cfg.ReleaseMetadata,
 	}
 	if s.ToolTimeout <= 0 && cfg.Strict {
 		s.ToolTimeout = DefaultToolTimeout
@@ -791,4 +907,15 @@ func probeToolchainVersion(bin string, env []string) string {
 		}
 	}
 	return ""
+}
+
+// cloneReleaseScope copies the prepared release selection so a caller cannot
+// mutate the session's pinned scope after construction.
+func cloneReleaseScope(scope *affected.ReleasePackageScope) *affected.ReleasePackageScope {
+	if scope == nil {
+		return nil
+	}
+	out := *scope
+	out.Target.BuildTags = append([]string(nil), scope.Target.BuildTags...)
+	return &out
 }

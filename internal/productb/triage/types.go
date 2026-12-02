@@ -15,10 +15,30 @@ import (
 // FindingSchemaVersion is the only accepted schema for parsed findings.
 const FindingSchemaVersion = "finding.v1"
 
-// AssessmentSchemaVersion is the only agent response schema live ingress
-// accepts. assessment.v1 is history: offline readers may still parse old
-// records, but the live decoder never re-admits them.
+// AssessmentSchemaVersion is the assessment.v3 schema of the existing
+// single-investigator runtime. The LLM-first agent_auto ingress is defined
+// separately as assessment.v4 (AssessmentV4SchemaVersion in
+// agent_contract.go); until the runtime cutover in the agent_auto rollout,
+// this constant remains the schema the legacy decoder accepts.
+//
+// assessment.v1 and assessment.v2 are history: offline readers may still
+// parse old records, but no live decoder re-admits them.
 const AssessmentSchemaVersion = "assessment.v3"
+
+// HistoricalAssessmentV3SchemaVersion pins the last assessment schema of
+// the deterministic-authority era. After the assessment.v4 cutover this
+// reader remains the only entry point for those records: it validates the
+// bytes as assessment.v3 and never upgrades them to v4 authority.
+const HistoricalAssessmentV3SchemaVersion = "assessment.v3"
+
+// DecodeHistoricalAssessmentV3 is the version-pinned reader for archived
+// assessment.v3 responses. It uses the same strict v3 ingress rules as the
+// runtime and is deliberately separate from the assessment.v4 contract so a
+// historical record can never acquire confidence, negative-argument,
+// claim-check or authorization fields it did not carry.
+func DecodeHistoricalAssessmentV3(content, wantFindingID string) (Assessment, error) {
+	return decodeAssessmentSchema(content, wantFindingID, HistoricalAssessmentV3SchemaVersion)
+}
 
 // Verdict is the agent's semantic triage verdict. The legacy analyzer
 // verdicts NOT_AFFECTED and NO_EXPLOIT_PATH_FOUND are deliberately not
@@ -325,6 +345,9 @@ type Target struct {
 	Image        string `json:"image,omitempty"`
 	SBOM         string `json:"sbom,omitempty"`
 	Binary       string `json:"binary,omitempty"`
+	// Deployment names the actual instance the finding asks about. A binary
+	// or release recipe by itself is not evidence of runtime configuration.
+	Deployment string `json:"deployment,omitempty"`
 	// Toolchain is the Go toolchain version that built the analyzed release
 	// or artifact (e.g. "go1.25.8") — not the local analysis Go and not the
 	// go.mod directive. Optional; absent means the release toolchain is
@@ -393,10 +416,10 @@ type Assessment struct {
 	// ProposedAction is the concrete recommendation a human acts on. It is
 	// a proposal only: CLOSE and LOWER_PRIORITY never become DISMISSED,
 	// LOWERED, NOT_AFFECTED, NO_EXPLOIT_PATH_FOUND or a negative VEX status.
-	ProposedAction HumanAction      `json:"proposed_action"`
+	ProposedAction       HumanAction                   `json:"proposed_action"`
 	EnvironmentVariables []EnvironmentVariableProposal `json:"environment_variables,omitempty"`
-	ConditionalActions []ConditionalActionProposal `json:"conditional_actions,omitempty"`
-	Audit          *AssessmentAudit `json:"audit,omitempty"`
+	ConditionalActions   []ConditionalActionProposal   `json:"conditional_actions,omitempty"`
+	Audit                *AssessmentAudit              `json:"audit,omitempty"`
 }
 
 // Claim is one premise of the human assessment. Basis names how the

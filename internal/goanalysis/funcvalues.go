@@ -218,13 +218,14 @@ func (ix *Index) fvParamCallers(pkg *packages.Package, enc *ast.FuncDecl, idx in
 		seenCall[r.call] = true
 		out = append(out, rhsAt{r.pkg, r.enclosing, r.call.Args[idx]})
 	}
-	for _, r := range ix.findCallSitesIn(scope, ref) {
+	for _, r := range ix.findCallSitesIn(directCallScope(scope, ref), ref) {
 		push(r)
 	}
 	// Interface-dispatched callers: an `x.M(...)` call where x is an
 	// interface enc implements — over-included (conservative).
+	ifaceScope := interfaceCallScope(scope, ref)
 	for _, iref := range ix.ifaceCallerRefs(ref) {
-		for _, r := range ix.findCallSitesIn(scope, iref) {
+		for _, r := range ix.findCallSitesIn(ifaceScope, iref) {
 			push(r)
 		}
 	}

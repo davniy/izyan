@@ -3,11 +3,12 @@ package triage
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
-	"github.com/davniy/izyan/internal/llm"
 	"github.com/davniy/izyan/internal/domain"
+	"github.com/davniy/izyan/internal/llm"
 )
 
 func TestPromptHasRequiredBlocksAndUntrustedRule(t *testing.T) {
@@ -27,11 +28,17 @@ func TestPromptHasRequiredBlocksAndUntrustedRule(t *testing.T) {
 func TestPromptBuildAssignmentsComposePreparedUniverse(t *testing.T) {
 	prompt := BuildPrompt(nil, false)
 	_, valuesText, ok := strings.Cut(prompt, "\n[BUILD VARIANT VALUES]\n")
-	if !ok { t.Fatal("prompt supplies no build assignment values") }
+	if !ok {
+		t.Fatal("prompt supplies no build assignment values")
+	}
 	valuesJSON, _, _ := strings.Cut(valuesText, "\n")
 	var builds []string
-	if err := json.Unmarshal([]byte(valuesJSON), &builds); err != nil { t.Fatal(err) }
-	if len(builds) == 0 { t.Fatal("empty prompt assignment universe") }
+	if err := json.Unmarshal([]byte(valuesJSON), &builds); err != nil {
+		t.Fatal(err)
+	}
+	if len(builds) == 0 {
+		t.Fatal("empty prompt assignment universe")
+	}
 	in := humanBranchFixture()
 	in.Stage0.BuildTarget = &domain.ProductTarget{GOOS: "linux", GOARCH: "amd64", Source: domain.ProductTargetSourceOperatorDeclared, Scope: domain.ProductTargetScopeOperator}
 	in.Stage0.Snapshot.Files = []SnapshotFile{{Path: "go.work"}, {Path: "vendor/modules.txt"}}
@@ -50,17 +57,31 @@ func TestPromptBuildAssignmentsComposePreparedUniverse(t *testing.T) {
 	in.Assessment.FindingID = in.Stage0.Input.Finding.FindingID
 	in.Assessment.Audit = nil
 	raw, err := json.Marshal(in.Assessment)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	assessment, err := DecodeAssessment(string(raw), in.Assessment.FindingID)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	pkg, err := (Composer{}).Compose(context.Background(), in.Stage0, assessment, in.Validation, nil)
-	if err != nil { t.Fatalf("prompt-following response rejected: %v", err) }
-	if err := pkg.Validate(); err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatalf("prompt-following response rejected: %v", err)
+	}
+	if err := pkg.Validate(); err != nil {
+		t.Fatal(err)
+	}
 	plan := pkg.HumanReviewPlan
-	if plan.Readiness != string(HumanBranchComplete) || len(plan.Branches) != len(builds)*len(perimeters) { t.Fatalf("prompt universe incomplete: %+v", plan) }
-	if plan.Variables[0].Required { t.Fatal("missing effective configuration turned into an operator question") }
+	if plan.Readiness != string(HumanBranchComplete) || len(plan.Branches) != len(builds)*len(perimeters) {
+		t.Fatalf("prompt universe incomplete: %+v", plan)
+	}
+	if plan.Variables[0].Required {
+		t.Fatal("missing effective configuration turned into an operator question")
+	}
 	for _, branch := range plan.Branches {
-		if branch.Action.Kind != HumanActionKeepOpen || branch.Status != HumanBranchComplete { t.Fatalf("unsafe or incomplete prompt branch: %+v", branch) }
+		if branch.Action.Kind != HumanActionKeepOpen || branch.Status != HumanBranchComplete {
+			t.Fatalf("unsafe or incomplete prompt branch: %+v", branch)
+		}
 	}
 }
 
@@ -431,5 +452,186 @@ func TestPromptUsesOnlyBoundCatalogConditions(t *testing.T) {
 	legacy := BuildPrompt(nil, false)
 	if !strings.Contains(legacy, "reported by `lookup_advisory`") || strings.Contains(legacy, "[FALSIFIER PROPOSAL CAPABILITY]") {
 		t.Fatalf("zero-capability prompt is not the historical surface")
+	}
+}
+
+// TestPromptEvidenceRulesSharedWithAdversary proves the investigator and
+// adversarial-review prompts embed the same evidence-kind and locator
+// contract. A reviewer citation cannot be validated against a second,
+// drifting vocabulary.
+func TestPromptEvidenceRulesSharedWithAdversary(t *testing.T) {
+	investigator := BuildPrompt(nil, true)
+	reviewer := BuildAdversaryChallengeSystemPrompt(nil)
+	blind := BlindReviewerSystemPrompt
+	if !strings.Contains(investigator, promptEvidenceRules) {
+		t.Fatal("investigator prompt does not embed the shared evidence contract")
+	}
+	if !strings.Contains(reviewer, promptEvidenceRules) {
+		t.Fatal("adversarial prompt does not embed the shared evidence contract")
+	}
+	if !strings.Contains(blind, promptEvidenceRules) {
+		t.Fatal("blind prompt does not embed the shared evidence contract")
+	}
+	for _, prompt := range []string{investigator, reviewer, blind} {
+		for _, want := range []string{
+			"pseudo-locators are rejected",
+			"never a placeholder",
+			"return INCONCLUSIVE",
+		} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("shared evidence contract missing %q", want)
+			}
+		}
+	}
+}
+
+// TestAdversaryPromptForcesIndependentDisconfirmation pins the review
+// procedure: define the decisive claim, enumerate alternatives, seek a
+// counterexample with tools, preserve blind dissent and state what would
+// change the verdict. It also proves the system surface carries no case data.
+func TestAdversaryPromptForcesIndependentDisconfirmation(t *testing.T) {
+	prompt := BuildAdversaryChallengeSystemPrompt(nil)
+	for _, want := range []string{
+		"decisive negative or causal claim",
+		"alternative configuration overrides, indirect dependency paths, alternative implementations",
+		"generated artifacts or generated code paths",
+		"Actively seek a counterexample with the read-only tools",
+		"do not accept merely because the investigator sounds convincing",
+		"real tool call from this challenge session",
+		"challenge session recorded",
+		"reviewed_claim_ids must list exactly that complete set",
+		"State what evidence would change your verdict",
+		"Preserve dissent",
+		"cannot return ACCEPT",
+		"no committee, vote, retry or best-of selection",
+		"Never emit candidate_assessment_hash or blind_assessment_hash",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("adversarial prompt missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"FINDING —", "SNAPSHOT DIGEST —", "finding-example", "candidate-conclusion-marker"} {
+		if strings.Contains(prompt, forbidden) {
+			t.Fatalf("adversarial system prompt carries case data %q", forbidden)
+		}
+	}
+}
+
+// TestBuildAssessmentV4PromptExactContract pins the concise v4 output
+// contract: every required field and the exact negative_argument shape are
+// named, the exact-quote rule is explicit, and no v3 schema name survives.
+func TestBuildAssessmentV4PromptExactContract(t *testing.T) {
+	defs := (&ReadOnlyTools{}).Definitions()
+	prompt := BuildAssessmentV4Prompt(defs, true)
+	for _, want := range []string{
+		"assessment.v4 ADDITIONS",
+		`schema_version="assessment.v4"`,
+		"confidence {level: HIGH|MEDIUM|LOW, reason, material_uncertainties}",
+		"proposed_action",
+		"decisive_claim_ids",
+		"negative_argument",
+		"prerequisite",
+		"necessity",
+		"supporting_claim_ids",
+		"supporting_evidence_refs",
+		"strongest_counterexample",
+		"disconfirmation_attempts",
+		"unresolved_remainder",
+		"claim_check_assertions",
+		"truncated: true",
+		"read_file, read_manifest or read_sbom",
+		"byte-for-byte contiguous substring",
+		"Never join separate lines",
+		"only a whole-file identity citation with kind `file`",
+		"a verbatim quote copied byte-for-byte from the exact returned content",
+		"never add a line-number prefix or a line anchor",
+		"subject (string)",
+		"Declare every evidence entry",
+		promptEvidenceRules,
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("assessment.v4 prompt missing %q", want)
+		}
+	}
+	if strings.Contains(prompt, AssessmentSchemaVersion) {
+		t.Fatalf("assessment.v4 prompt still names %s", AssessmentSchemaVersion)
+	}
+}
+
+// TestBlindPromptExactV4Contract proves the blind reviewer receives the same
+// assessment.v4 contract and evidence rules as the investigator, including
+// the required attempt-level outcome that the old blanket code-owned-field
+// ban could suppress.
+func TestBlindPromptExactV4Contract(t *testing.T) {
+	prompt := BuildBlindAdversarySystemPrompt(nil)
+	for _, want := range []string{
+		AssessmentV4OutputContract,
+		promptEvidenceRules,
+		"negative_argument",
+		"disconfirmation_attempt's own required `outcome`",
+		"alternative_implementations",
+		"generated_artifacts_considered",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("blind prompt missing %q", want)
+		}
+	}
+}
+
+// TestAssessmentRepairGuidanceNamesDeclaredIDsAndAlternatives pins the
+// repair feedback a v4 session sends after a validation failure: the concrete
+// error, the ids the previous response declared, the session observations,
+// a valid alternative for the failing contract and the exact schema.
+func TestAssessmentRepairGuidanceNamesDeclaredIDsAndAlternatives(t *testing.T) {
+	content := `{"evidence":[{"id":"e1"},{"id":"e2"}],"claims":[{"id":"c1"}],"falsifier_proposals":[{"id":"p1"}]}`
+	parseErr := fmt.Errorf(`claim "c1" cites undeclared evidence id "obs-0002"`)
+	guidance := assessmentV4RepairGuidance(parseErr, content, false, []string{"obs-0001", "obs-0002"})
+	for _, want := range []string{
+		`undeclared evidence id "obs-0002"`,
+		"Declared evidence ids",
+		"e1, e2",
+		"Declared claim ids",
+		"c1",
+		"p1",
+		"obs-0001, obs-0002",
+		"obs:<observation-id>",
+		"Alternative for the failing reference",
+		AssessmentV4OutputContract,
+		"no markdown fence",
+		"a paraphrased or reflowed quote is invalid",
+	} {
+		if !strings.Contains(guidance, want) {
+			t.Fatalf("repair guidance missing %q:\n%s", want, guidance)
+		}
+	}
+
+	truncated := assessmentV4RepairGuidance(fmt.Errorf("unexpected end of JSON input"), `{"evidence":[{"id":"e1"}`, true, nil)
+	for _, want := range []string{"truncated at the output cap", "smaller, complete object", "at most six claims", "No tool observation is recorded"} {
+		if !strings.Contains(truncated, want) {
+			t.Fatalf("truncated repair guidance missing %q:\n%s", want, truncated)
+		}
+	}
+
+	negative := assessmentV4RepairGuidance(fmt.Errorf("NOT_EXPLOITABLE assessment requires a negative_argument"), `{"evidence":[]}`, false, nil)
+	for _, want := range []string{"negative_argument", "prerequisite", "necessity", "unresolved_remainder"} {
+		if !strings.Contains(negative, want) {
+			t.Fatalf("negative-argument repair guidance missing %q:\n%s", want, negative)
+		}
+	}
+}
+
+// TestDeclaredAssessmentIDsSeparatesNamespaces proves the repair extractor
+// never mistakes a claim id for an evidence id or picks up ids outside the
+// named array.
+func TestDeclaredAssessmentIDsSeparatesNamespaces(t *testing.T) {
+	content := `{"evidence":[{"id":"e1"},{"id":"e2"}],"claims":[{"id":"c1","evidence_refs":["e1"]}],"counterarguments":[{"id":"a1"}]}`
+	if got := declaredAssessmentIDs(content, "evidence"); strings.Join(got, ",") != "e1,e2" {
+		t.Fatalf("evidence ids = %v", got)
+	}
+	if got := declaredAssessmentIDs(content, "claims"); strings.Join(got, ",") != "c1" {
+		t.Fatalf("claim ids = %v", got)
+	}
+	if got := declaredAssessmentIDs(content, "falsifier_proposals"); got != nil {
+		t.Fatalf("absent array ids = %v", got)
 	}
 }

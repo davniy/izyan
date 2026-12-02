@@ -80,20 +80,25 @@ type Stage0Input struct {
 // the finding's error channel — nothing here ever turns a failure into a
 // semantic verdict.
 type Stage0Result struct {
-	Raw              RawIntake
-	Input            FindingInput
-	Proposal         IntakeProposal
-	Validation       IntakeValidation
-	CatalogEntry     CatalogEntry
-	CandidateRefs    []RefCandidate
-	SelectedRef      RefCandidate
-	RefResolution    RefResolution
-	Source           MaterializedSource
-	Snapshot         SnapshotManifest
-	Materials        MaterialSet
-	Advisory         vulnerability.FrozenAdvisory
-	Resolution       *AdvisoryResolution
-	PackageCheck     PackageCheckResult
+	Raw           RawIntake
+	Input         FindingInput
+	Proposal      IntakeProposal
+	Validation    IntakeValidation
+	CatalogEntry  CatalogEntry
+	CandidateRefs []RefCandidate
+	SelectedRef   RefCandidate
+	RefResolution RefResolution
+	Source        MaterializedSource
+	Snapshot      SnapshotManifest
+	Materials     MaterialSet
+	Advisory      vulnerability.FrozenAdvisory
+	Resolution    *AdvisoryResolution
+	PackageCheck  PackageCheckResult
+	// Dependency is the typed advisory/module applicability fact binding the
+	// captured advisory to this snapshot's declaration or resolved build. It
+	// is a fact, never a verdict, and it is nil when Stage 0 could not bind
+	// one (for example a compatibility run with no fresh advisory document).
+	Dependency       *DependencyApplicability
 	ReleaseToolchain ReleaseToolchainFact
 	Toolchain        toolchain.Toolchain
 	// Investigation is the complete captured material set this resolution
@@ -379,8 +384,25 @@ func ResolveStage0(ctx context.Context, in Stage0Input) (Stage0Result, error) {
 		return fail("no advisory resolved for %s and the vulnerability id is unconfirmed in the intake", vulnIDs[0])
 	}
 
+	// The release toolchain fact is discovered before material collection so
+	// the package build identity is measured under the same resolved
+	// toolchain the evidence session will use. An unavailable toolchain is a
+	// limitation (Mismatch), never an error.
+	fact := DiscoverReleaseToolchain(ctx, admittedProposal, manifest)
+	res.ReleaseToolchain = fact
+	res.Limitations = append(res.Limitations, fact.Limitations...)
+	tc, tcLims := toolchain.Resolve(ctx, fact.Version)
+	res.Toolchain = tc
+	res.Limitations = append(res.Limitations, tcLims...)
+	measurementTool := in.GoTool
+	if measurementTool == nil && !tc.Mismatch && strings.TrimSpace(tc.Version) != "" && in.Investigation.ReleaseScope != nil {
+		measurementTool = affected.ExecGoTool{
+			Bin: tc.GoBin, Env: append([]string(nil), tc.Env...), Version: tc.Version,
+		}
+	}
+
 	// 8. Materials over the snapshot plus the package/version fact check.
-	materials, err := collectMaterialsForTarget(ctx, manifest, in.Config, in.GoTool, buildTarget)
+	materials, err := collectMaterialsForTarget(ctx, manifest, in.Config, measurementTool, buildTarget)
 	if err != nil {
 		emit(AuditEvent{Type: AuditEventMaterials, Status: "error",
 			Limitations: []string{shortErr(err.Error())}})
@@ -388,9 +410,6 @@ func ResolveStage0(ctx context.Context, in Stage0Input) (Stage0Result, error) {
 	}
 	res.Limitations = append(res.Limitations, materials.Limitations...)
 
-	fact := DiscoverReleaseToolchain(ctx, admittedProposal, manifest)
-	res.ReleaseToolchain = fact
-	res.Limitations = append(res.Limitations, fact.Limitations...)
 	materials.Toolchain = &fact
 	res.Materials = materials
 	emit(MaterialsAuditEvent(materials, "", time.Time{}))
@@ -404,11 +423,13 @@ func ResolveStage0(ctx context.Context, in Stage0Input) (Stage0Result, error) {
 	res.Validation.Fields = append(res.Validation.Fields, pv.Fields...)
 	emit(PackageCheckAuditEvent(res.PackageCheck, "", time.Time{}))
 
-	// 9. Provision the analysis toolchain the release evidence names; an
-	// unavailable toolchain is a limitation (Mismatch), never an error.
-	tc, tcLims := toolchain.Resolve(ctx, fact.Version)
-	res.Toolchain = tc
-	res.Limitations = append(res.Limitations, tcLims...)
+	// The typed dependency fact is derived from the same frozen advisory and
+	// material set the checks consume. It never replaces PackageCheck: the
+	// declared/build basis distinction is the point of the separate fact.
+	if err := BindStage0DependencyApplicability(&res); err != nil {
+		return fail("dependency applicability: %w", err)
+	}
+
 	emit(ToolchainAuditEvent(fact, tc, "", time.Time{}))
 
 	return res, nil

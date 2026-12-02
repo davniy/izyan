@@ -696,7 +696,9 @@ func testOnlyFact(s0 Stage0Result) *DecisionFact {
 		}
 		if testErr == nil && buildErr == nil && matching {
 			derived, err := testOnlyModulesForPaths(graph, testInventory.Paths, buildInventory.Paths)
-			if err == nil && derived[module] { status = ObsSupports }
+			if err == nil && derived[module] {
+				status = ObsSupports
+			}
 			provenance = append(provenance, tests.RawReference, product.RawReference)
 		} else {
 			provenance = []string{"package_inventory_not_admitted"}

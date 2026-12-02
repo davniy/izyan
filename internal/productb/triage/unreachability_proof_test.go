@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/davniy/izyan/internal/evidencetools"
 	canonicaldomain "github.com/davniy/izyan/internal/domain"
+	"github.com/davniy/izyan/internal/evidencetools"
 	domain "github.com/davniy/izyan/internal/productb/domain"
 	"github.com/davniy/izyan/internal/productb/vulnerability"
 )
@@ -35,6 +35,13 @@ func kernelSession(t *testing.T) (*evidencetools.Session, string) {
 // archive does and returns the record.
 func kernelObservation(t *testing.T, s *evidencetools.Session, args json.RawMessage) RecordedObservation {
 	t.Helper()
+	return kernelObservationAttempt(t, s, "run-1", 1, args)
+}
+
+// kernelObservationAttempt records one production-path observation under the
+// supplied run/attempt identity.
+func kernelObservationAttempt(t *testing.T, s *evidencetools.Session, runID string, attempt int, args json.RawMessage) RecordedObservation {
+	t.Helper()
 	ctx := context.Background()
 	client, err := s.Connect(ctx)
 	if err != nil {
@@ -45,7 +52,7 @@ func kernelObservation(t *testing.T, s *evidencetools.Session, args json.RawMess
 		Caller:  ClientCaller{Client: client},
 		Catalog: CatalogFromCheckCatalog(evidencetools.DefaultCheckCatalog()),
 	}
-	store := NewRunObservationStore("run-1", 1)
+	store := NewRunObservationStore(runID, attempt)
 	d.ObservationStore = store
 	obs := d.Call(ctx, evidencetools.SymbolUnreachabilityTool, args)
 	if obs.Status != ToolStatusOK {
@@ -203,21 +210,68 @@ func TestFalsifierVerifierAdmitsKernelBackedLocusFunction(t *testing.T) {
 		t.Fatalf("kernel-backed proposal not admitted: %+v", proof)
 	}
 	encoded, err := json.Marshal(proof.Coverage)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	var replay FalsifierCoverage
-	if err := json.Unmarshal(encoded, &replay); err != nil { t.Fatal(err) }
-	if err := validateAdmittingUnreachabilityCoverage(replay); err != nil { t.Fatalf("full persisted replay: %v", err) }
+	if err := json.Unmarshal(encoded, &replay); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateAdmittingUnreachabilityCoverage(replay); err != nil {
+		t.Fatalf("full persisted replay: %v", err)
+	}
+	if err := validateAdmittingUnreachabilityCoverageWithStage0(replay, s0); err != nil {
+		t.Fatalf("independent Stage 0 replay: %v", err)
+	}
+	foreign := s0
+	foreign.Snapshot.ContentHash = "foreign-snapshot"
+	if err := validateAdmittingUnreachabilityCoverageWithStage0(replay, foreign); err == nil {
+		t.Fatal("unreachability proof was accepted against a foreign Stage 0 snapshot")
+	}
+	foreignBuild := s0
+	if foreignBuild.Materials.PackageBuild != nil {
+		build := *foreignBuild.Materials.PackageBuild
+		build.GOOS = "foreign"
+		foreignBuild.Materials.PackageBuild = &build
+	}
+	if err := validateAdmittingUnreachabilityCoverageWithStage0(replay, foreignBuild); err == nil {
+		t.Fatal("unreachability proof was accepted against a foreign Stage 0 build")
+	}
+	certificate := FalsifierProof{
+		ID: "proof-stage0", ConditionID: "condition-stage0",
+		Kind: FalsifierLocusFunctionAbsent, Status: FalsifierVerified,
+		Basis: BasisCheckerVerified, Mandatory: true, RuleID: "rule-1",
+		EvidenceRefs: []string{obs.ID}, Coverage: replay,
+	}
+	for _, violation := range ValidateProofCertificateWithStage0(certificate, nil, s0) {
+		if violation.Class == ViolationCapability {
+			t.Fatalf("valid unreachability certificate was rejected by Stage 0: %+v", violation)
+		}
+	}
+	for _, violation := range ValidateProofCertificateWithStage0(certificate, nil, foreign) {
+		if violation.Class == ViolationCapability {
+			return
+		}
+	}
+	t.Fatal("foreign-Stage-0 unreachability certificate passed the capability validator")
 	for _, name := range []string{"missing-payload", "foreign-build", "missing-contract", "omitted-check"} {
 		t.Run(name, func(t *testing.T) {
 			var bad FalsifierCoverage
 			_ = json.Unmarshal(encoded, &bad)
 			switch name {
-			case "missing-payload": bad.UnreachabilityPayloads = nil
-			case "foreign-build": bad.UnreachabilityBuild.GOOS = "foreign"
-			case "missing-contract": bad.DeadnessContract = nil
-			case "omitted-check": bad.DeadnessContract.Mode = canonicaldomain.DefectSemanticsOmittedCheck; bad.DeadnessContract.Pipeline = &canonicaldomain.SymbolRef{Package: subjects[0].Package, Symbol: "LiveOmissionSite"}
+			case "missing-payload":
+				bad.UnreachabilityPayloads = nil
+			case "foreign-build":
+				bad.UnreachabilityBuild.GOOS = "foreign"
+			case "missing-contract":
+				bad.DeadnessContract = nil
+			case "omitted-check":
+				bad.DeadnessContract.Mode = canonicaldomain.DefectSemanticsOmittedCheck
+				bad.DeadnessContract.Pipeline = &canonicaldomain.SymbolRef{Package: subjects[0].Package, Symbol: "LiveOmissionSite"}
 			}
-			if err := validateAdmittingUnreachabilityCoverage(bad); err == nil { t.Fatal("invalid persisted proof admitted") }
+			if err := validateAdmittingUnreachabilityCoverage(bad); err == nil {
+				t.Fatal("invalid persisted proof admitted")
+			}
 		})
 	}
 
@@ -257,5 +311,384 @@ func TestDeadnessObservationDoesNotMintProof(t *testing.T) {
 	}
 	if len(pkg.FalsifierProofs) != 0 {
 		t.Fatalf("deadness observation produced falsifier proofs: %+v", pkg.FalsifierProofs)
+	}
+}
+
+// ---- checker-owned unreachability certificate ----
+
+const (
+	checkerProofAdvisoryID      = "GO-TEST-CHECKER-PROOF-0001"
+	checkerProofInvocationQuote = "Claims.VerifyAudience is called with req set to false"
+)
+
+const checkerProofAdvisoryTemplate = `{
+  "schema_version": "1.3.1",
+  "id": "GO-TEST-CHECKER-PROOF-0001",
+  "aliases": ["CVE-TEST-CHECKER-PROOF-0001"],
+  "summary": "Audience verification bypass in example.com/sessiondep",
+  "details": "__DETAILS__",
+  "affected": [
+    {
+      "package": {"name": "example.com/sessiondep", "ecosystem": "Go"},
+      "ranges": [{"type": "SEMVER", "events": [{"introduced": "0.0.0"}]}],
+      "ecosystem_specific": {"imports": [{"path": "example.com/sessiondep/vulnlib", "symbols": ["Claims.VerifyAudience"]}]}
+    }
+  ]
+}`
+
+func checkerProofAdvisory() []byte {
+	details := checkerProofInvocationQuote + ", bypassing the mandatory audience policy."
+	return []byte(strings.Replace(checkerProofAdvisoryTemplate, "__DETAILS__", details, 1))
+}
+
+func checkerProofMechanismText(t *testing.T, raw []byte) string {
+	t.Helper()
+	parsed, err := vulnerability.ParseAdvisoryDoc(raw)
+	if err != nil {
+		t.Fatalf("parse checker-proof advisory: %v", err)
+	}
+	text := canonicaldomain.CheckMechanismText(*parsed)
+	if strings.TrimSpace(text) == "" {
+		t.Fatal("checker-proof advisory carries no mechanism text")
+	}
+	return text
+}
+
+func checkerProofTarget() *domain.ProductTarget {
+	return &domain.ProductTarget{
+		GOOS: "linux", GOARCH: "amd64",
+		Source: domain.ProductTargetSourceOperatorDeclared,
+		Scope:  domain.ProductTargetScopeOperator,
+	}
+}
+
+func checkerProofSession(t *testing.T) (*evidencetools.Session, *domain.ProductTarget) {
+	t.Helper()
+	target := checkerProofTarget()
+	root, err := filepath.Abs(filepath.Join("..", "..", "testdata", "unreachability-session"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := evidencetools.NewSession(evidencetools.SessionConfig{
+		SnapshotRoot: root, Audit: evidencetools.NopAudit{},
+		GOOS: target.GOOS, GOARCH: target.GOARCH, Target: target,
+	})
+	if err != nil {
+		t.Fatalf("checker proof session: %v", err)
+	}
+	return s, target
+}
+
+// checkerProofArtifacts produces the production-path pair the constructor
+// consumes: a real COMPLETE symbol-unreachability observation over the exact
+// reviewed Echo-shaped locus and the validated mandatory binding built from
+// the same pinned Stage 0.
+func checkerProofArtifacts(t *testing.T) (MandatoryConditionBinding, Stage0Result, RecordedObservation) {
+	t.Helper()
+	s, target := checkerProofSession(t)
+	subject := domain.SymbolRef{Package: "example.com/sessiondep/vulnlib", Symbol: "Claims.VerifyAudience"}
+	args, err := json.Marshal(evidencetools.SymbolUnreachabilityArgs{
+		Module: "example.com/sessiondep", Subjects: []domain.SymbolRef{subject},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs := kernelObservationAttempt(t, s, "checker-run", 1, args)
+	if ok, why := UnreachabilityObservationApproved(obs, Stage0Result{
+		Snapshot:  SnapshotManifest{ContentHash: obs.SnapshotHash},
+		Materials: MaterialSet{PackageBuild: checkerProofBuildPtr(canonicaldomain.EffectiveBuildContext(s.Build))},
+	}); !ok {
+		t.Fatalf("fixture observation is not approved: %s", why)
+	}
+
+	advisory := checkerProofAdvisory()
+	advisoryDigest := hashBytes(advisory)
+	findingRaw := []byte("checker-proof fixture")
+	finding := FindingInput{
+		Finding: Finding{
+			SchemaVersion: FindingSchemaVersion,
+			FindingID:     "checker-proof-finding",
+			Vulnerability: Vulnerability{IDs: []string{checkerProofAdvisoryID}},
+			Component:     Component{Package: "example.com/sessionprod", Version: "v1.0.0"},
+			Target:        Target{Repository: "example.com/sessionprod", Revision: "deadbeef"},
+		},
+		Raw: findingRaw,
+	}
+	finding.SHA256 = hashBytes(findingRaw)
+	profileValue := NewTriageProfile(TriageProfile{
+		ID: "checker-proof-profile", Kind: TriageProfileSource, Source: "test",
+	})
+	profile := &profileValue
+	index := 0
+	requirement := PrerequisiteRequirement{
+		Kind:               PrerequisiteRequirementOperation,
+		Branch:             "reviewed:" + subject.Symbol,
+		Subject:            subject.Package + "." + subject.Symbol,
+		Package:            subject.Package,
+		Symbol:             subject.Symbol,
+		Receiver:           "Claims",
+		Operation:          "VerifyAudience",
+		AffectedEntry:      "affected[0]",
+		AffectedEntryIndex: &index,
+		Provenance:         PrerequisiteRequirementReviewed,
+		Descriptor: &ReviewedRequirementDescriptor{
+			ID: "checker-proof-locus", Source: "advisory",
+			Locator: "affected[0].ecosystem_specific.imports[0].symbols[0]",
+		},
+	}
+	build := canonicaldomain.EffectiveBuildContext(s.Build)
+	s0 := Stage0Result{
+		Input: finding,
+		Snapshot: SnapshotManifest{
+			ContentHash: obs.SnapshotHash,
+		},
+		Materials: MaterialSet{PackageBuild: &build},
+		Advisory: vulnerability.FrozenAdvisory{
+			ID: checkerProofAdvisoryID, ResolvedID: checkerProofAdvisoryID,
+			SHA256: advisoryDigest, Size: int64(len(advisory)),
+		},
+		Investigation: InvestigationInputs{
+			Records: []CapturedRecord{{
+				RecordID: checkerProofAdvisoryID,
+				Aliases:  []string{"CVE-TEST-CHECKER-PROOF-0001"},
+				SHA256:   advisoryDigest, Size: int64(len(advisory)), Raw: advisory,
+			}},
+			Profile:     profile,
+			BuildTarget: target,
+			Requirements: []PrerequisiteRequirement{
+				requirement,
+			},
+		},
+	}
+	if err := EnsureRequirementBinding(&s0); err != nil {
+		t.Fatalf("derive requirement binding: %v", err)
+	}
+	var requirementHash string
+	for _, derived := range s0.Investigation.RequirementBinding.Requirements {
+		if derived.Package == subject.Package && derived.Symbol == subject.Symbol &&
+			derived.Provenance == PrerequisiteRequirementReviewed {
+			requirementHash = CanonicalPrerequisiteRequirementHash(derived)
+			break
+		}
+	}
+	if requirementHash == "" {
+		t.Fatalf("reviewed requirement not derived: %+v", s0.Investigation.RequirementBinding.Requirements)
+	}
+	check := canonicaldomain.SymbolRef{Package: subject.Package, Symbol: subject.Symbol}
+	mechanismText := checkerProofMechanismText(t, advisory)
+	contract := &canonicaldomain.DefectSemanticsContract{
+		Mode:         canonicaldomain.DefectSemanticsDefectiveCheck,
+		RecordID:     checkerProofAdvisoryID,
+		RecordDigest: "sha256:" + advisoryDigest,
+		Check:        check,
+		Grounds: []canonicaldomain.DefectSemanticsGround{{
+			Claim:          canonicaldomain.SemanticsGroundAdvisoryInvocation,
+			EvidenceID:     "record:" + checkerProofAdvisoryID,
+			EvidenceKind:   canonicaldomain.EvidenceAdvisory,
+			EvidenceDigest: canonicaldomain.EvidenceContentDigest(mechanismText),
+			Quote:          checkerProofInvocationQuote,
+			Symbol:         &check,
+		}},
+	}
+	mechanism := &MandatoryConditionReviewedMechanism{
+		SchemaVersion:      MandatoryConditionReviewedMechanismSchemaVersion,
+		AdvisoryDigest:     advisoryDigest,
+		AffectedEntry:      "affected[0]",
+		AffectedEntryIndex: 0,
+		Check: MandatoryConditionReviewedSymbol{
+			Package: subject.Package, Receiver: "Claims", Member: "VerifyAudience",
+		},
+		Descriptor: ReviewedRequirementDescriptor{
+			ID: "checker-proof-mechanism", Source: "reviewed", Locator: "advisory#mechanism",
+		},
+	}
+	binding, err := BindMandatoryCondition(MandatoryConditionBindingRequest{
+		Stage0: s0, RequirementHash: requirementHash,
+		DefectSemantics: contract, ReviewedMechanism: mechanism,
+	})
+	if err != nil {
+		t.Fatalf("bind mandatory condition: %v", err)
+	}
+	if err := ValidateMandatoryConditionBinding(binding); err != nil {
+		t.Fatalf("fixture binding does not validate: %v", err)
+	}
+	return binding, s0, obs
+}
+
+func checkerProofBuildPtr(build canonicaldomain.BuildContext) *canonicaldomain.BuildContext {
+	return &build
+}
+
+func checkerProofInput(binding MandatoryConditionBinding, s0 Stage0Result, obs RecordedObservation) CheckerUnreachabilityProofInput {
+	return CheckerUnreachabilityProofInput{
+		Binding: binding, Stage0: s0, RunID: obs.RunID, Attempt: obs.Attempt,
+		Observations: []RecordedObservation{obs},
+	}
+}
+
+func mutateCheckerPayload(t *testing.T, obs RecordedObservation, mutate func(*unreachabilityPayload)) RecordedObservation {
+	t.Helper()
+	var payload unreachabilityPayload
+	if err := json.Unmarshal(obs.Payload, &payload); err != nil {
+		t.Fatalf("decode observation payload: %v", err)
+	}
+	mutate(&payload)
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("encode observation payload: %v", err)
+	}
+	obs.Payload = raw
+	obs.DataSHA256 = ""
+	return obs
+}
+
+func TestUnreachabilityCheckerMintedProofFromCompleteObservation(t *testing.T) {
+	binding, s0, obs := checkerProofArtifacts(t)
+	proof, ok := MintCheckerUnreachabilityProof(checkerProofInput(binding, s0, obs))
+	if !ok {
+		t.Fatal("valid exact binding and complete observation yielded no proof")
+	}
+	if proof.ProposalID != "" {
+		t.Fatalf("checker proof invented a proposal id %q", proof.ProposalID)
+	}
+	if proof.ClaimID != "" {
+		t.Fatalf("checker proof invented a claim id %q without a binding claim", proof.ClaimID)
+	}
+	if proof.Kind != FalsifierLocusFunctionAbsent ||
+		proof.Status != FalsifierVerified ||
+		proof.Basis != BasisCheckerVerified ||
+		!proof.Mandatory {
+		t.Fatalf("proof contract = %+v", proof)
+	}
+	if !CheckerMintedProof(proof) {
+		t.Fatalf("proof is not recognized as checker-minted: %+v", proof)
+	}
+	if proof.ConditionID != binding.ConditionID {
+		t.Fatalf("proof condition %q != binding condition %q", proof.ConditionID, binding.ConditionID)
+	}
+	if proof.RuleID != MandatoryLocusConditionRuleID || proof.RuleVersion != MandatoryLocusConditionRuleVersion {
+		t.Fatalf("proof rule = %s@%s", proof.RuleID, proof.RuleVersion)
+	}
+	if len(proof.EvidenceRefs) != 1 || proof.EvidenceRefs[0] != obs.ID {
+		t.Fatalf("proof evidence refs = %+v, want the archived observation %q", proof.EvidenceRefs, obs.ID)
+	}
+	if proof.Coverage.SnapshotHash != s0.Snapshot.ContentHash ||
+		proof.Coverage.BuildContextHash != binding.Scope.MeasuredBuildHash ||
+		proof.Coverage.UnreachabilityBuild == nil {
+		t.Fatalf("proof coverage is not bound to the measured build: %+v", proof.Coverage)
+	}
+	if !sameSubjects([]FalsifierSubject{{Package: binding.Locus.Package, Symbol: binding.Locus.Symbol}},
+		proof.Coverage.ExpectedSubjects) {
+		t.Fatalf("proof expected subjects = %+v", proof.Coverage.ExpectedSubjects)
+	}
+	if violations := ValidateProofCertificateWithStage0(proof, nil, s0); len(violations) != 0 {
+		t.Fatalf("checker proof failed the certificate validator: %+v", violations)
+	}
+	if err := validateAdmittingUnreachabilityCoverage(proof.Coverage); err != nil {
+		t.Fatalf("checker proof coverage failed persisted admission: %v", err)
+	}
+	if report := NewFalsifierReport("rules-1", proof); len(report.Proofs) != 1 || report.Hash == "" {
+		t.Fatalf("checker proof did not persist into one canonical report: %+v", report)
+	}
+
+	// The certificate identity is deterministic over the same artifacts.
+	replayed, ok := MintCheckerUnreachabilityProof(checkerProofInput(binding, s0, obs))
+	if !ok || replayed.ID != proof.ID {
+		t.Fatalf("replay minted %q/%v, want %q", replayed.ID, ok, proof.ID)
+	}
+}
+
+func TestUnreachabilityCheckerMintedProofRejectsOpenEvidence(t *testing.T) {
+	binding, s0, base := checkerProofArtifacts(t)
+	input := func() CheckerUnreachabilityProofInput { return checkerProofInput(binding, s0, base) }
+
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, in *CheckerUnreachabilityProofInput)
+	}{
+		{name: "partial completeness", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Observations[0].Completeness = evidencetools.CompletenessPartial
+		}},
+		{name: "error status", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Observations[0].Status = ToolStatusError
+		}},
+		{name: "unknown tool", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Observations[0].Tool = "verify_code_absence"
+		}},
+		{name: "wrong symbol", mutate: func(t *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Observations[0] = mutateCheckerPayload(t, in.Observations[0], func(p *unreachabilityPayload) {
+				p.Data.Result.Subjects[0].Symbol = "OrphanA"
+			})
+			// The mutated payload is still an approved COMPLETE kernel
+			// observation; only the exact binding locus no longer matches.
+			if approved, why := UnreachabilityObservationApproved(in.Observations[0], in.Stage0); !approved {
+				t.Fatalf("wrong-symbol fixture is not an approved observation: %s", why)
+			}
+		}},
+		{name: "foreign run", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Observations[0].RunID = "foreign-run"
+		}},
+		{name: "foreign attempt", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Observations[0].Attempt = 2
+		}},
+		{name: "foreign observation snapshot", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Observations[0].SnapshotHash = "sha256:foreign"
+		}},
+		{name: "foreign observation build", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Observations[0].BuildContextHash = "sha256:foreign-build"
+		}},
+		{name: "foreign stage0 snapshot", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Stage0.Snapshot.ContentHash = "sha256:foreign-stage0"
+		}},
+		{name: "missing stage0 measured build", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Stage0.Materials.PackageBuild = nil
+		}},
+		{name: "foreign stage0 measured build", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			foreign := *in.Stage0.Materials.PackageBuild
+			foreign.GOOS = "windows"
+			foreign.GOARCH = "arm64"
+			in.Stage0.Materials.PackageBuild = &foreign
+		}},
+		{name: "missing evidence id", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Observations[0].ID = ""
+		}},
+		{name: "corrupt evidence digest", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Observations[0].DataSHA256 = "corrupt"
+		}},
+		{name: "missing current run binding", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.RunID = ""
+		}},
+		{name: "missing current attempt binding", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Attempt = 0
+		}},
+		{name: "duplicate admitting observation", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Observations = append(in.Observations, in.Observations[0])
+		}},
+		{name: "foreign binding snapshot", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Binding.Scope.SnapshotHash = "sha256:foreign-binding"
+			in.Binding.Hash = CanonicalMandatoryConditionBindingHash(in.Binding)
+		}},
+		{name: "binding without target identity", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Binding.Key.TargetIdentity = ""
+			in.Binding.Scope.TargetIdentity = ""
+			in.Binding.Hash = CanonicalMandatoryConditionBindingHash(in.Binding)
+		}},
+		{name: "binding without profile identity", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Binding.Key.ProfileDigest = ""
+			in.Binding.Scope.ProfileDigest = ""
+			in.Binding.Hash = CanonicalMandatoryConditionBindingHash(in.Binding)
+		}},
+		{name: "zero binding", mutate: func(_ *testing.T, in *CheckerUnreachabilityProofInput) {
+			in.Binding = MandatoryConditionBinding{}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := input()
+			tc.mutate(t, &in)
+			if _, ok := MintCheckerUnreachabilityProof(in); ok {
+				t.Fatalf("open evidence minted a proof: %+v", in)
+			}
+		})
 	}
 }

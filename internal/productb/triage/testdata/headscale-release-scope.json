@@ -1,0 +1,15 @@
+{
+  "target": {
+    "goos": "linux",
+    "goarch": "amd64",
+    "build_tags": ["ts2019"],
+    "cgo_enabled": false,
+    "source": "operator-declared",
+    "scope": "operator"
+  },
+  "recipe_ref": ".goreleaser.yml#builds[id=headscale]",
+  "recipe_sha256": "9c252b5e2eb0d84feaf00d0912c207c2a0c8b0a8613210389b575d2d92612249",
+  "recipe_build_id": "headscale",
+  "module_root": ".",
+  "entrypoint": "./cmd/headscale"
+}

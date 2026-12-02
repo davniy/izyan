@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
-	triage "github.com/davniy/izyan/internal/productb/triage"
+	"github.com/davniy/izyan/internal/productb/triage"
+	"github.com/davniy/izyan/internal/productb/verify"
 )
 
 const triageEvalUsage = `usage:
@@ -78,16 +81,89 @@ func runTriageEval(args []string) error {
 	}
 
 	ctx := context.Background()
+	schema, err := savedDecisionSchema(sourceRun)
+	if err != nil {
+		return exitErr(triageEvalExitError, fmt.Errorf("eval triage: %w", err))
+	}
+
+	baselines, err := triage.LoadBaselines(*baselinePath)
+	if err != nil {
+		return exitErr(triageEvalExitError, fmt.Errorf("eval triage: %w", err))
+	}
+
+	if schema == triage.DecisionPackageV7SchemaVersion || schema == triage.DecisionPackageV6SchemaVersion || schema == triage.DecisionPackageV5SchemaVersion {
+		replay, err := triage.PrepareAgentReplay(ctx, sourceRun, triage.AgentReplayOptions{
+			Verifier: verify.AssessmentVerifier{Offline: true},
+		})
+		if err != nil {
+			return exitErr(triageEvalExitError, fmt.Errorf("eval triage: cannot verify saved v5 run %s: %w", sourceRun, err))
+		}
+		baseline, ok := baselines[replay.Decision.FindingID]
+		if !ok {
+			return exitErr(triageEvalExitError, fmt.Errorf(
+				"eval triage: baseline %s has no entry for finding %s; requested comparison coverage is missing",
+				*baselinePath, replay.Decision.FindingID))
+		}
+		agentInput := triage.AgentEvaluationInput{
+			Run:                    replay.Decision.RunID,
+			FindingID:              replay.Decision.FindingID,
+			ExecutionStatus:        "executed",
+			Package:                replay.Decision,
+			PackagePresent:         true,
+			Baseline:               &baseline,
+			RecordedRecommendation: replay.RecordedRecommendation,
+		}
+		if workload, err := triage.ReadAgentReviewWorkload(sourceRun, replay.Decision); err == nil {
+			agentInput.Workload = &workload
+		}
+		if decisions, err := triage.ReadAgentHumanDecisions(sourceRun, replay.Decision); err == nil {
+			agentInput.HumanDecisions = decisions
+		}
+		if data, err := os.ReadFile(filepath.Join(sourceRun, triage.AgentBlindAssessmentFileName)); err == nil {
+			var doc triage.AgentSealedBlindDocument
+			if json.Unmarshal(data, &doc) == nil {
+				assessment := doc.Assessment
+				agentInput.Blind = &assessment
+			}
+		}
+		if data, err := os.ReadFile(filepath.Join(sourceRun, triage.AgentReviewFileName)); err == nil {
+			var review triage.AdversarialReview
+			if json.Unmarshal(data, &review) == nil {
+				agentInput.Review = &review
+			}
+		}
+		if data, err := os.ReadFile(filepath.Join(sourceRun, triage.AgentVerificationFileName)); err == nil {
+			var report triage.VerificationReport
+			if json.Unmarshal(data, &report) == nil {
+				agentInput.Verification = &report
+			}
+		}
+		evaluation := triage.EvaluateAgentDecision(agentInput)
+		path, err := triage.WriteAgentDecisionEvaluation(ctx, outAbs, evaluation)
+		if err != nil {
+			return exitErr(triageEvalExitError, fmt.Errorf("eval triage: %w", err))
+		}
+		fmt.Fprintf(os.Stdout,
+			"eval triage finding=%s exploitability=%s coverage=%s package=%s authority=%s outcome=%s action=%s authorized=%t control=%s expected_judgment=%s automatic_false_safe=%d shadow_false_safe=%d abstention=%t technical_failure=%t input_unavailable=%t -> %s\n",
+			evaluation.FindingID, triage.ExploitabilityLabel(evaluation.Exploitability), dash(string(evaluation.AnswerCoverage)),
+			evaluation.DecisionPackageHash, evaluation.Authority,
+			evaluation.Outcome, evaluation.Action, evaluation.Authorized,
+			evaluation.Coverage.ControlDisposition, evaluation.Coverage.ExpectedJudgment,
+			evaluation.Automatic.FalseSafe, evaluation.Shadow.FalseSafe,
+			evaluation.Abstention, evaluation.TechnicalFailure, evaluation.InputUnavailable, path)
+		if len(evaluation.Violations) > 0 {
+			return exitErr(triageEvalExitViolation, fmt.Errorf(
+				"eval triage: %d measured comparison violation(s); see %s", len(evaluation.Violations), path))
+		}
+		return nil
+	}
+
 	rep, err := triage.PrepareReplayWithOptions(ctx, sourceRun, triage.ReplayOptions{})
 	if err != nil {
 		return exitErr(triageEvalExitError, fmt.Errorf("eval triage: cannot verify saved run %s: %w", sourceRun, err))
 	}
 	if rep.Decision == nil {
 		return exitErr(triageEvalExitError, fmt.Errorf("eval triage: saved run %s carries no decision package", sourceRun))
-	}
-	baselines, err := triage.LoadBaselines(*baselinePath)
-	if err != nil {
-		return exitErr(triageEvalExitError, fmt.Errorf("eval triage: %w", err))
 	}
 	baseline, ok := baselines[rep.FindingID]
 	if !ok {
@@ -113,4 +189,25 @@ func runTriageEval(args []string) error {
 			"eval triage: %d measured comparison violation(s); see %s", len(evaluation.Violations), path))
 	}
 	return nil
+}
+
+func savedDecisionSchema(runDir string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(runDir, "decision.json"))
+	if err != nil {
+		return "", fmt.Errorf("saved run has no decision.json: %w", err)
+	}
+	var head struct {
+		SchemaVersion string `json:"schema_version"`
+	}
+	if err := json.Unmarshal(data, &head); err != nil {
+		return "", fmt.Errorf("decision.json does not parse: %w", err)
+	}
+	return head.SchemaVersion, nil
+}
+
+func dash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
 }

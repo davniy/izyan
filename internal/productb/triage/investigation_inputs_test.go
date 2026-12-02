@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/davniy/izyan/internal/affected"
 	"github.com/davniy/izyan/internal/llm"
+	domain "github.com/davniy/izyan/internal/productb/domain"
 )
 
 func investigationFile(t *testing.T, dir, name string, data []byte) (string, string) {
@@ -365,5 +367,48 @@ func TestAgentReceivesCapturedAdvisoryAndFixSet(t *testing.T) {
 		if !strings.Contains(payloads, want) {
 			t.Fatalf("tool observations do not carry the exact captured bytes %q\n%s", want, payloads)
 		}
+	}
+}
+
+func TestInvestigationInputsReleaseScopePersistence(t *testing.T) {
+	dir := t.TempDir()
+	record := []byte(`{"id":"GHSA-test-0000-0001","aliases":["CVE-2026-0001"]}`)
+	recordPath, recordSHA := investigationFile(t, dir, "record.json", record)
+	target := domain.ProductTarget{
+		GOOS: "linux", GOARCH: "amd64", BuildTags: []string{"ts2019"}, CGOEnabled: false,
+		Source: domain.ProductTargetSourceOperatorDeclared, Scope: domain.ProductTargetScopeOperator,
+	}
+	scope := affected.ReleasePackageScope{
+		Target: target, RecipeRef: ".goreleaser.yml#builds[id=headscale]",
+		RecipeSHA256: strings.Repeat("d", 64), RecipeBuildID: "headscale",
+		ModuleRoot: ".", Entrypoint: "./cmd/headscale",
+	}
+	manifest, err := json.Marshal(map[string]any{
+		"schema_version": InvestigationInputsSchemaVersion,
+		"records": []map[string]any{{
+			"record_id": "GHSA-test-0000-0001", "path": filepath.Base(recordPath),
+			"sha256": recordSHA, "size": len(record), "source": "fixture",
+		}},
+		"release_scope": scope,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestPath, _ := investigationFile(t, dir, "inputs.json", manifest)
+	inputs, err := LoadInvestigationInputs(manifestPath)
+	if err != nil {
+		t.Fatalf("load release scope: %v", err)
+	}
+	if inputs.ReleaseScope == nil || inputs.ReleaseScope.Entrypoint != scope.Entrypoint ||
+		inputs.ReleaseScope.RecipeSHA256 != scope.RecipeSHA256 {
+		t.Fatalf("release scope lost on load: %+v", inputs.ReleaseScope)
+	}
+	rebuilt, err := inputs.Projection().Inputs()
+	if err != nil {
+		t.Fatalf("projection round trip: %v", err)
+	}
+	if rebuilt.ReleaseScope == nil || rebuilt.ReleaseScope.Entrypoint != scope.Entrypoint ||
+		rebuilt.ReleaseScope.Target.GOOS != "linux" || len(rebuilt.ReleaseScope.Target.BuildTags) != 1 {
+		t.Fatalf("release scope lost in projection: %+v", rebuilt.ReleaseScope)
 	}
 }

@@ -149,19 +149,21 @@ func TestCheckSpecAvailabilityFollowsSessionPermissions(t *testing.T) {
 	must(t, err)
 
 	denied := map[string]string{
-		"run_build":            "exec permission",
-		"run_tests":            "exec permission",
-		"get_dependency_graph": "toolchain permission",
-		"get_module_version":   "toolchain permission",
-		"run_govulncheck":      "toolchain permission",
-		"usage-scope":          "toolchain permission",
-		"package-inventory":    "toolchain permission",
-		"verify_code_absence":  "toolchain permission",
-		"symbol-unreachability": "toolchain permission",
-		"get_vulnerability":    "advisory source",
-		"get_advisory":         "advisory source",
-		"get_fix_references":   "advisory source",
-		"get_fix_diff":         "patch provider",
+		"run_build":               "exec permission",
+		"run_tests":               "exec permission",
+		"get_dependency_graph":    "toolchain permission",
+		"get_module_version":      "toolchain permission",
+		"run_govulncheck":         "toolchain permission",
+		"usage-scope":             "toolchain permission",
+		"package-inventory":       "toolchain permission",
+		"verify_code_absence":     "toolchain permission",
+		"symbol-unreachability":   "toolchain permission",
+		"get_vulnerability":       "advisory source",
+		"get_advisory":            "advisory source",
+		"get_fix_references":      "advisory source",
+		"get_fix_diff":            "patch provider",
+		RootedOperationCensusTool: "code-owned bounded acquisition role",
+		RootedLauncherCensusTool:  "installed launcher authority pin",
 	}
 	for _, spec := range strict.CheckCatalog().List() {
 		want, gated := denied[spec.ID]
@@ -208,7 +210,7 @@ func TestCheckSpecToolDescriptionsStayRegistered(t *testing.T) {
 		"get_vulnerability", "get_advisory", "get_fix_references", "get_fix_diff",
 		"get_product_snapshot", "get_dependency_graph", "get_module_version", "run_govulncheck",
 		"find_symbol", "find_references", "find_callers", "find_may_callers", "find_dep_callers",
-		"find_entrypoints", "read_function", "read_source", "search_source",
+		"trace_call_path", "find_entrypoints", "read_function", "read_source", "search_source",
 		"trace_argument", "find_validations",
 		"scan_dynamic", "interface_dispatch_sites", "gated_refs",
 		"dep_invocation_state", "module_usage", "module_internal_reach",

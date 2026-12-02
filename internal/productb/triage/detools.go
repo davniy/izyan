@@ -48,6 +48,10 @@ type DeterministicTools struct {
 	CallTimeout time.Duration
 	// ObservationStore receives full observation payloads; audit remains hash-only.
 	ObservationStore ObservationStore
+	// byteLimit, when positive, is the remaining response-byte allowance for
+	// the current bounded acquisition call. It is enforced before the
+	// payload is cached, audited or admitted.
+	byteLimit int64
 
 	seq      int
 	runCalls map[string]int
@@ -181,6 +185,35 @@ func (d *DeterministicTools) Call(ctx context.Context, name string, args json.Ra
 		return obs
 	}
 	mapped := mapObservation(obs.ID, raw, info.Evidence)
+	// The bounded acquisition reservation is enforced at the response
+	// producer against the full digest-bound payload. The model-facing Data
+	// preview may still be capped independently; deterministic acquisition
+	// archives and consumes the full payload captured in archiveData.
+	fullPayload := append(json.RawMessage(nil), mapped.Data...)
+	if proofBearingTool(info.Name) &&
+		len(fullPayload) > evidencetools.MaxSerializedProofObservationBytes {
+		mapped.Status = string(ToolStatusUnavailable)
+		mapped.Data = nil
+		mapped.Limitations = append(mapped.Limitations,
+			fmt.Sprintf("proof-bearing observation requires %d bytes, exceeding the %d-byte per-observation cap",
+				len(fullPayload), evidencetools.MaxSerializedProofObservationBytes))
+		return mapped
+	}
+	if d.byteLimit > 0 && int64(len(fullPayload)) > d.byteLimit {
+		mapped.Status = string(ToolStatusUnavailable)
+		mapped.Data = nil
+		mapped.Limitations = append(mapped.Limitations,
+			fmt.Sprintf("response requires %d bytes but only %d remain in the finding acquisition allowance", len(fullPayload), d.byteLimit))
+		return mapped
+	}
+	if d.byteLimit > 0 {
+		mapped.archiveData = fullPayload
+		d.byteLimit -= int64(len(fullPayload))
+		mapped = capObservation(mapped)
+	} else {
+		mapped.archiveData = fullPayload
+		mapped = capObservation(mapped)
+	}
 	// A deadline that fired during the call relabels a tool-side ERROR as
 	// TIMEOUT — the check did not finish, which is exactly what the agent
 	// must read from the status.
@@ -188,8 +221,6 @@ func (d *DeterministicTools) Call(ctx context.Context, name string, args json.Ra
 		mapped.Status = string(contextStatus(ctxErr))
 		mapped.Limitations = append(mapped.Limitations, "call context terminated before the check completed")
 	}
-	mapped.archiveData = append(json.RawMessage(nil), mapped.Data...)
-	mapped = capObservation(mapped)
 	if mapped.Status == string(ToolStatusOK) {
 		// Only a completed check is deduplicated: an error, timeout or
 		// unsupported outcome produced no fact and must not replay as
@@ -200,6 +231,22 @@ func (d *DeterministicTools) Call(ctx context.Context, name string, args json.Ra
 		d.cache[key] = &mapped
 	}
 	return mapped
+}
+
+func (d *DeterministicTools) SetSourceByteLimit(max int64) {
+	if d != nil {
+		d.byteLimit = max
+	}
+}
+
+// proofBearingTool reports whether one tool produces an acquisition proof
+// receipt whose complete serialized observation must fit the hard proof
+// envelope before any model-facing preview truncation. Both rooted census
+// lanes carry a replayable certificate and source bundle in the same payload;
+// a truncated receipt would be an invalid proof, not a smaller one.
+func proofBearingTool(name string) bool {
+	return name == evidencetools.RootedOperationCensusTool ||
+		name == evidencetools.RootedLauncherCensusTool
 }
 
 // cacheKey pins a call by tool name plus the verbatim argument bytes.
@@ -309,6 +356,19 @@ func (s *ToolSet) Definitions() []llm.ToolDefinition {
 	}
 	sort.Slice(defs, func(i, j int) bool { return defs[i].Function.Name < defs[j].Function.Name })
 	return defs
+}
+
+// SetSourceByteLimit forwards the remaining acquisition allowance to every
+// part that can produce source text.
+func (s *ToolSet) SetSourceByteLimit(max int64) {
+	if s == nil {
+		return
+	}
+	for _, p := range s.Parts {
+		if limiter, ok := p.(interface{ SetSourceByteLimit(int64) }); ok {
+			limiter.SetSourceByteLimit(max)
+		}
+	}
 }
 
 // Call dispatches to the part that declared the tool. The routing decision

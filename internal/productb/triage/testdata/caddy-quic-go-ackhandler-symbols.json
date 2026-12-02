@@ -1,0 +1,17 @@
+{
+  "schema_version": "investigation-inputs.v1",
+  "affected_symbols": [
+    {
+      "package": "github.com/quic-go/quic-go/internal/ackhandler",
+      "symbol": "sentPacketHandler.detectAndRemoveAckedPackets",
+      "kind": "method",
+      "role": "vulnerable"
+    },
+    {
+      "package": "github.com/quic-go/quic-go/internal/ackhandler",
+      "symbol": "sentPacketHandler.detectLostPathProbes",
+      "kind": "method",
+      "role": "vulnerable"
+    }
+  ]
+}

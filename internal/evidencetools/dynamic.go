@@ -72,6 +72,9 @@ func (s *Session) interfaceDispatchSites(ctx context.Context, a symbolRefArgs) (
 // ---- gated_refs ----
 
 func (s *Session) gatedRefs(ctx context.Context, a symbolRefArgs) (*Observation, error) {
+	if _, perr := s.probeSnapshot(ctx); perr != nil {
+		return nil, perr
+	}
 	if err := a.valid(); err != nil {
 		return nil, err
 	}
@@ -103,6 +106,9 @@ type depInvocationData struct {
 }
 
 func (s *Session) depInvocationState(ctx context.Context, a symbolRefArgs) (*Observation, error) {
+	if _, perr := s.probeSnapshot(ctx); perr != nil {
+		return nil, perr
+	}
 	if err := a.valid(); err != nil {
 		return nil, err
 	}
@@ -135,6 +141,9 @@ type moduleUsageArgs struct {
 }
 
 func (s *Session) moduleUsage(ctx context.Context, a moduleUsageArgs) (*Observation, error) {
+	if _, perr := s.probeSnapshot(ctx); perr != nil {
+		return nil, perr
+	}
 	if a.Module == "" {
 		return nil, fmt.Errorf("module path is required")
 	}
@@ -172,6 +181,9 @@ type moduleInternalReachData struct {
 }
 
 func (s *Session) moduleInternalReach(ctx context.Context, a moduleInternalReachArgs) (*Observation, error) {
+	if _, perr := s.probeSnapshot(ctx); perr != nil {
+		return nil, perr
+	}
 	if a.Module == "" {
 		return nil, fmt.Errorf("module path is required")
 	}
@@ -262,9 +274,9 @@ func (s *Session) checkCallSiteGuard(ctx context.Context, a callSiteGuardArgs) (
 // ---- field_assignments ----
 
 type fieldAssignmentsData struct {
-	Assignments []domain.ConfigAssignment `json:"assignments"`
-	Count       int                       `json:"count"`
-	Writers domain.ConfigWriterEvidence `json:"writers"`
+	Assignments []domain.ConfigAssignment   `json:"assignments"`
+	Count       int                         `json:"count"`
+	Writers     domain.ConfigWriterEvidence `json:"writers"`
 }
 
 func (s *Session) fieldAssignments(ctx context.Context, a symbolRefArgs) (*Observation, error) {
@@ -274,7 +286,9 @@ func (s *Session) fieldAssignments(ctx context.Context, a symbolRefArgs) (*Obser
 	ref := a.ref()
 	var inventory affected.PackageInventoryMeasurement
 	if !s.toolchainDenied() && s.GoTool != nil {
-		if _, err := s.probeSnapshot(ctx); err != nil { return nil, err }
+		if _, err := s.probeSnapshot(ctx); err != nil {
+			return nil, err
+		}
 		inventory = affected.MeasurePackageInventory(ctx, s.GoTool, s.SnapshotRoot, s.Build, false)
 	}
 	writers, err := s.Source.ConfigWritersWithInventory(ctx, ref, inventory)

@@ -241,13 +241,14 @@ func (s *Session) buildContext() *BuildContext {
 	effective := domain.EffectiveBuildContext(b)
 	return &BuildContext{
 		EffectiveBuild: &effective,
-		GOOS:       b.GOOS,
-		GOARCH:     b.GOARCH,
-		CGOEnabled: b.CGOEnabled,
-		BuildTags:  append([]string(nil), b.BuildTags...),
-		GoVersion:  b.ReleaseGoVersion,
-		VendorMode: b.VendorMode,
-		Toolchain:  toolchain,
+		GOOS:           b.GOOS,
+		GOARCH:         b.GOARCH,
+		CGOEnabled:     b.CGOEnabled,
+		BuildTags:      append([]string(nil), b.BuildTags...),
+		GoVersion:      b.ReleaseGoVersion,
+		VendorMode:     b.VendorMode,
+		Toolchain:      toolchain,
+		TargetHash:     TargetBuildHash(b.Target),
 	}
 }
 

@@ -2,6 +2,7 @@ package triage
 
 import (
 	"fmt"
+	"strings"
 )
 
 // certificate contract. The set is closed so callers can map classes onto
@@ -77,6 +78,37 @@ var capabilityCoverageValidators = map[FalsifierKind]func(FalsifierCoverage) err
 // reports; the check consumes them verbatim so both layers enforce one
 // contract.
 func ValidateProofCertificate(p FalsifierProof, proposals map[string]FalsifierProposal, snap string) []ProofViolation {
+	return validateProofCertificate(p, proposals, snap, nil)
+}
+
+// ValidateProofCertificateWithStage0 verifies a certificate against the
+// independent Stage 0 result. Capability validators that need the pinned
+// build/snapshot are re-run against that result; the portable wrapper above
+// remains the generic contract for callers without Stage 0.
+func ValidateProofCertificateWithStage0(p FalsifierProof, proposals map[string]FalsifierProposal, s0 Stage0Result) []ProofViolation {
+	return validateProofCertificate(p, proposals, s0.Snapshot.ContentHash, &s0)
+}
+
+// IndexFalsifierProposals indexes the sealed investigator's proposals by
+// id. Both consumers of a proposal-bound certificate (composition selection
+// and the resolution gate) use this one index; neither manufactures a
+// proposal nor falls back to advisory subjects when the named proposal is
+// absent.
+func IndexFalsifierProposals(proposals []FalsifierProposal) map[string]FalsifierProposal {
+	if len(proposals) == 0 {
+		return nil
+	}
+	out := make(map[string]FalsifierProposal, len(proposals))
+	for _, proposal := range proposals {
+		if strings.TrimSpace(proposal.ID) == "" {
+			continue
+		}
+		out[proposal.ID] = proposal
+	}
+	return out
+}
+
+func validateProofCertificate(p FalsifierProof, proposals map[string]FalsifierProposal, snap string, stage0 *Stage0Result) []ProofViolation {
 	var out []ProofViolation
 	add := func(class ProofViolationClass, reason, repair string) {
 		out = append(out, ProofViolation{Class: class, Reason: reason, Repair: repair})
@@ -89,31 +121,49 @@ func ValidateProofCertificate(p FalsifierProof, proposals map[string]FalsifierPr
 	}
 
 	// Binding: a certificate answers either a persisted proposal or is
-	// minted by a deterministic checker. A checker-minted proof has no
-	// LLM proposal by construction; its authority is the rule identity.
-	if proposals != nil {
-		proposal, ok := proposals[p.ID]
-		if !ok && !CheckerMintedProof(p) {
+	// minted by a deterministic checker. A checker-minted proof has no LLM
+	// proposal by construction; its authority is the rule identity, so it
+	// remains admissible without proposal bytes. A proposal-bound proof must
+	// name exactly the proposal the verifier answered: same id, decisive
+	// claim, mandatory condition, kind and subject set. When the proposal is
+	// absent the certificate fails closed; it never borrows the advisory
+	// subject set or a synthesized proposal.
+	if p.ProposalID != "" {
+		if p.ID != p.ProposalID {
+			add(ViolationBindingMismatch,
+				fmt.Sprintf("proof %s names proposal %s instead of its own id", p.ID, p.ProposalID),
+				"re-issue the certificate with the exact proposal identity")
+		}
+		proposal, ok := proposals[p.ProposalID]
+		if !ok {
 			add(ViolationNoProposal,
-				fmt.Sprintf("proof %s has no persisted proposal", p.ID),
+				fmt.Sprintf("proof %s has no persisted proposal %s", p.ID, p.ProposalID),
 				"persist exactly the proposals the verifier answered")
 			return out
 		}
-		if !ok {
-			proposal = FalsifierProposal{ID: p.ID, ClaimID: p.ClaimID, ConditionID: p.ConditionID, Kind: p.Kind}
-		}
-		if proposal.ClaimID != p.ClaimID || proposal.ConditionID != p.ConditionID || proposal.Kind != p.Kind {
+		// Exact subjects are an admission requirement for a VERIFIED
+		// certificate. A recorded non-admitted/unsupported answer never ran
+		// the check, so its empty coverage stays a boundary limitation
+		// rather than a certificate defect.
+		subjectsMatch := p.Status != FalsifierVerified ||
+			sameSubjects(proposal.Subjects, p.Coverage.ExpectedSubjects)
+		if proposal.ID != p.ProposalID || proposal.ID != p.ID ||
+			proposal.ClaimID != p.ClaimID ||
+			proposal.ConditionID != p.ConditionID ||
+			proposal.Kind != p.Kind ||
+			!subjectsMatch {
 			add(ViolationBindingMismatch,
-				fmt.Sprintf("proof %s does not bind proposal %s (claim/condition/kind)", p.ID, proposal.ID),
+				fmt.Sprintf("proof %s does not bind proposal %s (claim/condition/kind/subjects)", p.ID, proposal.ID),
 				"re-run the verifier over the persisted proposal")
 		}
-	} else if p.ProposalID != "" && !CheckerMintedProof(p) {
-		// Without a proposal index a proposal-bound certificate cannot
-		// be bound at all — the binding check stays open and the
-		// certificate fails closed.
+	} else if !CheckerMintedProof(p) {
+		// The checker-minted path stays admissible without proposal bytes:
+		// its authority is the deterministic rule identity. Anything else
+		// is orphaned and cannot establish anything.
 		add(ViolationNoProposal,
-			fmt.Sprintf("proof %s names proposal %s but no proposal index is available", p.ID, p.ProposalID),
-			"verify the certificate against the persisted proposals")
+			fmt.Sprintf("proof %s has no persisted proposal and is not checker-minted", p.ID),
+			"persist exactly the proposals the verifier answered")
+		return out
 	}
 
 	if p.Status == FalsifierVerified {
@@ -157,7 +207,13 @@ func ValidateProofCertificate(p FalsifierProof, proposals map[string]FalsifierPr
 				fmt.Sprintf("proof %s is bound to snapshot %s, not the package snapshot", p.ID, p.Coverage.SnapshotHash),
 				"re-run the verifier against this snapshot")
 		}
-		if validator, ok := capabilityCoverageValidators[p.Kind]; ok {
+		if stage0 != nil && p.Kind == FalsifierLocusFunctionAbsent {
+			if err := validateAdmittingUnreachabilityCoverageWithStage0(p.Coverage, *stage0); err != nil {
+				add(ViolationCapability,
+					fmt.Sprintf("proof %s has non-admitting %s coverage: %v", p.ID, p.Kind, err),
+					"re-run the capability's check under its admission contract")
+			}
+		} else if validator, ok := capabilityCoverageValidators[p.Kind]; ok {
 			if err := validator(p.Coverage); err != nil {
 				add(ViolationCapability,
 					fmt.Sprintf("proof %s has non-admitting %s coverage: %v", p.ID, p.Kind, err),

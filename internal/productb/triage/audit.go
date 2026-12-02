@@ -42,6 +42,14 @@ const (
 	// human-decisions/<record-id>.json file, never a package axis and never
 	// a machine result.
 	AuditEventHumanDecision = "human_decision"
+	// AuditEventAgentDecision binds one published decision-package.v5 to
+	// the exact agent-manifest.json and every artifact digest. It records
+	// provenance, never a new authority.
+	AuditEventAgentDecision = "agent_decision"
+	// AuditEventAgentReplay records one isolated authority-preserving
+	// replay: the verified hashes, zero live model/network/source calls and
+	// the explicit no-new-authority result.
+	AuditEventAgentReplay = "agent_replay"
 )
 
 // MaterialsAudit is the audit projection of a collected material set: per
@@ -475,15 +483,15 @@ type DecisionMachineAudit struct {
 // support and machine disposition — so no consumer can read one as another,
 // and no human proposal is ever recorded under a machine key.
 type DecisionComposeAudit struct {
-	Judgment        DecisionJudgmentAudit    `json:"judgment"`
-	HumanAction     DecisionHumanActionAudit `json:"human_action"`
-	Support         DecisionSupportAudit     `json:"support"`
-	Machine         DecisionMachineAudit     `json:"machine_disposition"`
-	FactValidation  string                   `json:"fact_validation,omitempty"`
-	StabilityResult string                   `json:"stability_result,omitempty"`
-	Limitations     int                      `json:"limitations,omitempty"`
-	Premises        int                      `json:"premises,omitempty"`
-	HumanReviewReadiness string `json:"human_review_readiness,omitempty"`
+	Judgment             DecisionJudgmentAudit    `json:"judgment"`
+	HumanAction          DecisionHumanActionAudit `json:"human_action"`
+	Support              DecisionSupportAudit     `json:"support"`
+	Machine              DecisionMachineAudit     `json:"machine_disposition"`
+	FactValidation       string                   `json:"fact_validation,omitempty"`
+	StabilityResult      string                   `json:"stability_result,omitempty"`
+	Limitations          int                      `json:"limitations,omitempty"`
+	Premises             int                      `json:"premises,omitempty"`
+	HumanReviewReadiness string                   `json:"human_review_readiness,omitempty"`
 }
 
 // DecisionAuditEvent builds the decision audit event for one composed
@@ -521,7 +529,9 @@ func DecisionAuditEvent(p DecisionPackage, runID string, ts time.Time) AuditEven
 		Limitations:     len(p.TechnicalAssessment.Limitations),
 		Premises:        len(p.Premises),
 	}
-	if p.HumanReviewPlan != nil { a.HumanReviewReadiness = p.HumanReviewPlan.Readiness }
+	if p.HumanReviewPlan != nil {
+		a.HumanReviewReadiness = p.HumanReviewPlan.Readiness
+	}
 	if m.Baseline != nil {
 		a.Machine.BaselineSeverity = m.Baseline.Severity
 	}
@@ -538,6 +548,107 @@ func DecisionAuditEvent(p DecisionPackage, runID string, ts time.Time) AuditEven
 	}
 }
 
+// AgentModelAudit is the hash-safe projection of one session's model
+// identity. It records the requested model, the declared family and the
+// provider exchanges' model values; prompts and transcripts stay in the
+// manifest.
+type AgentModelAudit struct {
+	SessionID      string   `json:"session_id"`
+	Role           string   `json:"role"`
+	Phase          string   `json:"phase"`
+	RequestedModel string   `json:"requested_model"`
+	DeclaredFamily string   `json:"declared_family"`
+	ReturnedModel  string   `json:"returned_model,omitempty"`
+	Providers      []string `json:"provider_fingerprints,omitempty"`
+	Exchanges      int      `json:"exchanges,omitempty"`
+}
+
+// AgentArtifactAudit is one manifest file reference in the audit trail:
+// path, schema and content digest. It never carries the artifact bytes.
+type AgentArtifactAudit struct {
+	Path          string `json:"path"`
+	SchemaVersion string `json:"schema_version"`
+	SHA256        string `json:"sha256"`
+	Size          int64  `json:"size,omitempty"`
+}
+
+// AgentProvenanceAudit is the audit projection of one LLM-first decision.
+// It binds the decision to the role/session manifest and enumerates every
+// referenced artifact digest, so a replay can prove it verified the same
+// bytes the run published. The resolution axes are copied verbatim; this
+// event creates no authority of its own.
+type AgentProvenanceAudit struct {
+	ManifestHash    string               `json:"manifest_hash"`
+	DecisionHash    string               `json:"decision_hash"`
+	ResolutionHash  string               `json:"resolution_hash"`
+	DecisionMode    string               `json:"decision_mode"`
+	Outcome         string               `json:"outcome"`
+	Verdict         string               `json:"verdict,omitempty"`
+	Action          string               `json:"action,omitempty"`
+	Authority       string               `json:"authority"`
+	Authorized      bool                 `json:"authorized"`
+	InvestigatorID  string               `json:"investigator_session_id,omitempty"`
+	BlindReviewerID string               `json:"blind_reviewer_session_id,omitempty"`
+	ChallengeID     string               `json:"challenge_reviewer_session_id,omitempty"`
+	Models          []AgentModelAudit    `json:"models,omitempty"`
+	Artifacts       []AgentArtifactAudit `json:"artifacts,omitempty"`
+}
+
+// AgentDecisionAuditEvent builds the agent_decision event for one published
+// package. The event is written only after the manifest and all referenced
+// artifacts have been verified, and it binds both content hashes.
+func AgentDecisionAuditEvent(pkg AgentDecisionPackage, manifest AgentManifest, ts time.Time) AuditEvent {
+	a := &AgentProvenanceAudit{
+		ManifestHash:   manifest.Hash,
+		DecisionHash:   CanonicalAgentDecisionPackageHash(pkg),
+		ResolutionHash: hashCanonical(pkg.Resolution),
+		DecisionMode:   string(pkg.DecisionMode),
+		Outcome:        string(pkg.Resolution.Outcome),
+		Verdict:        string(pkg.Resolution.Verdict),
+		Action:         string(pkg.Resolution.Action),
+		Authority:      string(pkg.Resolution.Authority),
+		Authorized:     pkg.Resolution.Authorized,
+	}
+	if manifest.Investigator != nil {
+		a.InvestigatorID = manifest.Investigator.SessionID
+	}
+	if manifest.Blind != nil {
+		a.BlindReviewerID = manifest.Blind.SessionID
+	}
+	if manifest.Challenge != nil {
+		a.ChallengeID = manifest.Challenge.SessionID
+	}
+	for _, role := range []*AgentRoleManifest{manifest.Investigator, manifest.Blind, manifest.Challenge} {
+		if role == nil {
+			continue
+		}
+		a.Models = append(a.Models, AgentModelAudit{
+			SessionID:      role.SessionID,
+			Role:           string(role.Role),
+			Phase:          string(role.Phase),
+			RequestedModel: role.Model.RequestedModel,
+			DeclaredFamily: role.Model.DeclaredFamily,
+			ReturnedModel:  role.Model.ReturnedModel,
+			Providers:      append([]string(nil), role.Model.ProviderFingerprints...),
+			Exchanges:      len(role.Model.Exchanges),
+		})
+	}
+	for _, ref := range manifest.Artifacts {
+		a.Artifacts = append(a.Artifacts, AgentArtifactAudit{
+			Path: ref.Path, SchemaVersion: ref.SchemaVersion, SHA256: ref.SHA256, Size: ref.Size,
+		})
+	}
+	return AuditEvent{
+		Type:      AuditEventAgentDecision,
+		Timestamp: ts,
+		RunID:     pkg.RunID,
+		Status:    "ok",
+		Hash:      a.DecisionHash,
+		Scope:     pkg.FindingID,
+		Agent:     a,
+	}
+}
+
 // HumanDecisionAudit is the audit projection of one immutable Accept/Reject
 // record. It is deliberately separate from DecisionComposeAudit: the person
 // acting on the proposal is not a package axis, a machine recommendation or
@@ -549,10 +660,10 @@ type HumanDecisionAudit struct {
 	Actor               string    `json:"actor,omitempty"`
 	Reason              string    `json:"reason,omitempty"`
 	RecordedAt          time.Time `json:"recorded_at"`
-	BranchID string `json:"branch_id,omitempty"`
-	ProjectionHash string `json:"projection_hash,omitempty"`
-	AssertionIDs []string `json:"assertion_ids,omitempty"`
-	ReasonCode string `json:"reason_code,omitempty"`
+	BranchID            string    `json:"branch_id,omitempty"`
+	ProjectionHash      string    `json:"projection_hash,omitempty"`
+	AssertionIDs        []string  `json:"assertion_ids,omitempty"`
+	ReasonCode          string    `json:"reason_code,omitempty"`
 }
 
 // HumanDecisionAuditEvent builds the append-only audit event for one
@@ -578,10 +689,10 @@ func HumanDecisionAuditEvent(rec HumanDecisionRecord, ts time.Time) AuditEvent {
 			Actor:               rec.Actor,
 			Reason:              rec.Reason,
 			RecordedAt:          rec.RecordedAt,
-			BranchID: rec.BranchID,
-			ProjectionHash: rec.ProjectionHash,
-			AssertionIDs: append([]string(nil), rec.AssertionIDs...),
-			ReasonCode: rec.ReasonCode,
+			BranchID:            rec.BranchID,
+			ProjectionHash:      rec.ProjectionHash,
+			AssertionIDs:        append([]string(nil), rec.AssertionIDs...),
+			ReasonCode:          rec.ReasonCode,
 		},
 	}
 }
@@ -717,6 +828,12 @@ type AuditEvent struct {
 	// it is never nested under the package decision axes.
 	HumanDecision *HumanDecisionAudit `json:"human_decision,omitempty"`
 	Falsifier     *FalsifierAudit     `json:"falsifier,omitempty"`
+	// Agent is the provenance projection of an LLM-first decision or an
+	// isolated replay. It carries hashes and session identity only.
+	Agent *AgentProvenanceAudit `json:"agent,omitempty"`
+	// AgentReplay is the distinct projection of one authority-preserving
+	// replay; it never appears under AgentDecision or HumanDecision keys.
+	AgentReplay *AgentReplayAudit `json:"agent_replay,omitempty"`
 	// Attempt numbers retry-produced events (tool calls, fact feedback
 	// passes, det_tools) with the stability attempt they belong to; the
 	// primary run's events keep the zero value.

@@ -9,7 +9,7 @@ import (
 
 func TestAssessmentRoundTrip(t *testing.T) {
 	original := Assessment{
-		SchemaVersion: AssessmentSchemaVersion,
+		SchemaVersion:  AssessmentSchemaVersion,
 		FindingID:      "scanner-123",
 		Verdict:        VerdictNotExploitable,
 		VerdictSubtype: "no_exploit_path_found",
@@ -229,7 +229,7 @@ func TestInvalidEnumRejected(t *testing.T) {
 		// disposition; a model that still supplies it is rejected rather
 		// than silently accepted as an unknown field.
 		for _, field := range []string{"automation", "automation_reason"} {
-			body := `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"f","verdict":"INCONCLUSIVE","` + field + `":"APPROVE"}`
+			body := `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"f","verdict":"INCONCLUSIVE","` + field + `":"APPROVE"}`
 			if _, err := DecodeAssessment(body, "f"); err == nil {
 				t.Fatalf("the retired %s field must be rejected by live ingress", field)
 			}
@@ -246,7 +246,7 @@ func TestInvalidEnumRejected(t *testing.T) {
 // plus declared evidence entries for multi-ref proposals — e1/e2 are
 // file citation that a proposal evidence_ref must not accept, and e4 carries
 // a sha256-suffixed det: locator, which is equally off-contract.
-const falsifierAssessmentHead = `{"schema_version":"`+AssessmentSchemaVersion+`","finding_id":"scanner-123","verdict":"INCONCLUSIVE","summary":"s","claims":[{"id":"c1","statement":"vulnerable interceptor never registered","basis":"INTERPRETED","subject":"interceptor registration","scope":"captured snapshot","decision_relevant":true,"evidence_refs":["e1"]}],"evidence":[{"id":"e1","kind":"observation","locator":"det:det-0003"},{"id":"e2","kind":"observation","locator":"det:det-0004"},{"id":"e3","kind":"file","locator":"go.mod"},{"id":"e4","kind":"observation","locator":"det:det-0005@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"proposed_action":{"kind":"KEEP_OPEN","instruction":"keep the ticket open pending verification","rationale":"the proposal would let the verifier settle the absence question","scope":"captured snapshot","decisive_claim_ids":["c1"],"reconsider_when":["the verifier admits or rejects the proposal"]},"falsifier_proposals":[`
+const falsifierAssessmentHead = `{"schema_version":"` + AssessmentSchemaVersion + `","finding_id":"scanner-123","verdict":"INCONCLUSIVE","summary":"s","claims":[{"id":"c1","statement":"vulnerable interceptor never registered","basis":"INTERPRETED","subject":"interceptor registration","scope":"captured snapshot","decision_relevant":true,"evidence_refs":["e1"]}],"evidence":[{"id":"e1","kind":"observation","locator":"det:det-0003"},{"id":"e2","kind":"observation","locator":"det:det-0004"},{"id":"e3","kind":"file","locator":"go.mod"},{"id":"e4","kind":"observation","locator":"det:det-0005@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"proposed_action":{"kind":"KEEP_OPEN","instruction":"keep the ticket open pending verification","rationale":"the proposal would let the verifier settle the absence question","scope":"captured snapshot","decisive_claim_ids":["c1"],"reconsider_when":["the verifier admits or rejects the proposal"]},"falsifier_proposals":[`
 const falsifierAssessmentTail = `]}`
 
 const validFalsifierProposalJSON = `{"id":"fp-1","claim_id":"c1","condition_id":"C-AUTHZ-MANDATORY","kind":"code_absent","subjects":[{"package":"example.org/product/auth","symbol":"PathAuthorizationInterceptor","role":"mandatory-control"}],"evidence_refs":["e1","e2"]}`

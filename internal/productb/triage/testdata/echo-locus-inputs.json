@@ -1,0 +1,109 @@
+{
+  "schema_version": "investigation-inputs.v1",
+  "records": [
+    {
+      "record_id": "GHSA-w73w-5m7g-f7qc",
+      "aliases": [
+        "CVE-2020-26160"
+      ],
+      "path": "advisories/GHSA-w73w-5m7g-f7qc.json",
+      "sha256": "66e92b28a3efacec0d1a6d77d3180d6b250ecbcb296a1a59c155df482293afa9",
+      "source": "archived-advisory"
+    },
+    {
+      "record_id": "GO-2020-0017",
+      "aliases": [
+        "CVE-2020-26160"
+      ],
+      "path": "advisories/GO-2020-0017.json",
+      "sha256": "d5dd2d641233c3b5015b37e62fe7577b852ab13f448e33abacaa606f9c8a54f8",
+      "source": "archived-advisory"
+    }
+  ],
+  "build": {
+    "goos": "linux",
+    "goarch": "amd64",
+    "cgo_enabled": false,
+    "source": "operator-declared",
+    "scope": "operator"
+  },
+  "release_scope": {
+    "target": {
+      "goos": "linux",
+      "goarch": "amd64",
+      "cgo_enabled": false,
+      "source": "operator-declared",
+      "scope": "operator"
+    },
+    "kind": "library-root",
+    "module_root": ".",
+    "entrypoint": "./middleware"
+  },
+  "profile": {
+    "id": "echo-middleware-source",
+    "kind": "SOURCE_PROFILE",
+    "source": "library-source"
+  },
+  "requirements": [
+    {
+      "advisory_digest": "66e92b28a3efacec0d1a6d77d3180d6b250ecbcb296a1a59c155df482293afa9",
+      "affected_entry": "affected[0]",
+      "affected_entry_index": 0,
+      "branch": "jwt-default-claims",
+      "kind": "OPERATION",
+      "subject": "github.com/dgrijalva/jwt-go.MapClaims.VerifyAudience",
+      "package": "github.com/dgrijalva/jwt-go",
+      "symbol": "MapClaims.VerifyAudience",
+      "receiver": "MapClaims",
+      "operation": "VerifyAudience",
+      "entry_subjects": [
+        "github.com/dgrijalva/jwt-go.MapClaims.Valid"
+      ],
+      "provenance": "REVIEWED_DESCRIPTOR",
+      "descriptor": {
+        "id": "echo-ghsa-w73w-5m7g-f7qc-mapclaims-verifyaudience",
+        "author": "reviewed",
+        "source": "archived advisory",
+        "locator": "GO-2020-0017#affected[0].ecosystem_specific.imports[0].symbols[0]",
+        "defect_semantics": {
+          "mode": "DEFECTIVE_CHECK",
+          "record_id": "GHSA-w73w-5m7g-f7qc",
+          "record_digest": "sha256:66e92b28a3efacec0d1a6d77d3180d6b250ecbcb296a1a59c155df482293afa9",
+          "check": {
+            "package": "github.com/dgrijalva/jwt-go",
+            "symbol": "MapClaims.VerifyAudience"
+          },
+          "grounds": [
+            {
+              "claim": "ADVISORY_INVOCATION",
+              "evidence_id": "record:GHSA-w73w-5m7g-f7qc",
+              "evidence_kind": "ADVISORY",
+              "evidence_digest": "sha256:08dde83360b1b5a8b02140347b35cad11959ec0dddf1aba8045955212c920c30",
+              "quote": "Because the type assertion fails",
+              "symbol": {
+                "package": "github.com/dgrijalva/jwt-go",
+                "symbol": "MapClaims.VerifyAudience"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "supplemental_advisory_relations": [
+    {
+      "schema_version": "supplemental-advisory-relation.v1",
+      "primary_advisory_digest": "66e92b28a3efacec0d1a6d77d3180d6b250ecbcb296a1a59c155df482293afa9",
+      "primary_affected_entry": "affected[0]",
+      "primary_entry_index": 0,
+      "supplemental_advisory_digest": "d5dd2d641233c3b5015b37e62fe7577b852ab13f448e33abacaa606f9c8a54f8",
+      "supplemental_affected_entry": "affected[0]",
+      "supplemental_entry_index": 0,
+      "import_index": 0,
+      "symbol_index": 0,
+      "package": "github.com/dgrijalva/jwt-go",
+      "receiver": "MapClaims",
+      "member": "VerifyAudience"
+    }
+  ]
+}

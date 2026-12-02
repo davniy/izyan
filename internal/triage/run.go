@@ -340,15 +340,12 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	// survived. The release closure judges the replacement afterwards.
 	controlQuestion := applyControlCheck(runCtx, cfg, env, adv, res, pre, &answer, d)
 	// The runtime closures judge the settled answer before any release proof:
-	// every advisory entry absent from the build, then every present entry's
-	// vulnerable code byte-identical to the fixed release. Both measure and
-	// verify the facts themselves and add no model turn.
-	applyAbsentModulesClosure(runCtx, env, adv, res.Observations, &answer)
-	applyFixedCodeClosure(runCtx, env, adv, res.Observations, &answer)
-	// The runtime closes a complete release proof at the publication
-	// boundary: after every primary, repair, call-graph and fallback
-	// verification, and before the verdict or a fallback is considered.
-	applyReleaseClosure(runCtx, env, adv, res.Observations, &answer)
+	// every advisory entry absent from the build, every present entry's
+	// vulnerable code byte-identical to the fixed release, then the model's
+	// category completed by the facts its own claims admit. All measure and
+	// verify the facts themselves and add no model turn; the release proof
+	// runs only when none of them settled the case.
+	applyRuntimeClosures(runCtx, env, adv, res.Observations, &answer)
 	if controlQuestion != "" && answer.Policy.Accepted && answer.Category == CategoryVulnerable {
 		answer.OpenQuestions = appendOpenQuestion(answer.OpenQuestions, controlQuestion)
 	}
@@ -857,8 +854,13 @@ func verifiedClosureFact(claims []Claim, check CheckKind, subject string, scope 
 			normalizeSubject(c.Subject) != subject {
 			continue
 		}
-		if check == CheckAbsence && c.Scope != scope {
-			continue
+		// For these checks the scope is part of the measured predicate: a
+		// first_party fact is not the all_go fact the caller needs.
+		switch check {
+		case CheckAbsence, CheckSymbolAbsent, CheckSymbolNotLive:
+			if c.Scope != scope {
+				continue
+			}
 		}
 		return c, true
 	}
@@ -882,6 +884,8 @@ func closureClaimStatement(c Claim) string {
 		return fmt.Sprintf("%s is absent from %s", subject, c.Scope)
 	case CheckSymbolAbsent:
 		return fmt.Sprintf("%s is not declared in %s", subject, c.Scope)
+	case CheckSymbolNotLive:
+		return fmt.Sprintf("%s has no call site in %s", subject, c.Scope)
 	case CheckFixedCodePresent:
 		return fmt.Sprintf("the installed %s packages are byte-identical to the fixed release", subject)
 	}
@@ -890,26 +894,37 @@ func closureClaimStatement(c Claim) string {
 
 // synthesizeClosureFact resolves one candidate through the same observation
 // and citation plumbing the release closure uses, then verifies it. A verified
-// claim of the same check and subject (and scope for absences) already in the
-// evidence is reused instead. The second result reports whether a usable
-// verified fact is in the returned evidence.
+// claim of the same check and subject (and scope, where scope is part of the
+// predicate) already in the evidence is reused instead. The second result
+// reports whether a usable verified fact is in the returned evidence.
 func synthesizeClosureFact(ctx context.Context, env Env, obs map[string]Observation, evidence []Claim, entry int, scoped bool, candidate Claim) ([]Claim, bool) {
+	evidence, _, _, ok := synthesizeClosureFactResult(ctx, env, obs, evidence, entry, scoped, candidate)
+	return evidence, ok
+}
+
+// synthesizeClosureFactResult is synthesizeClosureFact with the measured
+// outcome: the returned claim is the reused or verified fact, or the failed
+// verification when one ran, so a runtime pass can record what it attempted.
+// appended is true only when a new verified claim joined the evidence.
+func synthesizeClosureFactResult(ctx context.Context, env Env, obs map[string]Observation, evidence []Claim, entry int, scoped bool, candidate Claim) ([]Claim, Claim, bool, bool) {
 	if ctx.Err() != nil {
-		return evidence, false
+		return evidence, Claim{}, false, false
 	}
-	if _, ok := verifiedClosureFact(evidence, candidate.Check, candidate.Subject, candidate.Scope); ok {
-		return evidence, true
+	if existing, ok := verifiedClosureFact(evidence, candidate.Check, candidate.Subject, candidate.Scope); ok {
+		return evidence, existing, false, true
 	}
 	if obs == nil {
-		return evidence, false
+		return evidence, Claim{}, false, false
 	}
 	candidate.Role = RoleDecisive
 	candidate.Statement = closureClaimStatement(candidate)
-	candidate.ID = runtimeClaimID(evidence, len(evidence)+1)
+	if strings.TrimSpace(candidate.ID) == "" {
+		candidate.ID = runtimeClaimID(evidence, len(evidence)+1)
+	}
 	candidate.Observations = nil
 	id, ok := releaseMeasurementObservation(ctx, env, obs, candidate)
 	if !ok {
-		return evidence, false
+		return evidence, candidate, false, false
 	}
 	candidate.Observations = []string{id}
 	var verified []Claim
@@ -918,10 +933,13 @@ func synthesizeClosureFact(ctx context.Context, env Env, obs map[string]Observat
 	} else {
 		verified = VerifyClaims(ctx, env, []Claim{candidate}, obs)
 	}
-	if len(verified) != 1 || verified[0].Status != StatusVerified {
-		return evidence, false
+	if len(verified) != 1 {
+		return evidence, candidate, false, false
 	}
-	return append(evidence, verified[0]), true
+	if verified[0].Status != StatusVerified {
+		return evidence, verified[0], false, false
+	}
+	return append(evidence, verified[0]), verified[0], true, true
 }
 
 // absentModuleCandidate names the module a closure (a) absent claim should
@@ -1184,6 +1202,33 @@ func fixedEntryGapAfter(claims []Claim, adv *Advisory, graph *ModuleGraph, entry
 	return ""
 }
 
+// applyRuntimeClosures runs the deterministic passes that judge the settled
+// answer, in order: every advisory entry absent from the build, every present
+// entry's vulnerable code identical to the fixed release, the model's
+// category completed by the facts its own claims admit, then the
+// release-not-affected proof. A pass stops the sequence once the answer is
+// accepted or a closure decided the category, so no later pass can veto an
+// earlier runtime decision.
+func applyRuntimeClosures(ctx context.Context, env Env, adv *Advisory, obs map[string]Observation, answer *verifiedAnswer) {
+	if answer == nil {
+		return
+	}
+	settled := func() bool { return answer.Policy.Accepted || answer.Policy.Closed != "" }
+	applyAbsentModulesClosure(ctx, env, adv, obs, answer)
+	if settled() {
+		return
+	}
+	applyFixedCodeClosure(ctx, env, adv, obs, answer)
+	if settled() {
+		return
+	}
+	applyCompletionPass(ctx, env, adv, obs, answer)
+	if settled() {
+		return
+	}
+	applyReleaseClosure(ctx, env, adv, obs, answer)
+}
+
 // applyAbsentModulesClosure measures and verifies the absent-module facts
 // itself, then closes the case when every advisory entry is covered: each
 // entry's module is verifiably absent and each closure path is verifiably
@@ -1407,10 +1452,436 @@ func applyFixedCodeClosure(ctx context.Context, env Env, adv *Advisory, obs map[
 	answer.Summary = "[runtime] closed on verified facts: every present advisory module carries the fixed release's vulnerable code"
 }
 
+// applyCompletionPass completes the category the model proposed with the facts
+// its own claims admit: a module version for the entries its route claims
+// name (else every present entry) and the standard library with the measured
+// toolchain, a fixed-code comparison for every present entry's module, and an
+// all_go absence, first_party symbol absence or all_go symbol-not-live fact
+// only for a subject the model already claimed under that check. The runtime
+// adds no model turn and never changes the category; it closes with
+// "completed" only when the re-judged category becomes accepted.
+func applyCompletionPass(ctx context.Context, env Env, adv *Advisory, obs map[string]Observation, answer *verifiedAnswer) {
+	const name = "completion"
+	if answer == nil || ctx.Err() != nil {
+		return
+	}
+	if !answer.Category.Valid() || answer.Policy.Accepted || answer.Policy.Closed != "" {
+		return
+	}
+	// An abstention has no category to complete: the E12 closures own it.
+	if answer.Category == CategoryUncertain {
+		return
+	}
+	if adv == nil || env.Graph == nil {
+		closureGap(answer, name, "the module graph is not measured")
+		return
+	}
+	if gap := closureDecisiveGap(answer.Claims); gap != "" {
+		closureGap(answer, name, gap)
+		return
+	}
+
+	evidence := append([]Claim(nil), answer.Claims...)
+	var synthesized []SynthesizedClaim
+	seen := map[string]bool{}
+
+	recordAttempt := func(check CheckKind, subject string, scope Scope, id, reason string, status VerifyStatus) {
+		if strings.TrimSpace(id) == "" {
+			id = nextCompletionClaimID(evidence, synthesized)
+		}
+		if strings.TrimSpace(reason) == "" {
+			reason = "the runtime could not measure this fact"
+		}
+		if status == "" {
+			status = StatusUnverified
+		}
+		synthesized = append(synthesized, SynthesizedClaim{
+			ID: id, Check: check, Subject: subject, Scope: scope,
+			Status: status, Reason: reason,
+		})
+	}
+
+	// attempt measures one candidate through the shared closure plumbing and
+	// records the verified fact or the reason it could not join the evidence.
+	// A refusal is the guard policy: the claim is recorded but never measured.
+	attempt := func(candidate Claim, scoped bool, refusal string) {
+		if ctx.Err() != nil {
+			return
+		}
+		key := string(candidate.Check) + "\x00" + normalizeSubject(candidate.Subject) + "\x00" + string(candidate.Scope)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		// The model's own verified fact of this check and subject (and scope)
+		// is reused by the policy; it is not a runtime synthesis.
+		if _, ok := verifiedClosureFact(evidence, candidate.Check, candidate.Subject, candidate.Scope); ok {
+			return
+		}
+		if refusal != "" {
+			recordAttempt(candidate.Check, candidate.Subject, candidate.Scope, "", refusal, StatusUnverified)
+			return
+		}
+		candidate.ID = nextCompletionClaimID(evidence, synthesized)
+		var fact Claim
+		var appended, ok bool
+		evidence, fact, appended, ok = synthesizeClosureFactResult(ctx, env, obs, evidence, candidate.Entry, scoped, candidate)
+		if appended {
+			if fact.Check == CheckFixedCodePresent && !fact.fixedCodeComplete {
+				// The E12 condition needs a complete comparison: a verified
+				// identical subset proves nothing about the paths it did not
+				// compare, so the claim is recorded and kept out of the form.
+				evidence = evidence[:len(evidence)-1]
+				reason := "the fixed-code form needs a complete comparison"
+				if fact.fixedCodeExpected > 0 {
+					reason = fmt.Sprintf("advisory paths compared %d of %d; the fixed-code form needs a complete comparison",
+						fact.fixedCodeCompared, fact.fixedCodeExpected)
+				}
+				synthesized = append(synthesized, SynthesizedClaim{
+					ID: fact.ID, Check: fact.Check, Subject: fact.Subject,
+					Scope: fact.Scope, Status: fact.Status, Reason: reason,
+				})
+				return
+			}
+			synthesized = append(synthesized, SynthesizedClaim{
+				ID: fact.ID, Check: fact.Check, Subject: fact.Subject,
+				Scope: fact.Scope, Status: fact.Status, Reason: fact.Reason,
+			})
+			return
+		}
+		if ok || ctx.Err() != nil {
+			return
+		}
+		recordAttempt(candidate.Check, candidate.Subject, candidate.Scope, fact.ID, fact.Reason, fact.Status)
+	}
+
+	// (i) module_version for the entries the model's route claims name, else
+	// every present entry. The standard library uses the measured toolchain;
+	// an entry the toolchain cannot classify records the failed attempt.
+	targets := completionRouteEntries(answer.Claims, adv, env.Graph)
+	if len(targets) == 0 {
+		for entry := range advisoryEntries(adv) {
+			if entryPresentInProduct(adv, env.Graph, entry) {
+				targets[entry] = true
+			}
+		}
+	}
+	var targetEntries []int
+	for entry := range targets {
+		targetEntries = append(targetEntries, entry)
+	}
+	sort.Ints(targetEntries)
+	for _, entry := range targetEntries {
+		p, ok := advisoryEntryAt(adv, entry)
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(p.Package) == stdlibPackage {
+			if want := completionStdlibWant(env, p); want != "" {
+				attempt(Claim{Check: CheckModuleVersion, Subject: stdlibPackage, Want: want, Entry: entry}, true, "")
+			}
+			continue
+		}
+		for _, candidate := range completionVersionCandidates(adv, env.Graph, entry) {
+			attempt(candidate, true, "")
+		}
+	}
+
+	// (ii) fixed_code_present for every present entry's module. A generator
+	// entry is excluded by the E12 condition: the comparison sees the
+	// generator's source, never the output it emits into the product. A
+	// verified generated_code positive keeps the fixed-code form off for the
+	// same reason.
+	generatedPositive := false
+	for _, c := range answer.Claims {
+		if c.Status == StatusVerified && c.Check == CheckGeneratedCode {
+			generatedPositive = true
+			break
+		}
+	}
+	if !generatedPositive {
+		for entry := range advisoryEntries(adv) {
+			p, ok := advisoryEntryAt(adv, entry)
+			if !ok || strings.TrimSpace(p.Package) == stdlibPackage ||
+				!entryPresentInProduct(adv, env.Graph, entry) {
+				continue
+			}
+			if entryVulnerableCodeIsGenerator(ctx, env, adv, entry) {
+				continue
+			}
+			candidates, gap := closureFixedCandidates(adv, env.Graph, entry)
+			if gap != "" {
+				continue
+			}
+			for _, candidate := range candidates {
+				if candidate.Check == CheckFixedCodePresent {
+					attempt(candidate, true, "")
+				}
+			}
+		}
+	}
+
+	// (iii)-(v) the model's own reachability subjects, completed at the scope
+	// the category's forms read. A subject the model never claimed under the
+	// check is never introduced.
+	for _, c := range answer.Claims {
+		subject := normalizeSubject(c.Subject)
+		if subject == "" {
+			continue
+		}
+		switch c.Check {
+		case CheckAbsence:
+			attempt(Claim{Check: CheckAbsence, Subject: subject, Scope: ScopeAllGo}, false, "")
+		case CheckSymbolAbsent:
+			attempt(Claim{Check: CheckSymbolAbsent, Subject: subject, Scope: ScopeFirstParty}, false, "")
+		case CheckSymbolNotLive:
+			candidate := Claim{Check: CheckSymbolNotLive, Subject: subject, Scope: ScopeAllGo}
+			if _, ok := verifiedClosureFact(evidence, candidate.Check, candidate.Subject, candidate.Scope); ok {
+				continue
+			}
+			attempt(candidate, false, completionSymbolNotLiveRefusal(ctx, env, adv, c, subject))
+		}
+	}
+
+	if len(synthesized) == 0 {
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	policy := decideWithGoVersionSource(answer.Category, evidence, adv, env.Graph,
+		env.Shipped, env.GoVersion, env.GoVersionSource)
+	answer.Claims = evidence
+	answer.RuntimeObservations = citedRuntimeObservations(obs, evidence)
+	if !policy.Accepted {
+		// The model's category still fails under every existing gate. The
+		// verified runtime facts stay published and every attempt stays
+		// recorded; no closure fired.
+		answer.Policy.Synthesized = synthesized
+		return
+	}
+	// The pass changes no category: it completes the one the model proposed.
+	model := answer.Category
+	policy.Closed = "completed"
+	policy.ModelCategory = model
+	markCompletionUsed(answer.Category, evidence, adv, env, synthesized, policy.Accepted)
+	policy.Synthesized = synthesized
+	answer.Policy = policy
+	if summary := strings.TrimSpace(answer.Summary); summary != "" {
+		answer.Summary = "[runtime] completed by measurement: " + summary
+	} else {
+		answer.Summary = "[runtime] completed by measurement"
+	}
+}
+
+// completionRouteEntries lists the present entries the model's verified
+// reachability claims name. An empty set means the model offered no route, so
+// the version facts cover every present entry.
+func completionRouteEntries(claims []Claim, adv *Advisory, graph *ModuleGraph) map[int]bool {
+	targets := map[int]bool{}
+	for _, c := range claims {
+		if c.Status != StatusVerified || !completionReachabilityClaim(c, adv) {
+			continue
+		}
+		for _, entry := range claimEntryOwners(c) {
+			if entry >= 0 && entryPresentInProduct(adv, graph, entry) {
+				targets[entry] = true
+			}
+		}
+	}
+	return targets
+}
+
+// completionReachabilityClaim mirrors the policy's vulnerable-form routes: a
+// claim that names code the product reaches.
+func completionReachabilityClaim(c Claim, adv *Advisory) bool {
+	switch c.Check {
+	case CheckSymbolLive, CheckGovulncheckReachable, CheckTransitiveImport, CheckGeneratedCode:
+		return true
+	case CheckOccurrence, CheckSymbolPresent:
+		return c.Scope == ScopeFirstParty && (isSymbolSubject(c, adv) || isImportSubject(c, adv))
+	}
+	return false
+}
+
+// completionVersionCandidates names the installed module_version facts of one
+// present entry: one per selected module owner of its closure paths. A
+// replacement is a fact of the version claim (ReplacedBy), not a reason to
+// suppress the measurement; the policy decides what the replacement means.
+func completionVersionCandidates(adv *Advisory, graph *ModuleGraph, entry int) []Claim {
+	versions := map[string]string{}
+	for _, path := range entryClosurePaths(adv, entry) {
+		mod, ok := advisoryModuleFor(graph, path)
+		if !ok {
+			continue
+		}
+		module := strings.TrimSpace(mod.Path)
+		version := strings.TrimSpace(mod.Version)
+		if module == "" || version == "" {
+			continue
+		}
+		versions[module] = version
+	}
+	modules := make([]string, 0, len(versions))
+	for module := range versions {
+		modules = append(modules, module)
+	}
+	sort.Strings(modules)
+	out := make([]Claim, 0, len(modules))
+	for _, module := range modules {
+		out = append(out, Claim{
+			Check: CheckModuleVersion, Subject: module,
+			Want: versions[module], Entry: entry,
+		})
+	}
+	return out
+}
+
+// completionStdlibWant names the direction the measured toolchain supports for
+// one stdlib entry: affected or not_affected when an exact release classifies
+// it, and the directive's not_affected proof attempt otherwise.
+func completionStdlibWant(env Env, p AffectedPackage) string {
+	switch stdlibVersionStatus(p, envToolchainFact(env)) {
+	case VersionAffected:
+		return string(VersionAffected)
+	case VersionNotAffected:
+		return string(VersionNotAffected)
+	}
+	// Neither the directives nor an exact release classify the entry: attempt
+	// the only proof the directives can carry. Verification records the
+	// limitation, so the attempt stays visible without joining a form.
+	return string(VersionNotAffected)
+}
+
+// completionSymbolNotLiveRefusal names the guard that forbids synthesizing a
+// symbol_not_live fact for the model's subject, or "" when both guards pass.
+func completionSymbolNotLiveRefusal(ctx context.Context, env Env, adv *Advisory, c Claim, subject string) string {
+	entries := claimEntryOwners(c)
+	if len(entries) == 0 {
+		entries = advisoryEntriesForSubject(adv, c, subject)
+	}
+	if len(entries) == 0 {
+		for entry := range advisoryEntries(adv) {
+			entries = append(entries, entry)
+		}
+	}
+	for _, entry := range entries {
+		if entry < 0 {
+			continue
+		}
+		if entryVulnerableCodeIsGenerator(ctx, env, adv, entry) {
+			return entryGapLabel(adv, entry) + ": vulnerable package is a generator"
+		}
+	}
+	if hidden, reason := completionReflectHidesSymbol(ctx, env, subject); hidden {
+		return reason
+	}
+	return ""
+}
+
+// completionReflectHidesSymbol reports whether a first-party file that imports
+// reflect carries the symbol's last segment as a quoted string: a dispatch by
+// name is a call the lexical check cannot see. An unmeasured scan refuses the
+// synthesis rather than publish a zero the guard cannot stand behind.
+func completionReflectHidesSymbol(ctx context.Context, env Env, subject string) (bool, string) {
+	name := lastSegment(subject, ".")
+	if name == "" {
+		return true, "the symbol has no last segment"
+	}
+	// The guard covers the whole first-party tree, not the shipped surface:
+	// a helper outside the shipped roots can still dispatch by name.
+	guardEnv := env
+	guardEnv.Shipped = nil
+	hits, cov, err := SearchHits(ctx, guardEnv, ScopeFirstParty, `"`+name+`"`)
+	if err != nil {
+		return true, "the reflect-string guard could not be measured: " + err.Error()
+	}
+	if cov.Skipped > 0 {
+		return true, fmt.Sprintf("the reflect-string guard scan skipped %d files", cov.Skipped)
+	}
+	for _, hit := range hits {
+		imports, ok := completionFileImportsReflect(env.Repo, hit.Path)
+		if !ok {
+			return true, "the reflect imports of " + hit.Path + " are not measured"
+		}
+		if imports {
+			return true, "first-party file " + hit.Path + " imports reflect and carries " +
+				strconv.Quote(name) + " as a string"
+		}
+	}
+	return false, ""
+}
+
+// completionFileImportsReflect reads one first-party hit file's import block.
+// ok is false when the file or its imports cannot be measured.
+func completionFileImportsReflect(repo, path string) (imports, ok bool) {
+	_, full, err := snapshotPath(repo, path)
+	if err != nil {
+		return false, false
+	}
+	edges, ok := fileImportEdges(full)
+	if !ok {
+		return false, false
+	}
+	for _, edge := range edges {
+		if edge.path == "reflect" {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// nextCompletionClaimID returns the first unused runtime claim id over the
+// evidence and the recorded attempts, so a dropped measurement never collides
+// with a later synthesized claim.
+func nextCompletionClaimID(evidence []Claim, synthesized []SynthesizedClaim) string {
+	used := map[string]bool{}
+	for _, c := range evidence {
+		if id := strings.TrimSpace(c.ID); id != "" {
+			used[id] = true
+		}
+	}
+	for _, c := range synthesized {
+		if id := strings.TrimSpace(c.ID); id != "" {
+			used[id] = true
+		}
+	}
+	for i := 1; ; i++ {
+		id := fmt.Sprintf("rt-c%d", i)
+		if !used[id] {
+			return id
+		}
+	}
+}
+
+// markCompletionUsed sets Used on every verified attempt whose removal from
+// the evidence makes the accepted category fail. A fact another complete form
+// covers is measured but not part of the accepted basis.
+func markCompletionUsed(category Category, evidence []Claim, adv *Advisory, env Env, synthesized []SynthesizedClaim, accepted bool) {
+	if !accepted {
+		return
+	}
+	for i := range synthesized {
+		if synthesized[i].Status != StatusVerified {
+			continue
+		}
+		without := make([]Claim, 0, len(evidence)-1)
+		for _, c := range evidence {
+			if c.ID == synthesized[i].ID {
+				continue
+			}
+			without = append(without, c)
+		}
+		alt := decideWithGoVersionSource(category, without, adv, env.Graph,
+			env.Shipped, env.GoVersion, env.GoVersionSource)
+		synthesized[i].Used = !alt.Accepted
+	}
+}
+
 // applyReleaseClosure tries the release-not-affected proof after the answer's
 // own verification. It never overrides a failed decisive claim, a verified
-// reachable trace or a technical failure with no verified answer, and it
-// replaces the model's category (including an accepted positive) only when
+// reachable trace, a technical failure with no verified answer or an answer
+// another step already settled, and it replaces the model's category only when
 // every advisory entry is covered by a nonempty, fully verified proof. A
 // partial proof decides nothing and is recorded as one open question.
 func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[string]Observation, answer *verifiedAnswer) {
@@ -1419,9 +1890,9 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 	}
 	// A zero verifiedAnswer is a technical failure, not a proposal: there is
 	// nothing to replace. A valid abstention with no claims is exactly the
-	// case the runtime proof exists for. An answer a runtime closure already
-	// decided is complete; the release proof adds nothing.
-	if !answer.Category.Valid() || answer.Policy.Closed != "" {
+	// case the runtime proof exists for. An accepted answer is complete, and
+	// an answer a runtime closure already decided is complete too.
+	if !answer.Category.Valid() || answer.Policy.Closed != "" || answer.Policy.Accepted {
 		return
 	}
 	requirements := releaseProofRequirements(adv, env.Graph, env.GoVersion, env.GoVersionSource)
@@ -1550,9 +2021,19 @@ func applyReleaseClosure(ctx context.Context, env Env, adv *Advisory, obs map[st
 	}
 	answer.Category = CategoryCodeNotPresent
 	answer.Claims = evidence
+	previousSynthesized := answer.Policy.Synthesized
 	answer.Policy = policy
 	answer.RuntimeObservations = citedRuntimeObservations(obs, evidence)
 	answer.Summary = "[runtime] " + releaseClosureSummary(covered, requirements, effectiveGoRelease)
+	if len(previousSynthesized) > 0 {
+		// The completion pass already measured the model's half; its record
+		// survives the release decision, with the used flag re-read against
+		// the accepted release basis.
+		releaseEnv := env
+		releaseEnv.Shipped = nil
+		markCompletionUsed(CategoryCodeNotPresent, evidence, adv, releaseEnv, previousSynthesized, true)
+		answer.Policy.Synthesized = previousSynthesized
+	}
 }
 
 // releaseKeyLabel names one obligation in a reason. A single-entry module
@@ -1756,6 +2237,10 @@ func releaseObservation(c Claim) (ObservationKind, map[string]any, bool) {
 		return KindReleaseCheck, map[string]any{"module": subject}, true
 	case CheckSymbolAbsent:
 		return KindSymbols, map[string]any{"subject": subject, "scope": string(c.Scope)}, true
+	case CheckSymbolNotLive:
+		// The verifier searches the symbol's name and decides the call sites
+		// itself; the citation is the conventional call-site search.
+		return KindSearch, map[string]any{"subject": lastSegment(subject, ".") + "(", "scope": string(c.Scope)}, true
 	case CheckAbsence:
 		return KindSearch, map[string]any{"subject": subject, "scope": string(c.Scope)}, true
 	case CheckFixedCodePresent:
@@ -2254,9 +2739,7 @@ func investigateFallback(ctx context.Context, cfg Config, env Env, adv *Advisory
 	if warn != "" {
 		out.result.Error = appendDecisionError(out.result.Error, warn)
 	}
-	applyAbsentModulesClosure(fbCtx, env, adv, res.Observations, &answer)
-	applyFixedCodeClosure(fbCtx, env, adv, res.Observations, &answer)
-	applyReleaseClosure(fbCtx, env, adv, res.Observations, &answer)
+	applyRuntimeClosures(fbCtx, env, adv, res.Observations, &answer)
 	if fbCtx.Err() != nil {
 		answer.Policy = PolicyResult{Reasons: []string{"deadline exceeded"}}
 		out.result.Error = appendDecisionError(out.result.Error, "deadline exceeded")

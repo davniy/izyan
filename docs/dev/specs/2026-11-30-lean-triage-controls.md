@@ -1002,6 +1002,117 @@ The shadow line already had a distribution reader (`vuln-analyzer-shadow/interna
 
 **Kept from the old reader:** member identities, lexical probing order, per-binary digests, binary facts AUTHORITATIVE over go.mod/Dockerfile/CI. **Dropped:** HTTPS acquisition, credentials, the invented sidecar, the text-parse path, and "one archive → one candidate" — the E13.5 guards exclude helpers by rule and disagreement stays visible.
 
+## E14. The model's category, completed by measurement (statement, 2026-12-02)
+
+### E14.1 Measured
+
+Run 57 left 25 cases undecided and 8 wrong. The architect's class map of the
+33 (`ResidualArch`): six to eight undecided cases carry a category the model
+proposed (`code_not_reachable`, `code_not_present`, `vulnerable`) whose form
+fails only on claims the runtime can measure itself — a `module_version`, an
+`absence` or `symbol_absent` in the form's scope, a `symbol_not_live` over
+`all_go`, a `fixed_code_present` — and five negatives flipped between two runs
+of the same binary for the same reason. The true limits are separate and
+named: generator output, a non-Go advisory, a package-level govulncheck
+record, and the deployment trust boundary (the FP class), where no static rule
+is sound.
+
+### E14.2 Rule
+
+**One deterministic pass, after the model's final answer and after the E12
+closures, never a model turn.** For the category the model proposed, the
+runtime synthesizes the claims that category's forms admit and the snapshot
+can measure, through the existing checks and the E12 observation plumbing:
+
+- `module_version <module>` for every advisory entry's module (and `stdlib`
+  with the measured toolchain), want `absent` or the installed spelling;
+- `absence <path> all_go` for every closure path, and `absence <path>
+  module:<path>` when the entry's package is absent from the installed
+  module's source;
+- `symbol_absent <symbol> first_party` for every listed symbol;
+- `symbol_not_live <symbol> all_go` for every listed symbol when the symbol
+  is declared somewhere in the closure;
+- `fixed_code_present <module>` for every present entry's module.
+
+Each synthesized claim is verified like a model claim, deduplicated against
+the model's verified claims by check and subject, and appended with a runtime
+id. The policy then judges the model's category once more over model +
+synthesized claims, under every existing gate: a REFUTED decisive model claim
+still vetoes; the E9 negative rule (first-party-only halves do not close), the
+E11 classification and the E12 per-entry conditions apply unchanged; a
+synthesized claim never completes a form the model's category does not admit;
+the pass never changes the category, never runs for `uncertain` (the E12
+closures own that), and runs once. Every synthesized claim the policy did not
+use is recorded under `policy.synthesized` so a reader sees what was measured.
+
+**Not in scope:** control-on-path dataflow (E14.5 of the architect's plan),
+govulncheck route-owner normalization (E14.6), generated-output negatives and
+any trust-boundary or runtime-default form (E14.7/E14.8) — the last two are
+user decisions, not rules.
+
+### E14.3 Fixtures
+
+(a) a `code_not_reachable` answer whose only claim is an unmeasured
+govulncheck claim, the module absent, every path absent over `all_go` ⇒
+`NOT_AFFECTED` with the synthesized claims listed; (b) a `vulnerable` answer
+with `govulncheck_reachable` VERIFIED and no `module_version` ⇒ `EXPLOITABLE`
+when the synthesized `module_version` verifies affected and the lexical half
+completes, else unchanged; (c) a `code_not_present` answer whose package is
+absent from the installed module's source ⇒ closed with `absence … module:`;
+(d) a REFUTED decisive model claim ⇒ still rejected, synthesized claims
+recorded; (e) `uncertain` ⇒ the pass does not run; (f) an unvendored checkout
+with an unmeasured claim ⇒ the E11.4 condition holds; (g) the pass runs once
+per answer (a counter in the decision).
+
+### E14.4 Review outcome (binding; reviewer, 2026-12-02)
+
+**Authoring condition.** The runtime completes a half the model attempted; it
+never introduces a reachability fact the model did not assert. `symbol_not_live`,
+`symbol_absent` and `absence` are synthesized **only for a subject the model's
+answer already claims under that check** (any status). A model that never wrote
+`symbol_not_live X` cannot have it synthesized: the lexical zero that
+reflection or build-time generation hides stays unpublished. `module_version`
+and `fixed_code_present` are version and code facts, not reachability facts,
+and are synthesized for the entries the model's route claims name, else every
+present entry. The condition is also the cost cap: scan-class claims are
+bounded by what the model wrote.
+
+**Guards.** No `symbol_not_live` synthesis for an entry whose vulnerable code is
+a generator (its output is outside `all_go`). No `symbol_not_live` synthesis
+when a first-party file that imports `reflect` carries the symbol's last
+segment as a quoted string: a dispatch by name is a call the lexical check
+cannot see. The E9 negative rule, the E11 classification and the E12 per-entry
+conditions apply unchanged; a REFUTED decisive model claim still vetoes; the
+pass does not run for `uncertain`.
+
+**Order.** One helper, `applyRuntimeClosures`, called from both `Run` and
+`investigateFallback`: absent modules → fixed code → completion → release.
+Each step returns on `Accepted` or `Closed != ""`. The completion pass sets
+`Closed = "completed"` when it turns a rejected answer into an accepted one, so
+the release closure does not replace it. After it, only additive writers
+remain, so no later step can veto it.
+
+**Record.** `policy.synthesized`: every synthesized claim with its id, check,
+subject, scope, status, and `used`; a REFUTED one is recorded with its reason
+even though it is dropped — it is the audit line that says the runtime tried
+the model's half and the product contradicts it.
+
+**Cut.** The `absence … module:<path>` branch (E12(a) already owns it),
+fixture (c) of E14.3, and a run counter in the decision (the call count is
+asserted in-package).
+
+**Fixtures.** (a′) `code_not_reachable`, module present, model-claimed
+`symbol_absent`/`symbol_not_live` UNVERIFIED for a missing citation ⇒
+`NOT_AFFECTED`, synthesized claims listed; (b) `vulnerable` + verified
+`govulncheck_reachable` + no `module_version` ⇒ `EXPLOITABLE` when the
+synthesized version verifies affected and the lexical half stands; with a
+stdlib entry and an unmeasured toolchain ⇒ unchanged; (d) REFUTED decisive
+model claim ⇒ still rejected, recorded; (e) `uncertain` ⇒ no pass; (f′) a
+model-claimed `symbol_not_live` on a symbol a first-party `reflect`-importing
+file names as a string ⇒ synthesis refused, `UNKNOWN`; (h) completion accepted
+⇒ `Closed = "completed"`, the release closure leaves the category and the
+record alone; (i) the fallback path runs the same sequence.
+
 ## Acceptance
 
 * `gofmt -l`, `go vet ./...`, `go test ./internal/triage/ ./cmd/izyan/` pass.

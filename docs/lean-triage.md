@@ -222,6 +222,31 @@ first unmet condition (`entry <i> (<package>): module present`,
 `verified govulncheck_reachable without complete fixed-code proof`); the list is
 empty when a closure fired.
 
+A third runtime pass completes the category the model proposed, after the two
+closures and before the release proof: it synthesizes the facts that category
+admits and the snapshot measures — a `module_version` for the entries the
+model's verified route claims name (else every present entry) and for `stdlib`
+with the measured toolchain, a `fixed_code_present` for every present entry's
+module, and an `absence <path> all_go`, `symbol_absent <sym> first_party` or
+`symbol_not_live <sym> all_go` only for a subject the model already claimed
+under that check. The authoring condition is the cost cap and the false-safe
+guard: the runtime never introduces a reachability subject the model did not
+raise, it refuses a `symbol_not_live` synthesis for a generator entry or when a
+first-party file that imports `reflect` carries the symbol's last segment as a
+quoted string, and a refuted or non-tool-limit unverified decisive model claim
+stops the pass. The E12 per-entry conditions apply unchanged: a generator entry
+or a verified `generated_code` positive keeps the fixed-code comparison off.
+Synthesized claims go through the same observation, citation
+and verification plumbing as the closures, are reused when the model's verified
+claim already states the same check, subject and scope, and join the evidence
+with runtime ids; a refuted one is dropped but stays in the record. When the
+re-judged category becomes accepted the pass publishes `policy.closed="completed"`,
+the unchanged category under `policy.model_category`, a
+`[runtime] completed by measurement` summary prefix, and `policy.synthesized`
+with every attempted claim's id, check, subject, scope, status, `used` flag and
+reason; a claim measuring a fact no accepted form used stays listed with
+`used=false`.
+
 Verdict-bearing subjects must be tied to the advisory: named by it (a symbol, an
 import path, a package, or their last segments, child or parent packages), or
 measured inside the affected module's source — a symbol the advisory text does
@@ -387,7 +412,8 @@ uncovered. After the answer's own verification — including repair,
 call-graph continuation and fallbacks — the runtime synthesizes the missing
 measurements, verifies them, and replaces the category with `code_not_present`
 when the whole set is covered, no verified `govulncheck_reachable` exists, and no
-decisive claim failed. Coverage uses the same eligible claim set as `decide`:
+decisive claim failed. An already accepted answer is complete: the proof adds
+nothing to it. Coverage uses the same eligible claim set as `decide`:
 a prose-only prerequisite fact supplies no release requirement. The replacement
 is published only when the policy accepted the release form on that evidence,
 with the basis the policy computed — `module_version:not_affected`, or that

@@ -747,11 +747,29 @@ type PolicyResult struct {
 	// closure replaced it with the category its verified facts decide.
 	ModelCategory Category `json:"model_category,omitempty"`
 	// Closed names the runtime closure that decided the category:
-	// "absent_modules" or "fixed_code". Empty when no closure fired.
+	// "absent_modules", "fixed_code" or "completed". Empty when no closure
+	// fired.
 	Closed string `json:"closed,omitempty"`
 	// Closures names each runtime closure that did not fire and the first
 	// condition that stopped it. Empty when a closure decided the case.
 	Closures []ClosureNote `json:"closures,omitempty"`
+	// Synthesized records every claim the completion pass attempted with its
+	// runtime id, check, subject, scope, verification status and whether the
+	// accepted basis used it. A refuted or unverifiable attempt stays listed
+	// with its reason even though it carries no form.
+	Synthesized []SynthesizedClaim `json:"synthesized,omitempty"`
+}
+
+// SynthesizedClaim is one runtime claim the completion pass measured. Used is
+// true when the claim is required for the accepted basis the policy computed.
+type SynthesizedClaim struct {
+	ID      string       `json:"id"`
+	Check   CheckKind    `json:"check"`
+	Subject string       `json:"subject"`
+	Scope   Scope        `json:"scope,omitempty"`
+	Status  VerifyStatus `json:"status"`
+	Used    bool         `json:"used"`
+	Reason  string       `json:"reason,omitempty"`
 }
 
 // ClosureNote is one runtime closure's diagnostic: the closure name and the

@@ -247,7 +247,7 @@ func TestRunWithStubCompleter(t *testing.T) {
 		}
 	})
 
-	t.Run("vulnerable without module fact is unknown", func(t *testing.T) {
+	t.Run("vulnerable without module fact is completed", func(t *testing.T) {
 		repo := leanTriageFixtureRepo(t)
 		_, client := leanAdvisoryServer(t)
 		stub := &scriptedTriageCompleter{replies: []Reply{
@@ -267,11 +267,20 @@ func TestRunWithStubCompleter(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
-		if d.Verdict != VerdictUnknown || d.Policy.Accepted {
-			t.Fatalf("verdict/policy = %s/%+v, want UNKNOWN rejection", d.Verdict, d.Policy)
+		// The runtime completes the version half the model left out; the
+		// category it proposed is unchanged.
+		if d.Verdict != VerdictExploitable || d.Category != CategoryVulnerable || !d.Policy.Accepted {
+			t.Fatalf("verdict/category/policy = %s/%s/%+v, want the completed EXPLOITABLE", d.Verdict, d.Category, d.Policy)
 		}
-		if !strings.Contains(strings.Join(d.Policy.Reasons, " "), "module_version") {
-			t.Fatalf("reasons do not name the missing module fact: %v", d.Policy.Reasons)
+		if d.Policy.Closed != "completed" {
+			t.Fatalf("closed = %q, want completed", d.Policy.Closed)
+		}
+		version := claimForSubject(d, CheckModuleVersion, "example.com/vulnlib")
+		if version == nil || version.Status != StatusVerified || version.VersionStatus != VersionAffected {
+			t.Fatalf("runtime module_version = %+v, want the measured affected version", version)
+		}
+		if !strings.HasPrefix(d.Summary, "[runtime] completed by measurement") {
+			t.Fatalf("summary = %q, want the completion prefix", d.Summary)
 		}
 	})
 }
@@ -3105,9 +3114,10 @@ func openQuestionNames(questions []string, wants ...string) bool {
 }
 
 // TestRunReleaseClosure covers the runtime release proof at the publication
-// boundary: the model may answer uncertain, code_not_reachable or an accepted
-// vulnerable, but a complete verified release proof replaces the category and
-// a partial one records the uncovered module without publishing anything.
+// boundary: an abstention or an otherwise rejected answer is replaced when the
+// complete verified proof covers every entry, a partial one records the
+// uncovered module without publishing anything, and an already accepted
+// answer is complete before the proof runs.
 func TestRunReleaseClosure(t *testing.T) {
 	uncertain := []Reply{{Content: fallbackUncertainFinal}, {Content: fallbackUncertainFinal}}
 
@@ -3134,7 +3144,7 @@ func TestRunReleaseClosure(t *testing.T) {
 		}
 	})
 
-	t.Run("accepted code_not_reachable is replaced", func(t *testing.T) {
+	t.Run("accepted code_not_reachable is kept", func(t *testing.T) {
 		adv := releaseClosureAdvisory("Run")
 		repo := releaseClosureRepo(t)
 		writeLeanTriageFile(t, repo, "main.go", "package product\n\nfunc ServeAgent() {}\n")
@@ -3147,14 +3157,18 @@ func TestRunReleaseClosure(t *testing.T) {
 				`"scope":"all_go","observations":["obs-1"]}],"open_questions":[]}}`},
 		}
 		d := runReleaseClosure(t, repo, t.TempDir(), adv, replies, Config{})
-		if d.Verdict != VerdictNotAffected || d.Category != CategoryCodeNotPresent {
-			t.Fatalf("verdict/category = %s/%s (policy %+v, warning %q), want the release replacement", d.Verdict, d.Category, d.Policy, d.Warning)
+		// A settled answer is complete: every runtime step returns on
+		// Accepted, so the release proof cannot replace the category the
+		// model already proved.
+		if d.Verdict != VerdictNotAffected || d.Category != CategoryCodeNotReachable || !d.Policy.Accepted {
+			t.Fatalf("verdict/category = %s/%s (policy %+v, warning %q), want the accepted proposal",
+				d.Verdict, d.Category, d.Policy, d.Warning)
 		}
-		if !strings.HasPrefix(d.Summary, "[runtime] ") {
-			t.Fatalf("summary = %q, want the runtime prefix", d.Summary)
+		if d.Policy.Closed != "" {
+			t.Fatalf("closed = %q, want no runtime closure after an accepted answer", d.Policy.Closed)
 		}
-		if !basisContains(d.Policy.Basis, "module_version:not_affected") {
-			t.Fatalf("basis = %v, want the release basis", d.Policy.Basis)
+		if !basisContains(d.Policy.Basis, "lexical:import_absence_all_go (checkout only)") {
+			t.Fatalf("basis = %v, want the model's lexical import absence", d.Policy.Basis)
 		}
 	})
 

@@ -888,7 +888,12 @@ func TestRunCommitContinuation(t *testing.T) {
 	if len(turns) != 1 {
 		t.Fatalf("commit turns = %d, want exactly one", len(turns))
 	}
-	for _, want := range []string{`"commit"`, "code_not_present", "code_not_reachable", "keep uncertain", "complete final answer"} {
+	for _, want := range []string{
+		`"commit"`,
+		"Your claims complete no shape",
+		"answer uncertain only with the missing fact named",
+		"complete final answer",
+	} {
 		if !strings.Contains(turns[0], want) {
 			t.Fatalf("commit turn missing %q: %s", want, turns[0])
 		}
@@ -946,7 +951,7 @@ func TestCommitFeedbackCarriesUnmeasuredObligations(t *testing.T) {
 		"(symbol_absent in first_party, symbol_not_live in all_go) with the tools, " +
 		"then reply with the complete final answer."
 
-	rendered := commitFeedback(verifiedAnswer{Policy: continuationObligations()}, "")
+	rendered := commitFeedback(verifiedAnswer{Policy: continuationObligations()}, "", nil, Env{})
 	envelope := decodeCommitContinuation(t, rendered)
 	for _, want := range []string{
 		"- example.com/dep: unmeasured path example.com/dep/sub (symbols Run)",
@@ -956,11 +961,14 @@ func TestCommitFeedbackCarriesUnmeasuredObligations(t *testing.T) {
 			t.Fatalf("commit unmeasured = %q, want %q", envelope.Commit.Unmeasured, want)
 		}
 	}
-	if got, want := envelope.Commit.Instruction, wantInstruction+" "+commitInstruction; got != want {
-		t.Fatalf("commit instruction with obligations = %q, want %q", got, want)
+	if !strings.HasPrefix(envelope.Commit.Instruction, wantInstruction+" ") ||
+		!strings.Contains(envelope.Commit.Instruction, "Your claims complete no shape") {
+		t.Fatalf("commit instruction with obligations = %q, want the prefix ahead of the row", envelope.Commit.Instruction)
 	}
 
-	plain := commitFeedback(verifiedAnswer{}, "")
+	plain := commitFeedback(verifiedAnswer{Policy: PolicyResult{
+		Reasons: []string{"the missing module_version", "a later reason"},
+	}}, "", nil, Env{})
 	envelope = decodeCommitContinuation(t, plain)
 	if envelope.Commit.Unmeasured != "" {
 		t.Fatalf("an answer without obligations carried unmeasured = %q", envelope.Commit.Unmeasured)
@@ -968,9 +976,126 @@ func TestCommitFeedbackCarriesUnmeasuredObligations(t *testing.T) {
 	if strings.Contains(plain, `"unmeasured"`) {
 		t.Fatalf("an answer without obligations rendered an unmeasured field: %s", plain)
 	}
-	if envelope.Commit.Instruction != commitInstruction {
-		t.Fatalf("commit instruction without obligations = %q, want the previous text", envelope.Commit.Instruction)
+	for _, want := range []string{
+		"Your claims complete no shape",
+		"answer uncertain only with the missing fact named: the missing module_version",
+	} {
+		if !strings.Contains(envelope.Commit.Instruction, want) {
+			t.Fatalf("commit instruction without obligations = %q, want %q", envelope.Commit.Instruction, want)
+		}
 	}
+	if strings.Contains(envelope.Commit.Instruction, "a later reason") {
+		t.Fatalf("commit instruction named more than the first reason: %q", envelope.Commit.Instruction)
+	}
+}
+
+// TestCommitFeedbackNamesTheCompletedRow is E17.3(b)-(d) and E17.4's
+// deterministic row selection: the first complete shape the verified claims
+// satisfy is named, higher row precedence wins, and a missing fact falls back
+// to uncertain with the policy's first reason.
+func TestCommitFeedbackNamesTheCompletedRow(t *testing.T) {
+	adv := policyAdvisory()
+	version := claimOn("m", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
+	version.Want = "v1.0.0"
+	version.VersionStatus = VersionAffected
+	trace := claimOn("g", RoleDecisive, StatusVerified, CheckGovulncheckReachable, "", "CVE-2026-9001")
+	presence := claimOn("o", RoleDecisive, StatusVerified, CheckOccurrence, ScopeFirstParty, "ServeAgent")
+	allGoPath := claimOn("a", RoleDecisive, StatusVerified, CheckAbsence, ScopeAllGo, "example.com/vulnlib/agent")
+	allGoSymbol := claimOn("s", RoleDecisive, StatusVerified, CheckSymbolAbsent, ScopeAllGo, "ServeAgent")
+	absentModule := claimOn("am", RoleDecisive, StatusVerified, CheckModuleVersion, "", "example.com/vulnlib")
+	absentModule.Want = "absent"
+	firstPartyPath := claimOn("fp", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "example.com/vulnlib/agent")
+	firstPartySymbol := claimOn("fs", RoleDecisive, StatusVerified, CheckAbsence, ScopeFirstParty, "ServeAgent")
+
+	instruction := func(t *testing.T, a *Advisory, answer verifiedAnswer) string {
+		t.Helper()
+		return decodeCommitContinuation(t, commitFeedback(answer, "", a, Env{})).Commit.Instruction
+	}
+
+	t.Run("govulncheck trace with the lexical half names vulnerable", func(t *testing.T) {
+		got := instruction(t, adv, verifiedAnswer{Claims: []Claim{version, presence, trace}})
+		for _, want := range []string{
+			"complete the vulnerable shape",
+			"restate the answer as vulnerable",
+			"module_version example.com/vulnlib want=v1.0.0",
+			"occurrence ServeAgent first_party",
+			"govulncheck_reachable CVE-2026-9001",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("commit row lacks %q: %s", want, got)
+			}
+		}
+		if strings.Contains(got, "code_not_present") || strings.Contains(got, "code_not_reachable") {
+			t.Fatalf("the all-forms dump survived: %s", got)
+		}
+	})
+
+	t.Run("all-go absences name code_not_present", func(t *testing.T) {
+		got := instruction(t, adv, verifiedAnswer{Claims: []Claim{allGoPath, allGoSymbol}})
+		for _, want := range []string{
+			"complete the code_not_present shape",
+			"restate the answer as code_not_present",
+			"absence example.com/vulnlib/agent all_go",
+			"symbol_absent ServeAgent all_go",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("commit row lacks %q: %s", want, got)
+			}
+		}
+	})
+
+	t.Run("two complete rows name the higher precedence", func(t *testing.T) {
+		got := instruction(t, adv, verifiedAnswer{Claims: []Claim{
+			allGoPath, absentModule, firstPartyPath, firstPartySymbol,
+		}})
+		if !strings.Contains(got, "restate the answer as code_not_present") {
+			t.Fatalf("the higher-precedence row was not named: %s", got)
+		}
+		if strings.Contains(got, "restate the answer as code_not_reachable") {
+			t.Fatalf("a lower-precedence row was named too: %s", got)
+		}
+	})
+
+	t.Run("precondition_not_used with same-entry presence names requires_configuration", func(t *testing.T) {
+		precondition := claimOn("p", RoleDecisive, StatusVerified, CheckPreconditionNotUsed, "", "xds.NewGRPCServer")
+		precondition.Quote = preconditionSentence
+		precondition.Entry = 0
+		presence := claimOn("pp", RoleDecisive, StatusVerified, CheckSymbolPresent,
+			Scope(moduleScopePrefix+"example.com/grpc"), "RouteAndProcess")
+		presence.Entry = 0
+		presence.Bound = true
+		got := instruction(t, preconditionAdvisory(), verifiedAnswer{Claims: []Claim{precondition, presence}})
+		for _, want := range []string{
+			"complete the requires_configuration shape",
+			"restate the answer as requires_configuration",
+			"precondition_not_used xds.NewGRPCServer",
+			"symbol_present RouteAndProcess module:example.com/grpc",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("commit row lacks %q: %s", want, got)
+			}
+		}
+	})
+
+	t.Run("no complete row names the policy's first reason", func(t *testing.T) {
+		got := instruction(t, adv, verifiedAnswer{
+			Claims: []Claim{presence},
+			Policy: PolicyResult{Reasons: []string{
+				"the missing module_version", "a later reason",
+			}},
+		})
+		for _, want := range []string{
+			"Your claims complete no shape",
+			"the missing module_version",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("uncertain row lacks %q: %s", want, got)
+			}
+		}
+		if strings.Contains(got, "a later reason") {
+			t.Fatalf("uncertain row named more than the first reason: %s", got)
+		}
+	})
 }
 
 func verifiedPreconditionCandidate() Claim {
@@ -1008,10 +1133,13 @@ func TestPreconditionHintRendersTheVerifiedClaimAndTheModelsCitation(t *testing.
 		t.Fatal("no verified candidate rendered a hint")
 	}
 
-	envelope := decodeCommitContinuation(t, commitFeedback(verifiedAnswer{}, hint))
+	envelope := decodeCommitContinuation(t, commitFeedback(verifiedAnswer{Policy: PolicyResult{
+		Reasons: []string{"the missing presence claim"},
+	}}, hint, nil, Env{}))
 	if envelope.Commit.PreconditionHint != hint ||
-		!strings.HasPrefix(envelope.Commit.Instruction, "Read precondition_hint before answering. ") {
-		t.Fatalf("commit turn = %s, want the hint carried and read first", envelope.Commit.Instruction)
+		!strings.HasPrefix(envelope.Commit.Instruction, "Read precondition_hint before answering. ") ||
+		!strings.Contains(envelope.Commit.Instruction, "answer uncertain only with the missing fact named") {
+		t.Fatalf("commit turn = %s, want the hint carried ahead of the selected row", envelope.Commit.Instruction)
 	}
 }
 

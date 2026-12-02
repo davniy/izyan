@@ -45,6 +45,19 @@ const (
 	firstPartyShippedScopeRule = "- first_party — the import closure of the product's main packages (what ships); packages outside it (test, fuzz, tool trees) are not first-party and cannot carry a positive; negatives are measured over all_go."
 )
 
+// decisionTable is the four-row answer-shape table the system prompt gains
+// under the category rules. It is a separate constant so its size stays
+// measurable: the table may not exceed twelve lines.
+const decisionTable = `## Decision table
+Answer only a shape whose required claims are all verified:
+(1) vulnerable: a first-party govulncheck trace + the same-entry lexical half (first_party occurrence/symbol_present; symbol_live in module:<path> or vendor + a first-party import occurrence; transitive_import + its first-party occurrence; generated_code(D) + transitive_import(D) + first-party occurrence(D)) + an affected module_version of that same entry (stdlib: the measured toolchain).
+(2) code_not_present: every advisory entry closed by its own claims — module_version want=absent + every closure path absent over all_go, or the complete release-not-affected form (not_affected module_version + release_code_matches when vendored + first_party absence of every listed symbol or path).
+(3) code_not_reachable: symbol_not_live over all_go + symbol_absent over first_party, every present entry whose advisory symbol a dependency declares with no first-party call.
+(4) requires_configuration: precondition_not_used + a decisive symbol_present or occurrence of the vulnerable code in module:<path> or vendor, same entry.
+Rows (2) and (3) only when the required measurement is complete over the required closure, every advisory entry is covered by its own claims, no first-party govulncheck trace to the advisory and no first-party import chain into the advisory's package (a vendored or module dependency importing it counts), and no decisive claim is refuted or unverified; a missing path, symbol, source or entry means uncertain — name the missing fact.
+uncertain is for a missing fact the table cannot measure; name it.
+Every claim cites the observation that measured it; a claim without a citation is not an answer.`
+
 const systemPrompt = `You are a vulnerability triage analyst for a Go product. You receive one
 public advisory and one pinned source snapshot of a Go repository. Decide
 whether this product is exploitable, not affected, or needs human review, and
@@ -477,6 +490,8 @@ A refuted decisive claim turns the answer into UNKNOWN. An unverified decisive
 claim also turns the answer into UNKNOWN. A supporting claim that is refuted
 or unverified does not count and does not veto. Never force a category: report
 "uncertain" and list what a human should check.
+
+` + decisionTable + `
 
 ## Pitfalls
 - A generic symbol name (New, Get, Decode) cannot prove absence; use the

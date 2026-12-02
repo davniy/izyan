@@ -38,7 +38,11 @@ func e14VendoredRepo(t *testing.T) string {
 
 func e14VendoredEnv(t *testing.T) (Env, *Advisory) {
 	t.Helper()
-	repo := e14VendoredRepo(t)
+	return e14VendoredEnvFor(t, e14VendoredRepo(t))
+}
+
+func e14VendoredEnvFor(t *testing.T, repo string) (Env, *Advisory) {
+	t.Helper()
 	graph, err := LoadModuleGraph(repo)
 	if err != nil {
 		t.Fatalf("LoadModuleGraph: %v", err)
@@ -70,6 +74,15 @@ func e14Answer(category Category, env Env, adv *Advisory, claims []Claim) verifi
 func e14SynthesizedFor(policy PolicyResult, check CheckKind, subject string) (SynthesizedClaim, bool) {
 	for _, c := range policy.Synthesized {
 		if c.Check == check && c.Subject == subject {
+			return c, true
+		}
+	}
+	return SynthesizedClaim{}, false
+}
+
+func e14SynthesizedByID(policy PolicyResult, id string) (SynthesizedClaim, bool) {
+	for _, c := range policy.Synthesized {
+		if c.ID == id {
 			return c, true
 		}
 	}
@@ -153,6 +166,110 @@ func TestCompletionPassCompletesCodeNotReachable(t *testing.T) {
 	}
 	if len(answer.RuntimeObservations) == 0 {
 		t.Fatal("runtime observations were not published with the synthesized claims")
+	}
+}
+
+// E14.4 (a): the measured shape. A code_not_reachable answer whose decisive
+// symbol_not_live is VERIFIED and whose decisive symbol_absent is UNVERIFIED
+// for a missing citation is completed by the pass: the synthesized
+// symbol_absent stands in for the model's claim, which is recorded as
+// replaced.
+func TestCompletionPassReplacesUnverifiedDecisiveClaim(t *testing.T) {
+	env, adv := e14VendoredEnv(t)
+	answer := e14Answer(CategoryCodeNotReachable, env, adv, []Claim{
+		{ID: "c1", Role: RoleDecisive, Status: StatusVerified,
+			Check: CheckSymbolNotLive, Subject: "ServeAgent", Scope: ScopeAllGo},
+		{ID: "c2", Role: RoleDecisive, Status: StatusUnverified,
+			Check: CheckSymbolAbsent, Subject: "ServeAgent", Scope: ScopeFirstParty,
+			Reason: "no cited observation supports this check"},
+	})
+	if answer.Policy.Accepted {
+		t.Fatalf("the fixture answer was accepted before the pass: %+v", answer.Policy)
+	}
+	applyCompletionPass(context.Background(), env, adv, map[string]Observation{}, &answer)
+	if !answer.Policy.Accepted || answer.Policy.Closed != "completed" {
+		t.Fatalf("the completion pass did not accept: %s %+v", answer.Category, answer.Policy)
+	}
+	if answer.Category.Verdict() != VerdictNotAffected {
+		t.Fatalf("verdict = %s, want NOT_AFFECTED", answer.Category.Verdict())
+	}
+	if !basisContains(answer.Policy.Basis, "lexical:symbol_not_live+symbol_absence") {
+		t.Fatalf("basis = %v, want the lexical symbol form", answer.Policy.Basis)
+	}
+	absent, ok := e14SynthesizedFor(answer.Policy, CheckSymbolAbsent, "ServeAgent")
+	if !ok || absent.Status != StatusVerified || !absent.Used || !strings.HasPrefix(absent.ID, "rt-") {
+		t.Fatalf("synthesized symbol_absent = %+v (found=%t), want a used runtime fact", absent, ok)
+	}
+	replaced, ok := e14SynthesizedByID(answer.Policy, "c2")
+	if !ok || replaced.Status != StatusUnverified || replaced.Used {
+		t.Fatalf("replacement record = %+v (found=%t), want the dropped unverified claim", replaced, ok)
+	}
+	if replaced.Check != CheckSymbolAbsent || replaced.Subject != "ServeAgent" || replaced.Scope != ScopeFirstParty {
+		t.Fatalf("replacement record = %+v, want the model claim's check, subject and scope", replaced)
+	}
+	if replaced.Reason != "replaced by "+absent.ID {
+		t.Fatalf("replacement reason = %q, want the stand-in %s", replaced.Reason, absent.ID)
+	}
+	for _, c := range answer.Claims {
+		if c.ID == "c2" {
+			t.Fatalf("the replaced model claim stayed in the evidence: %+v", c)
+		}
+	}
+}
+
+// E14.4 (b): the synthesized stand-in is REFUTED (the symbol is declared in
+// first-party code), so the answer stays rejected and both the refuted
+// synthesis and the replaced model claim stay in the record.
+func TestCompletionPassRefutedReplacementStillRejects(t *testing.T) {
+	repo := e14VendoredRepo(t)
+	writeLeanTriageFile(t, repo, "runner.go", "package main\n\nfunc ServeAgent() {}\n")
+	env, adv := e14VendoredEnvFor(t, repo)
+	answer := e14Answer(CategoryCodeNotReachable, env, adv, []Claim{
+		{ID: "c1", Role: RoleDecisive, Status: StatusVerified,
+			Check: CheckSymbolNotLive, Subject: "ServeAgent", Scope: ScopeAllGo},
+		{ID: "c2", Role: RoleDecisive, Status: StatusUnverified,
+			Check: CheckSymbolAbsent, Subject: "ServeAgent", Scope: ScopeFirstParty,
+			Reason: "no cited observation supports this check"},
+	})
+	applyCompletionPass(context.Background(), env, adv, map[string]Observation{}, &answer)
+	if answer.Policy.Accepted || answer.Policy.Closed != "" {
+		t.Fatalf("a refuted stand-in was accepted: %+v", answer.Policy)
+	}
+	var refuted SynthesizedClaim
+	found := false
+	for _, c := range answer.Policy.Synthesized {
+		if c.Check == CheckSymbolAbsent && c.Subject == "ServeAgent" && c.Status == StatusRefuted {
+			refuted, found = c, true
+		}
+	}
+	if !found || strings.TrimSpace(refuted.Reason) == "" {
+		t.Fatalf("synthesized = %+v, want the refuted symbol_absent with its reason", answer.Policy.Synthesized)
+	}
+	replaced, ok := e14SynthesizedByID(answer.Policy, "c2")
+	if !ok || replaced.Status != StatusUnverified || replaced.Reason != "replaced by "+refuted.ID {
+		t.Fatalf("replacement record = %+v (found=%t), want the model claim replaced by %s", replaced, ok, refuted.ID)
+	}
+}
+
+// E14.4: a decisive UNVERIFIED claim of a check the pass does not synthesize
+// (a quote) still vetoes before any measurement.
+func TestCompletionPassNonSynthesizableClaimVetoes(t *testing.T) {
+	env, adv := e14VendoredEnv(t)
+	answer := e14Answer(CategoryCodeNotReachable, env, adv, []Claim{
+		{ID: "c1", Role: RoleDecisive, Status: StatusVerified,
+			Check: CheckSymbolNotLive, Subject: "ServeAgent", Scope: ScopeAllGo},
+		{ID: "q1", Role: RoleDecisive, Status: StatusUnverified,
+			Check: CheckQuote, Subject: "main.go", Reason: "no cited observation supports this check"},
+	})
+	applyCompletionPass(context.Background(), env, adv, map[string]Observation{}, &answer)
+	if answer.Policy.Accepted || answer.Policy.Closed != "" {
+		t.Fatalf("a non-synthesizable unverified claim was overridden: %+v", answer.Policy)
+	}
+	if len(answer.Policy.Synthesized) != 0 {
+		t.Fatalf("synthesized = %+v, want nothing measured past the veto", answer.Policy.Synthesized)
+	}
+	if gap := closureGapFor(answer.Policy, "completion"); !strings.Contains(gap, "non-tool-limit unverified decisive claim q1") {
+		t.Fatalf("closure gap = %q, want the unverified claim named", gap)
 	}
 }
 

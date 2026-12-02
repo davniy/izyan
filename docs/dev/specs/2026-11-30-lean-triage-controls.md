@@ -1250,6 +1250,121 @@ incomplete claim set where the runtime found nothing to complete (2); VEX:
 no ticket-stated Go release for a stdlib entry (3), refuted or unmeasured
 halves the runtime confirmed (2), abstention (2).
 
+## E16. One advisory entry earns the positive (statement, 2026-12-02)
+
+### E16.1 Measured
+
+A ticket with two advisory entries — `golang.org/x/net/http2` (installed
+inside the affected range) and `stdlib net/http` (the measured toolchain at
+the fixed release) — stays UNKNOWN with `vulnerable needs the module version
+and the reachability from one advisory entry; mixed: 0, 1`. The model cited a
+lexical route to the first entry (a transitive import through a first-party
+dependency) and a govulncheck trace to the second entry's function; the
+version fact for the first entry is verified affected. The positive is earned
+by the first entry alone; the trace to the second names an entry whose version
+is not affected and is not a contradiction. The human label is exploitable.
+
+### E16.2 Rule
+
+For `vulnerable`, entries are judged one by one. An entry earns the positive
+when it has both: (i) a reachability route **bound to it** — a govulncheck
+trace whose vulnerable function's package lies in the entry's package or
+import paths, or a lexical route (`symbol_occurrence`, `symbol_live+import`,
+`transitive_import`, `generated_code`) whose advisory-bound subject belongs to
+the entry; and (ii) a verified `module_version` affected for the entry's
+module, or the measured toolchain inside the stdlib entry's ranges. Any entry
+earning both closes `EXPLOITABLE`; the basis names that entry; routes to other
+entries are recorded under `policy.routes` and never contradict. A
+package-level govulncheck finding (`level=package`) binds no route for a
+positive. The "one owner" requirement stays for every negative: each entry
+closes only on its own complete form.
+
+### E16.3 Fixtures
+
+(a) two entries, lexical route + affected version on the first, trace to the
+second whose toolchain is at the fixed release ⇒ `EXPLOITABLE`, basis names
+entry 0, `policy.routes` lists the stdlib trace as `entry 1: version not
+affected`; (b) trace bound to an entry with an unverified version and a route
+to another entry without a version ⇒ `UNKNOWN`; (c) a package-level finding ⇒
+no route; (d) a negative with mixed entries ⇒ unchanged rejection.
+
+## E17. The answer shape (statement, 2026-12-02)
+
+### E17.1 Measured
+
+Nine undecided cases are the model's abstention or an incomplete claim set on
+tickets where the runtime had nothing to complete: `uncertain` with verified
+facts on the table; a positive without its version claim; a negative with one
+uncited half; a wrong category on a ticket whose govulncheck trace already
+settled the direction. Run-to-run, five negatives flipped between two runs of
+one binary. This is prompt hygiene, not a new form.
+
+### E17.2 Rule
+
+The system prompt gains a decision table under the category rules, ≤12 lines,
+stating the four measured shapes and the exact claim set each needs: a
+first-party govulncheck trace ⇒ `vulnerable` with `govulncheck_reachable` +
+`module_version` (the stdlib entry's version from the measured toolchain); an
+advisory module absent or every import path absent over `all_go` ⇒
+`code_not_present` with `module_version` + `absence`; the symbol declared in a
+dependency but without a first-party call ⇒ `code_not_reachable` with
+`symbol_not_live` over `all_go` + `symbol_absent`; an advisory sentence
+naming a precondition the product does not use ⇒ `requires_configuration`
+with `precondition_not_used`. Then one sentence: `uncertain` is for a missing
+fact the table cannot measure, and the answer must name it. Every claim cites
+the observation that measured it; a claim without a citation is not an
+answer. The commit-turn instruction repeats the table row that matches the
+runtime's own measurements (the unmeasured obligations, the govulncheck
+status, the verified facts) instead of the generic "restate your claims".
+
+### E17.3 Fixtures
+
+(a) the prompt contains the four rows and the `uncertain` sentence; (b) the
+commit turn with a verified `govulncheck_reachable` names the `vulnerable` row;
+(c) the commit turn with verified all-go absences names the `code_not_present`
+row; (d) no other prompt text changes.
+
+### E16.4 / E17.4 Review outcome (binding; reviewer, 2026-12-02)
+
+**E16.** The per-entry judgement replaces only the positive-side `consistent`
+block: for each distinct route entry, independently — the route is bound to
+that entry (a trace's package covered by the entry's package/import paths and
+the record owned by that entry; a transitive route bound to the entry owning
+the terminal advisory path; a multi-owned or unbound route binds nothing);
+its owner module, when present, matches the version owner; and that entry has
+a version classified **affected** (a measured stdlib toolchain inside the
+entry's ranges for a stdlib entry) — `VersionUnknown` never earns the
+positive. The first entry earning all three closes `EXPLOITABLE` with a basis
+naming it; `policy.routes` records every verified route's entry or entries,
+owner and pairing result (`entry 1: version not affected` for a trace to a
+fixed-release stdlib). The negative closures (`codeNotPresentClosures`,
+`codeNotReachableClosures`) are untouched.
+
+**E17.** The table rows must be shapes the policy accepts today, each with
+"same advisory entry" and the exact scopes: (1) a first-party govulncheck
+trace **plus** the lexical half (`symbol_occurrence`, `symbol_live+import`,
+`transitive_import` or `generated_code` for the same entry) and an affected
+`module_version` ⇒ `vulnerable`; (2) every advisory entry closed by its own
+complete form — `module_version want=absent` with every closure path absent
+over `all_go`, or the complete symbol-absence form ⇒ `code_not_present`; (3)
+an advisory-bound symbol declared in a dependency with no first-party call ⇒
+`code_not_reachable` with `symbol_not_live` over `all_go` + `symbol_absent`,
+every present entry; (4) `precondition_not_used` **plus** a decisive
+`symbol_present`/`occurrence` of the vulnerable code bound to the same entry ⇒
+`requires_configuration`. Every negative row carries: *use only when the
+required measurement is complete over the required closure, every advisory
+entry is covered by its own claims, and no decisive claim is refuted or
+unverified; missing paths, symbols, source, entries or coverage mean
+`uncertain` — name the missing fact.* A package-level govulncheck record is
+not a positive route; a tool-limit claim is unmeasured, not absence.
+
+**Commit-turn row selection is deterministic from runtime facts**, replacing
+the generic all-forms instruction: the first row whose complete form the
+verified claims already satisfy — in the order `code_not_present` >
+`code_not_reachable` > `requires_configuration` > `vulnerable` > `uncertain`
+— with the unmeasured-obligations prefix kept ahead of it. `evidenceRepairInstruction`
+is unchanged. The system-prompt addition stays ≤12 lines.
+
 ## Acceptance
 
 * `gofmt -l`, `go vet ./...`, `go test ./internal/triage/ ./cmd/izyan/` pass.

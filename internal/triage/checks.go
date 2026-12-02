@@ -1613,7 +1613,7 @@ func checkTransitiveImport(ctx context.Context, env Env, c *Claim, subject strin
 	if !ok {
 		return StatusUnverified, fmt.Sprintf("source of %s is unavailable", subject)
 	}
-	var direct map[string]string
+	var direct map[string][]string
 	walkSkipped := 0
 	var walkErr error
 	if graphErr == nil {
@@ -1624,28 +1624,59 @@ func checkTransitiveImport(ctx context.Context, env Env, c *Claim, subject strin
 		// result would not be complete.
 		walkErr = fmt.Errorf("module graph: %w", graphErr)
 	}
-	match, sourceSkipped, err := scanTransitiveImports(ctx, dir, display, exact, prefixes, direct, graph)
+	matches, sourceSkipped, err := scanTransitiveImports(ctx, dir, display, exact, prefixes, direct, graph)
 	if err != nil {
 		return StatusUnverified, err.Error()
 	}
-	if match.file != "" {
-		// The terminal import is the actual import path (a direct edge) or the
-		// advisory path the intermediate module imports (a two-hop edge). The
-		// wrapper subject and the intermediate module are not entry owners.
-		terminal := match.advisoryPath
-		if terminal == "" {
-			terminal = match.importPath
+	if len(matches) > 0 {
+		// Every verified edge names a terminal advisory path. The claim belongs
+		// to every entry owning one of them; a path only the model named is not
+		// in this set and binds nothing. The wrapper subject and an
+		// intermediate module are not entry owners.
+		ownersSet := map[int]bool{}
+		terminals := map[string]bool{}
+		reasons := make([]string, 0, len(matches))
+		for _, match := range matches {
+			terminal := match.advisoryPath
+			if terminal == "" {
+				terminal = match.importPath
+			}
+			terminals[terminal] = true
+			for _, entry := range advisoryEntriesForImportPath(env.Advisory, terminal) {
+				ownersSet[entry] = true
+			}
+			if match.advisoryPath != "" {
+				reasons = append(reasons, fmt.Sprintf("%s:%d imports %s, which imports %s",
+					match.file, match.line, match.importPath, match.advisoryPath))
+			} else {
+				reasons = append(reasons, fmt.Sprintf("%s:%d imports %s", match.file, match.line, match.importPath))
+			}
 		}
-		owners := advisoryEntriesForImportPath(env.Advisory, terminal)
+		owners := make([]int, 0, len(ownersSet))
+		for entry := range ownersSet {
+			owners = append(owners, entry)
+		}
+		sort.Ints(owners)
 		if !stampEntry(env, c, owners) {
 			return StatusUnverified, entryVerificationReason(env)
 		}
-		setClaimOwnerModule(env, c, c.Entry, terminal)
-		if match.advisoryPath != "" {
-			return StatusVerified, fmt.Sprintf("%s:%d imports %s, which imports %s",
-				match.file, match.line, match.importPath, match.advisoryPath)
+		c.OwnerModule = ""
+		if c.Entry != noAdvisoryEntry {
+			if p, found := advisoryEntryAt(env.Advisory, c.Entry); found {
+				ownersSeen := map[string]bool{}
+				for terminal := range terminals {
+					if owner := pathOwnerModule(env, p, terminal); owner != "" {
+						ownersSeen[owner] = true
+					}
+				}
+				if len(ownersSeen) == 1 {
+					for owner := range ownersSeen {
+						c.OwnerModule = owner
+					}
+				}
+			}
 		}
-		return StatusVerified, fmt.Sprintf("%s:%d imports %s", match.file, match.line, match.importPath)
+		return StatusVerified, strings.Join(reasons, "; ")
 	}
 	if walkErr != nil {
 		return StatusUnverified, walkErr.Error()
@@ -1925,11 +1956,12 @@ type transitiveImportMatch struct {
 
 // directAdvisoryImporters walks vendor/ once and returns every vendored module
 // that a non-test .go file shows importing an advisory import path or a child
-// of an advisory package. The value is the import path that made the module
-// direct. The advisory modules' own vendor directories are excluded: their
-// internal imports are not third-party reachability evidence.
-func directAdvisoryImporters(ctx context.Context, env Env, graph *ModuleGraph, exact map[string]bool, prefixes []string) (map[string]string, int, error) {
-	direct := map[string]string{}
+// of an advisory package, with every advisory path that made it direct. The
+// advisory modules' own vendor directories are excluded: their internal
+// imports are not third-party reachability evidence.
+func directAdvisoryImporters(ctx context.Context, env Env, graph *ModuleGraph, exact map[string]bool, prefixes []string) (map[string][]string, int, error) {
+	direct := map[string][]string{}
+	sets := map[string]map[string]bool{}
 	repo := strings.TrimSpace(env.Repo)
 	if repo == "" {
 		return direct, 0, nil
@@ -1986,16 +2018,18 @@ func directAdvisoryImporters(ctx context.Context, env Env, graph *ModuleGraph, e
 		if mod == "" || !vendored[mod] {
 			return nil
 		}
-		if _, found := direct[mod]; found {
-			return nil
-		}
-		importPath, ok := fileAdvisoryImportLine(path, exact, prefixes)
+		importPaths, ok := fileAdvisoryImportLines(path, exact, prefixes)
 		if !ok {
 			skipped++
 			return nil
 		}
-		if importPath != "" {
-			direct[mod] = importPath
+		if len(importPaths) > 0 {
+			if sets[mod] == nil {
+				sets[mod] = map[string]bool{}
+			}
+			for _, importPath := range importPaths {
+				sets[mod][importPath] = true
+			}
 		}
 		return nil
 	})
@@ -2005,61 +2039,70 @@ func directAdvisoryImporters(ctx context.Context, env Env, graph *ModuleGraph, e
 		}
 		return direct, skipped, fmt.Errorf("transitive import %s: %w", vendorRoot, walkErr)
 	}
+	for mod, set := range sets {
+		paths := make([]string, 0, len(set))
+		for path := range set {
+			paths = append(paths, path)
+		}
+		sort.Strings(paths)
+		direct[mod] = paths
+	}
 	return direct, skipped, nil
 }
 
-// fileAdvisoryImportLine scans one vendored file for a literal quoted advisory
-// import path. ok is false when the file cannot be read or scanned within the
-// search limits; such a file makes the direct set incomplete.
-func fileAdvisoryImportLine(path string, exact map[string]bool, prefixes []string) (importPath string, ok bool) {
+// fileAdvisoryImportLines scans one vendored file for every literal quoted
+// advisory import path, in source order. ok is false when the file cannot be
+// read or scanned within the search limits; such a file makes the direct set
+// incomplete.
+func fileAdvisoryImportLines(path string, exact map[string]bool, prefixes []string) (importPaths []string, ok bool) {
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > scanMaxFileBytes {
-		return "", false
+		return nil, false
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return "", false
+		return nil, false
 	}
 	defer f.Close()
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), scanMaxLineBytes)
 	for scanner.Scan() {
 		line := strings.TrimSuffix(scanner.Text(), "\r")
-		if p := quotedAdvisoryImport(line, exact, prefixes); p != "" {
-			return p, true
-		}
+		importPaths = append(importPaths, quotedAdvisoryImports(line, exact, prefixes)...)
 	}
 	if err := scanner.Err(); err != nil {
-		return "", false
+		return nil, false
 	}
-	return "", true
+	return importPaths, true
 }
 
-// quotedAdvisoryImport returns the first double-quoted advisory import path on
-// one line: the literal `"<import path>"` occurrence a search would measure.
-func quotedAdvisoryImport(line string, exact map[string]bool, prefixes []string) string {
+// quotedAdvisoryImports returns every double-quoted advisory import path on
+// one line: the literal `"<import path>"` occurrences a search would measure.
+func quotedAdvisoryImports(line string, exact map[string]bool, prefixes []string) []string {
+	var paths []string
 	for i := 0; i < len(line); i++ {
 		if line[i] != '"' {
 			continue
 		}
 		end := strings.IndexByte(line[i+1:], '"')
 		if end < 0 {
-			return ""
+			return paths
 		}
 		candidate := line[i+1 : i+1+end]
 		if matchesAdvisoryImport(candidate, exact, prefixes) {
-			return candidate
+			paths = append(paths, candidate)
 		}
 		i += end + 1
 	}
-	return ""
+	return paths
 }
 
-// scanTransitiveImports walks the dependency source for the first file that
-// imports an advisory package, directly or through a module in the direct set.
-// A direct edge wins over a two-hop edge so the reason names the shorter path.
-func scanTransitiveImports(ctx context.Context, root, display string, exact map[string]bool, prefixes []string, direct map[string]string, graph *ModuleGraph) (transitiveImportMatch, int, error) {
-	var match transitiveImportMatch
+// scanTransitiveImports walks the dependency source and records every import
+// edge that reaches an advisory package, directly or through a module in the
+// direct set. A direct edge names the shorter path; all verified edges are
+// kept so the claim binds every advisory entry one of them owns.
+func scanTransitiveImports(ctx context.Context, root, display string, exact map[string]bool, prefixes []string, direct map[string][]string, graph *ModuleGraph) ([]transitiveImportMatch, int, error) {
+	var matches []transitiveImportMatch
 	skipped := 0
 	seen := 0
 	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
@@ -2094,37 +2137,34 @@ func scanTransitiveImports(ctx context.Context, root, display string, exact map[
 		file := display + "/" + filepath.ToSlash(rel)
 		for _, edge := range edges {
 			if matchesAdvisoryImport(edge.path, exact, prefixes) {
-				match = transitiveImportMatch{file: file, line: edge.line, importPath: edge.path}
-				return fs.SkipAll
+				matches = append(matches, transitiveImportMatch{file: file, line: edge.line, importPath: edge.path})
+				continue
 			}
-		}
-		if match.file != "" || len(direct) == 0 || graph == nil {
-			return nil
-		}
-		for _, edge := range edges {
+			if len(direct) == 0 || graph == nil {
+				continue
+			}
 			mod := longestGraphModule(graph, edge.path)
 			if mod == "" {
 				continue
 			}
-			if advisoryPath := direct[mod]; advisoryPath != "" {
-				match = transitiveImportMatch{
+			for _, advisoryPath := range direct[mod] {
+				matches = append(matches, transitiveImportMatch{
 					file:         file,
 					line:         edge.line,
 					importPath:   edge.path,
 					advisoryPath: advisoryPath,
-				}
-				break
+				})
 			}
 		}
 		return nil
 	})
 	if walkErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return transitiveImportMatch{}, 0, ctxErr
+			return nil, 0, ctxErr
 		}
-		return transitiveImportMatch{}, 0, fmt.Errorf("transitive import %s: %w", root, walkErr)
+		return nil, 0, fmt.Errorf("transitive import %s: %w", root, walkErr)
 	}
-	return match, skipped, nil
+	return matches, skipped, nil
 }
 
 // importEdge is one import path and the line that declares it.

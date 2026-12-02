@@ -729,6 +729,12 @@ type PolicyResult struct {
 	// "govulncheck_reachable", "lexical:symbol_live+import",
 	// "govulncheck_unreachable"), so a reader sees what carried the verdict.
 	Basis []string `json:"basis,omitempty"`
+	// Routes records every verified reachability route the positive policy
+	// paired with an advisory entry: the entry or entries the verifier
+	// measured, its owner module and the pairing result. A non-winning route
+	// stays listed as a diagnostic and never contradicts an entry that earns
+	// the positive.
+	Routes []RouteNote `json:"routes,omitempty"`
 	// Obligations names, for a rejected negative answer, the present entries
 	// whose advisory obligations the answer left unmeasured. The continuation
 	// turn turns them into measurement instructions; an accepted answer and
@@ -758,6 +764,20 @@ type PolicyResult struct {
 	// accepted basis used it. A refuted or unverifiable attempt stays listed
 	// with its reason even though it carries no form.
 	Synthesized []SynthesizedClaim `json:"synthesized,omitempty"`
+}
+
+// RouteNote is one verified reachability route's measured entry ownership and
+// its pairing with the entry's version fact. Result is "earned" when the route
+// carries the positive with an affected version, "version not affected",
+// "version unknown" or "owner mismatch" when the pairing fails on that fact,
+// and "unbound" when the route names no single advisory entry or has no
+// verified version to pair with.
+type RouteNote struct {
+	Check   CheckKind `json:"check"`
+	Subject string    `json:"subject"`
+	Entries []int     `json:"entries,omitempty"`
+	Owner   string    `json:"owner,omitempty"`
+	Result  string    `json:"result"`
 }
 
 // SynthesizedClaim is one runtime claim the completion pass measured. Used is

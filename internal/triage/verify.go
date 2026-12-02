@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -147,13 +148,14 @@ func entryBoundCheck(check CheckKind) bool {
 
 // bindTransitiveUseEntries resolves the wrapper-use half of the transitive
 // form after every explicit and synthesized transitive edge is available: a
-// first-party occurrence of dependency D inherits the entry of a verified
-// transitive_import of that exact D. Conflicting edges leave the occurrence
-// unbound rather than choosing one.
+// first-party occurrence of dependency D inherits every entry a verified
+// transitive_import of that exact D measured. A transitive claim may import
+// paths owned by several entries, so the occurrence is bound to all of them.
+// Conflicting edges leave the occurrence unbound rather than choosing one.
 func bindTransitiveUseEntries(claims []Claim) {
 	type edgeOwner struct {
-		entry int
-		owner string
+		entries []int
+		owner   string
 	}
 	edges := map[string]edgeOwner{}
 	conflict := map[string]bool{}
@@ -165,8 +167,13 @@ func bindTransitiveUseEntries(claims []Claim) {
 		if subject == "" {
 			continue
 		}
-		next := edgeOwner{entry: c.Entry, owner: strings.TrimSpace(c.OwnerModule)}
-		if existing, ok := edges[subject]; ok && (existing.entry != next.entry || existing.owner != next.owner) {
+		entries := append([]int(nil), claimEntryOwners(c)...)
+		slices.Sort(entries)
+		if len(entries) == 0 {
+			continue
+		}
+		next := edgeOwner{entries: entries, owner: strings.TrimSpace(c.OwnerModule)}
+		if existing, ok := edges[subject]; ok && (!slices.Equal(existing.entries, next.entries) || existing.owner != next.owner) {
 			conflict[subject] = true
 			continue
 		}
@@ -179,18 +186,30 @@ func bindTransitiveUseEntries(claims []Claim) {
 		}
 		subject := strings.TrimSpace(c.Subject)
 		edge, ok := edges[subject]
-		if !ok || conflict[subject] || edge.entry < 0 {
+		if !ok || conflict[subject] {
 			continue
 		}
 		if c.Entry == noAdvisoryEntry {
-			c.Entry = edge.entry
+			if len(edge.entries) == 1 {
+				c.Entry = edge.entries[0]
+			} else {
+				c.entryOwners = append(c.entryOwners[:0], edge.entries...)
+			}
 			c.OwnerModule = edge.owner
 			continue
 		}
-		if c.Entry != edge.entry {
+		if !containsEntry(edge.entries, c.Entry) {
 			// A wrapper edge for the same subject must not overwrite a
 			// different measured owner: keep the conflict visible.
 			c.Entry = noAdvisoryEntry
+			continue
+		}
+		if len(edge.entries) > 1 {
+			// The dependency's source imports paths owned by every one of
+			// these entries; the use inherits that full binding.
+			c.Entry = noAdvisoryEntry
+			c.entryOwners = append(c.entryOwners[:0], edge.entries...)
+			c.OwnerModule = edge.owner
 			continue
 		}
 		if owner := strings.TrimSpace(c.OwnerModule); owner == "" {

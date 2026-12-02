@@ -605,42 +605,53 @@ func decideWithGoVersionSource(category Category, claims []Claim, adv *Advisory,
 				"the installed release of %s is outside the advisory's affected ranges",
 				strings.Join(sortedClaimSubjects(outsideModules), ", ")))
 		}
-		// The version and every reachability claim offered as evidence must
-		// name one advisory entry. The check runs after the form predicates so
-		// a second, differently bound route cannot hide behind the first
-		// complete one. Every entry a reachability claim named is a required
-		// party to the positive: a route the verifier narrowed to several
-		// present entries (an ambiguous symbol or import path) needs an
-		// eligible version for each of them, not one arbitrary pick.
-		if entrySensitive && evidenceOK && moduleVersionRequired && verifiedModule(modulePresent) {
-			routeEntries := map[int]bool{}
-			routeOwners := map[string]bool{}
-			routeClaims := 0
+		// One advisory entry earns the positive by itself (E16): a verified
+		// reachability route bound to that entry, the route's measured owner
+		// matching the version owner when it names one, and an affected
+		// version of that same entry. A route naming no entry binds nothing; a
+		// route naming several entries binds each of them only when it is a
+		// transitive edge (or its first-party use) that measured a distinct
+		// advisory path for every owner. A non-winning route stays a
+		// policy.routes diagnostic and never contradicts an entry that earns
+		// the positive. VersionUnknown never earns the positive. The negative
+		// closures are untouched.
+		var (
+			routeEntries   = map[int]bool{}
+			routeOwners    = map[string]bool{}
+			versionEntries = map[int]bool{}
+			eligibleOwners = map[int]map[string]bool{}
+			unboundVersion bool
+			versionFacts   = map[int]*positiveRouteVersionFacts{}
+			routeBindsEach []bool
+		)
+		if entrySensitive {
 			for _, c := range claims {
 				if !isReachabilityClaim(c) {
 					continue
 				}
-				routeClaims++
 				owners := claimEntryOwners(c)
-				if len(owners) == 0 {
-					// The reachability measurement names no entry. It cannot
-					// be paired on its own, but when every route is like this
-					// the single eligible present entry below is the answer.
+				note := RouteNote{
+					Check:   c.Check,
+					Subject: strings.TrimSpace(c.Subject),
+					Owner:   strings.TrimSpace(c.OwnerModule),
+				}
+				bindsEach := c.Check == CheckTransitiveImport ||
+					(c.Check == CheckOccurrence && transitiveSubjects[strings.TrimSpace(c.Subject)])
+				if len(owners) > 0 {
+					note.Entries = append([]int(nil), owners...)
+					sort.Ints(note.Entries)
+					for _, entry := range owners {
+						routeEntries[entry] = true
+					}
+					if note.Owner != "" {
+						routeOwners[note.Owner] = true
+					}
+				} else {
 					routeEntries[noAdvisoryEntry] = true
-					continue
 				}
-				for _, entry := range owners {
-					routeEntries[entry] = true
-				}
-				// An empty owner module means the route itself spans several
-				// entries; each entry's version then carries its own owner.
-				if owner := strings.TrimSpace(c.OwnerModule); owner != "" {
-					routeOwners[owner] = true
-				}
+				res.Routes = append(res.Routes, note)
+				routeBindsEach = append(routeBindsEach, bindsEach)
 			}
-			versionEntries := map[int]bool{}
-			eligibleOwners := map[int]map[string]bool{}
-			unboundVersion := false
 			for _, c := range claims {
 				if c.Status != StatusVerified || c.Check != CheckModuleVersion || !modulePresent(c) ||
 					!moduleClaimBound(c) {
@@ -654,61 +665,60 @@ func decideWithGoVersionSource(category Category, claims []Claim, adv *Advisory,
 				for _, entry := range owners {
 					versionEntries[entry] = true
 				}
+				// A replacement with another module means the selected
+				// version is not the installed code; a replace of the module
+				// with itself is a pin.
+				if strings.TrimSpace(c.ReplacedBy) != "" && !replacementKeepsModule(c) {
+					continue
+				}
 				// A not_affected release of the reaching entry cannot carry a
 				// positive by itself, an unrelated affected entry must not
 				// rescue it, and the version must be the same measured owner
-				// (module or stdlib) as the route. A replacement with another
-				// module means the selected version is not the installed code;
-				// a replace of the module with itself is a pin.
-				if (c.VersionStatus == VersionAffected || c.VersionStatus == VersionUnknown) &&
-					(strings.TrimSpace(c.ReplacedBy) == "" || replacementKeepsModule(c)) {
-					for _, entry := range owners {
-						if eligibleOwners[entry] == nil {
-							eligibleOwners[entry] = map[string]bool{}
-						}
-						eligibleOwners[entry][strings.TrimSpace(c.OwnerModule)] = true
+				// (module or stdlib) as the route. Only an affected
+				// classification earns the positive.
+				owner := strings.TrimSpace(c.OwnerModule)
+				for _, entry := range owners {
+					if versionFacts[entry] == nil {
+						versionFacts[entry] = &positiveRouteVersionFacts{}
 					}
+					versionFacts[entry].add(owner, c.VersionStatus)
+					if c.VersionStatus != VersionAffected {
+						continue
+					}
+					if eligibleOwners[entry] == nil {
+						eligibleOwners[entry] = map[string]bool{}
+					}
+					eligibleOwners[entry][owner] = true
 				}
 			}
-			consistent := len(routeEntries) > 0 && !routeEntries[noAdvisoryEntry] && len(routeOwners) <= 1
-			if consistent {
-				routeOwner := ""
-				for owner := range routeOwners {
-					routeOwner = owner
+			for i := range res.Routes {
+				res.Routes[i].Result = positiveRouteResult(res.Routes[i], eligibleOwners, versionFacts, routeBindsEach[i])
+			}
+		}
+		if entrySensitive && evidenceOK && moduleVersionRequired && verifiedModule(modulePresent) {
+			earned := noAdvisoryEntry
+			entries := make([]int, 0, len(routeEntries))
+			for entry := range routeEntries {
+				if entry != noAdvisoryEntry {
+					entries = append(entries, entry)
 				}
-				for entry := range routeEntries {
-					// With no measured route owner every route entry still
-					// needs a version of its own; with one, that exact owner
-					// must be the measured release.
-					if routeOwner == "" {
-						if len(eligibleOwners[entry]) == 0 {
-							consistent = false
-							break
-						}
-					} else if !eligibleOwners[entry][routeOwner] {
-						consistent = false
+			}
+			sort.Ints(entries)
+			for _, entry := range entries {
+				for i, route := range res.Routes {
+					if positiveRouteEarnsEntry(route, entry, eligibleOwners, versionFacts, routeBindsEach[i]) {
+						earned = entry
 						break
 					}
 				}
-			}
-			if !consistent && routeClaims > 0 && routeEntries[noAdvisoryEntry] {
-				// Some route names no entry. It pairs with the one present
-				// entry whose version is eligible when every route that does
-				// name an entry names that entry under an eligible owner; two
-				// eligible present entries stay ambiguous and keep the
-				// rejection.
-				eligiblePresent, single := 0, noAdvisoryEntry
-				for entry := range eligibleOwners {
-					if entryPresentInProduct(adv, graph, entry) {
-						eligiblePresent++
-						single = entry
-					}
-				}
-				if eligiblePresent == 1 && routesNameEntry(claims, single, eligibleOwners[single], isReachabilityClaim) {
-					consistent = true
+				if earned != noAdvisoryEntry {
+					break
 				}
 			}
-			if !consistent && (len(routeEntries) > 0 || len(versionEntries) > 0) {
+			if earned != noAdvisoryEntry {
+				basis = append(basis, fmt.Sprintf("module_version:affected entry %d", earned))
+			}
+			if earned == noAdvisoryEntry && (len(routeEntries) > 0 || len(versionEntries) > 0) {
 				mixed := map[int]bool{}
 				for entry := range routeEntries {
 					mixed[entry] = true
@@ -2690,28 +2700,6 @@ func presentEntryCount(adv *Advisory, graph *ModuleGraph) int {
 	return n
 }
 
-// routesNameEntry reports whether every reachability claim that names an
-// entry names exactly that one, under an owner whose version is eligible when
-// the claim measured an owner.
-func routesNameEntry(claims []Claim, entry int, eligible map[string]bool, isRoute func(Claim) bool) bool {
-	for _, c := range claims {
-		if !isRoute(c) {
-			continue
-		}
-		owners := claimEntryOwners(c)
-		if len(owners) == 0 {
-			continue
-		}
-		if len(owners) != 1 || owners[0] != entry {
-			return false
-		}
-		if owner := strings.TrimSpace(c.OwnerModule); owner != "" && !eligible[owner] {
-			return false
-		}
-	}
-	return true
-}
-
 // isEntryImportablePath reports whether subject is one of the entry's
 // importable package or import paths.
 func isEntryImportablePath(subject string, adv *Advisory, entry int) bool {
@@ -2954,6 +2942,130 @@ func addEntryFormsBasis(basis *[]string, forms map[int]entryForm, add func(strin
 		}
 		add(name, true, decisive[name], suffix)
 	}
+}
+
+// Positive route pairing results. They name why one verified reachability
+// route did or did not earn its advisory entry's positive; a non-winning route
+// is a diagnostic, never a contradiction.
+const (
+	routeResultEarned             = "earned"
+	routeResultVersionNotAffected = "version not affected"
+	routeResultVersionUnknown     = "version unknown"
+	routeResultOwnerMismatch      = "owner mismatch"
+	routeResultUnbound            = "unbound"
+)
+
+// positiveRouteVersionFacts records one advisory entry's verified
+// module_version classifications by measured owner module (or stdlib). It is
+// the diagnostic side of eligibleOwners: an affected owner earns, while a
+// not_affected or unknown owner only explains why the route did not.
+type positiveRouteVersionFacts struct {
+	affected    map[string]bool
+	notAffected map[string]bool
+	unknown     map[string]bool
+}
+
+func (f *positiveRouteVersionFacts) add(owner string, status VersionStatus) {
+	set := func(m map[string]bool) map[string]bool {
+		if m == nil {
+			m = map[string]bool{}
+		}
+		m[owner] = true
+		return m
+	}
+	switch status {
+	case VersionAffected:
+		f.affected = set(f.affected)
+	case VersionNotAffected:
+		f.notAffected = set(f.notAffected)
+	case VersionUnknown:
+		f.unknown = set(f.unknown)
+	}
+}
+
+// any reports whether the entry has any verified version fact to pair with.
+func (f *positiveRouteVersionFacts) any() bool {
+	return f != nil && (len(f.affected) > 0 || len(f.notAffected) > 0 || len(f.unknown) > 0)
+}
+
+// positiveRouteResult classifies one verified reachability route against the
+// entries it binds. A route that names no entry binds nothing. A route naming
+// several entries binds each of them only for a transitive edge (or its
+// first-party use) whose distinct measured paths owned them; an ambiguous
+// occurrence still binds nothing. A route owner, when present, must match the
+// version owner; a route with no measured owner pairs by entry alone.
+func positiveRouteResult(route RouteNote, eligible map[int]map[string]bool, facts map[int]*positiveRouteVersionFacts, bindsEach bool) string {
+	if len(route.Entries) == 0 {
+		return routeResultUnbound
+	}
+	if len(route.Entries) == 1 {
+		return positiveRouteEntryResult(route.Entries[0], route.Owner, eligible, facts)
+	}
+	if !bindsEach {
+		return routeResultUnbound
+	}
+	first := ""
+	for _, entry := range route.Entries {
+		result := positiveRouteEntryResult(entry, route.Owner, eligible, facts)
+		if result == routeResultEarned {
+			return routeResultEarned
+		}
+		if first == "" {
+			first = result
+		}
+	}
+	if first == "" {
+		return routeResultUnbound
+	}
+	return first
+}
+
+// positiveRouteEntryResult is one entry's pairing with a route. The route's
+// owner, when present, must be an affected version owner of that entry.
+func positiveRouteEntryResult(entry int, owner string, eligible map[int]map[string]bool, facts map[int]*positiveRouteVersionFacts) string {
+	entryFacts := facts[entry]
+	if owner != "" {
+		if eligible[entry][owner] {
+			return routeResultEarned
+		}
+		if entryFacts != nil {
+			if entryFacts.notAffected[owner] {
+				return routeResultVersionNotAffected
+			}
+			if entryFacts.unknown[owner] {
+				return routeResultVersionUnknown
+			}
+			if entryFacts.any() {
+				return routeResultOwnerMismatch
+			}
+		}
+		return routeResultUnbound
+	}
+	if len(eligible[entry]) > 0 {
+		return routeResultEarned
+	}
+	if entryFacts != nil {
+		if len(entryFacts.notAffected) > 0 {
+			return routeResultVersionNotAffected
+		}
+		if len(entryFacts.unknown) > 0 {
+			return routeResultVersionUnknown
+		}
+	}
+	return routeResultUnbound
+}
+
+// positiveRouteEarnsEntry reports whether one verified route carries the
+// positive for the named entry. A multi-entry route is eligible only when its
+// measurement bound that entry individually.
+func positiveRouteEarnsEntry(route RouteNote, entry int, eligible map[int]map[string]bool, facts map[int]*positiveRouteVersionFacts, bindsEach bool) bool {
+	if !containsEntry(route.Entries, entry) {
+		return false
+	}
+	if len(route.Entries) > 1 && !bindsEach {
+		return false
+	}
+	return positiveRouteEntryResult(entry, route.Owner, eligible, facts) == routeResultEarned
 }
 
 // joinEntryIndices renders distinct entry indices in ascending order for a

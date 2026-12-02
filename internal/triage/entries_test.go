@@ -342,15 +342,18 @@ func TestAdvisoryEntryPolicy(t *testing.T) {
 	if got := decide(CategoryVulnerable, []Claim{version1, route1}, adv, nil); !got.Accepted {
 		t.Fatalf("same-entry vulnerable form rejected: %+v", got)
 	}
+	// E16.4: entry 1 earns the positive on its own. Entry 0's route pairs
+	// with a not_affected stdlib version and stays a non-winning diagnostic;
+	// it no longer contradicts the entry that earns.
 	mixed := []Claim{version0, route0, use0, version1, route1}
 	got := decide(CategoryVulnerable, mixed, adv, nil)
-	if got.Accepted {
-		t.Fatalf("mixed-entry vulnerable form accepted: %+v", got)
+	if !got.Accepted {
+		t.Fatalf("an earning entry did not carry the positive: %+v", got)
+	}
+	if !basisContains(got.Basis, "module_version:affected entry 1") {
+		t.Fatalf("basis = %v, want the entry-naming version fact", got.Basis)
 	}
 	wantMixed := "vulnerable needs the module version and the reachability from one advisory entry; mixed: 0, 1"
-	if !strings.Contains(strings.Join(got.Reasons, " "), wantMixed) {
-		t.Fatalf("reasons = %v, want %q", got.Reasons, wantMixed)
-	}
 	// A second differently bound route is not hidden by choosing the first
 	// complete form.
 	got = decide(CategoryVulnerable, []Claim{version0, route0, use0, route1}, adv, nil)
@@ -474,11 +477,11 @@ func TestCodeNotReachableMergedSamePackageEntry(t *testing.T) {
 	}
 }
 
-// TestVulnerableUnattributedRoutePairsWithSingleEligibleEntry pins the pairing
-// fallback: when every reachability claim names no entry, the one present
-// entry with a verified affected/unknown module version carries the positive.
-// Two eligible entries keep the mixed-entry rejection.
-func TestVulnerableUnattributedRoutePairsWithSingleEligibleEntry(t *testing.T) {
+// TestVulnerableUnattributedRouteBindsNothing pins E16.4: a reachability
+// claim that names no advisory entry binds nothing, so an affected version of
+// the only present entry cannot carry it. Two eligible entries keep the
+// mixed-entry rejection as well.
+func TestVulnerableUnattributedRouteBindsNothing(t *testing.T) {
 	adv := &Advisory{ID: "CVE-2024-7004", Affected: []AffectedPackage{
 		{Ecosystem: "Go", Package: "example.com/one",
 			Intervals: []VersionInterval{{Introduced: "0", Fixed: "1.2.0"}},
@@ -507,8 +510,16 @@ func TestVulnerableUnattributedRoutePairsWithSingleEligibleEntry(t *testing.T) {
 
 	claims := append(route(), version("v0", "example.com/one", 0))
 	got := decide(CategoryVulnerable, claims, adv, nil)
-	if !got.Accepted {
-		t.Fatalf("an unattributed route was not paired with its one eligible entry: %+v", got)
+	if got.Accepted {
+		t.Fatalf("an unattributed route carried the positive: %+v", got)
+	}
+	if want := "mixed: -1, 0"; !strings.Contains(strings.Join(got.Reasons, " "), want) {
+		t.Fatalf("reasons = %v, want %q", got.Reasons, want)
+	}
+	for _, note := range got.Routes {
+		if note.Result != "unbound" {
+			t.Fatalf("unattributed route = %+v, want an unbound diagnostic", note)
+		}
 	}
 
 	claims = append(route(), version("v0", "example.com/one", 0), version("v1", "example.com/two", 1))
@@ -1285,10 +1296,10 @@ func TestEntryPresentInProduct(t *testing.T) {
 	}
 }
 
-// TestAdvisoryEntryPresentOwnership pins the present-entry rule: two advisory
-// entries describe one code base, the product contains it once, and a route
-// whose subject both entries name is a fact about the present entry. The
-// ambiguous claim must not make the reachability evidence unusable.
+// TestAdvisoryEntryPresentOwnership pins E16.4's ownership rule on the
+// positive side: two present entries name the same symbol, so the route is
+// multi-owned and binds neither entry. The shared fact still closes both
+// entries on the negative side (TestAdvisoryEntryAmbiguousClosesEveryOwner).
 func TestAdvisoryEntryPresentOwnership(t *testing.T) {
 	repo := t.TempDir()
 	writeLeanTriageFile(t, repo, "go.mod", `module example.com/product
@@ -1342,11 +1353,11 @@ func Use() {
 	}
 	version.Status = StatusVerified
 	got := decide(CategoryVulnerable, []Claim{route, version}, adv, graph)
-	if !got.Accepted {
-		t.Fatalf("a route both present entries name was rejected: %+v", got)
+	if got.Accepted {
+		t.Fatalf("a multi-owned route carried the positive: %+v", got)
 	}
-	if !basisContains(got.Basis, "lexical:symbol_occurrence") {
-		t.Fatalf("basis = %v, want lexical:symbol_occurrence", got.Basis)
+	if len(got.Routes) != 1 || len(got.Routes[0].Entries) != 2 || got.Routes[0].Result != "unbound" {
+		t.Fatalf("routes = %+v, want one unbound route naming both entries", got.Routes)
 	}
 }
 

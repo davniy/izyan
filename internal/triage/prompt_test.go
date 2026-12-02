@@ -555,18 +555,65 @@ func TestPromptGateRule(t *testing.T) {
 	if !strings.Contains(flat, "compiler_protected, runtime_protected, perimeter_protected, mitigating_control_protected: a verified quote of the control") {
 		t.Fatal("protected categories lost their own generic quote rule")
 	}
+}
 
-	commit := strings.Join(strings.Fields(commitInstruction), " ")
+// TestPromptDecisionTable is E17.3(a): the prompt carries the four policy
+// shapes with their exact scopes, the negative-row condition, the uncertain
+// sentence and the citation sentence; the table stays within twelve lines.
+func TestPromptDecisionTable(t *testing.T) {
+	prompt := BuildSystemPrompt()
+	flat := strings.Join(strings.Fields(prompt), " ")
 	for _, want := range []string{
-		"a verified quote of the blocking condition or control from a first-party file",
-		"an occurrence or symbol_present of advisory code",
+		"## Decision table",
+		"(1) vulnerable: a first-party govulncheck trace + the same-entry lexical half",
+		"first_party occurrence/symbol_present",
+		"symbol_live in module:<path> or vendor + a first-party import occurrence",
+		"transitive_import + its first-party occurrence",
+		"generated_code(D) + transitive_import(D) + first-party occurrence(D)",
+		"an affected module_version of that same entry (stdlib: the measured toolchain)",
+		"(2) code_not_present: every advisory entry closed by its own claims",
+		"module_version want=absent + every closure path absent over all_go",
+		"release_code_matches when vendored",
+		"first_party absence of every listed symbol or path",
+		"(3) code_not_reachable: symbol_not_live over all_go + symbol_absent over first_party",
+		"every present entry whose advisory symbol a dependency declares with no first-party call",
+		"(4) requires_configuration: precondition_not_used + a decisive symbol_present or occurrence of the vulnerable code in module:<path> or vendor, same entry",
+		"Rows (2) and (3) only when the required measurement is complete over the required closure",
+		"every advisory entry is covered by its own claims",
+		"no first-party govulncheck trace to the advisory and no first-party import chain into the advisory's package (a vendored or module dependency importing it counts)",
+		"no decisive claim is refuted or unverified",
+		"a missing path, symbol, source or entry means uncertain — name the missing fact",
+		"uncertain is for a missing fact the table cannot measure; name it",
+		"Every claim cites the observation that measured it; a claim without a citation is not an answer",
 	} {
-		if !strings.Contains(commit, want) {
-			t.Fatalf("commit instruction lacks %q", want)
+		if !strings.Contains(flat, want) {
+			t.Fatalf("system prompt lacks %q", want)
 		}
 	}
-	if strings.Contains(commit, "prerequisite token") || strings.Contains(commit, "opt-in gate quote") {
-		t.Fatal("commit instruction still describes the removed gate requirement")
+	// The table sits under the category rules, before the pitfalls.
+	table := strings.Index(prompt, "## Decision table")
+	if table < 0 || table < strings.Index(prompt, "## Categories and what they need") ||
+		table > strings.Index(prompt, "## Pitfalls") {
+		t.Fatal("the decision table is not under the category rules")
+	}
+	// E17.3(d): the insertion changes no other prompt text.
+	for _, want := range []string{
+		"## Categories and what they need",
+		"## Pitfalls",
+		"Never force a category: report",
+		"first_party = non-test .go outside vendor/ and testdata/",
+		"- code_not_present: ANY ONE of four forms",
+		"- code_not_reachable: ANY ONE of four forms",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Fatalf("an existing prompt rule changed or vanished: %q", want)
+		}
+	}
+	if lines := len(strings.Split(decisionTable, "\n")); lines > 12 {
+		t.Fatalf("decision table = %d lines, want <= 12", lines)
+	}
+	if strings.Count(prompt, decisionTable) != 1 {
+		t.Fatal("the decision table is not embedded exactly once")
 	}
 }
 
@@ -586,6 +633,7 @@ func TestPromptGeneratedCode(t *testing.T) {
 		"Before answering vulnerable, also look in the Reaching sites reads for a control the product applies at that site",
 		"a TLS configuration, a sanitizer, an input size limit, an explicit validation",
 		"quote it with the matching *_protected category when one is present",
+		"generated_code(D) + transitive_import(D) + first-party occurrence(D)",
 	} {
 		if !strings.Contains(flat, want) {
 			t.Fatalf("system prompt lacks %q", want)
@@ -602,16 +650,6 @@ func TestPromptGeneratedCode(t *testing.T) {
 	} {
 		if !strings.Contains(strings.ToLower(user), strings.ToLower(want)) {
 			t.Fatalf("user prompt lacks %q", want)
-		}
-	}
-	commit := strings.Join(strings.Fields(commitInstruction), " ")
-	for _, want := range []string{
-		"generated_code(D) with transitive_import(D)",
-		"a first-party occurrence of D",
-		"an affected module_version of the module that owns the generator package",
-	} {
-		if !strings.Contains(commit, want) {
-			t.Fatalf("commit instruction lacks %q", want)
 		}
 	}
 }

@@ -61,31 +61,10 @@ type evidenceFeedbackEnvelope struct {
 	Instruction      string `json:"instruction"`
 }
 
-// commitInstruction asks for a decisive answer when the model's summary states
-// a conclusion but its claims do not carry it. It names the accepted forms
-// once, briefly, so the model can restate what it already measured.
-const commitInstruction = "Your summary states a conclusion but no decisive claim. " +
-	"If your measurements support one category, answer with that category and the claims in the forms the policy accepts; the runtime counts every verified claim, whatever its role. " +
-	"vulnerable — module_version of a present advisory module plus a first-party occurrence of an advisory symbol or import path " +
-	"(or symbol_live with the first-party import, or transitive_import with the first-party use, or generated_code(D) with transitive_import(D), " +
-	"a first-party occurrence of D, and an affected module_version of the module that owns the generator package); " +
-	"code_not_present — absence of an advisory import or package path over all_go/vendor/repo plus module_version want=absent " +
-	"or symbol_absent over that scope, or the complete release-not-affected form; " +
-	"code_not_reachable — on a vendored snapshot, absence of every advisory import path over all_go, or an importable advisory import path in first_party/all_go plus symbol_absent in first_party; " +
-	"vulnerable also — a verified govulncheck_reachable finding corroborating those lexical forms; code_not_reachable also — a verified govulncheck_unreachable finding " +
-	"(cite the govulncheck observation); " +
-	"requires_configuration / requires_dependency / requires_environment — a verified quote of the blocking condition or control from a first-party file " +
-	"plus an occurrence or symbol_present of advisory code (or a transitive_import with its first-party occurrence). " +
-	"requires_configuration also — precondition_not_used: the advisory sentence naming the callable token as the quote, the exact token as the subject, " +
-	"plus a symbol_present or occurrence of the vulnerable code in module:<path> or vendor. " +
-	"A refuted or unverified decisive claim vetoes the answer. " +
-	"Every vulnerable form must pair the module_version and the reachability of one advisory entry; code_not_present and code_not_reachable must close every advisory Go entry by its own claims. " +
-	"For a stdlib entry use subject stdlib and the toolchain observation; a go directive alone supports want not_affected only when it is at or above every fixed release. " +
-	"Otherwise keep uncertain. Reply with the complete final answer."
-
-// commitObligationInstruction precedes commitInstruction when the policy
-// listed unmeasured obligations: the model must measure the named paths and
-// symbols before committing, not restate the same incomplete negative.
+// commitObligationInstruction precedes the selected decision-table row when
+// the policy listed unmeasured obligations: the model must measure the named
+// paths and symbols before committing, not restate the same incomplete
+// negative.
 const commitObligationInstruction = "The runtime lists what your claims left unmeasured. " +
 	"Measure each listed path (absence of the path over all_go) or its symbols " +
 	"(symbol_absent in first_party, symbol_not_live in all_go) with the tools, " +
@@ -1452,14 +1431,91 @@ func applyFixedCodeClosure(ctx context.Context, env Env, adv *Advisory, obs map[
 	answer.Summary = "[runtime] closed on verified facts: every present advisory module carries the fixed release's vulnerable code"
 }
 
+// completionClaimKey identifies the fact a model claim states, so the
+// completion pass can pair a decisive UNVERIFIED claim with the synthesized
+// fact that measures the same check, subject and scope.
+type completionClaimKey struct {
+	check   CheckKind
+	subject string
+	scope   Scope
+}
+
+// completionSynthesisKey returns the key of the fact the completion pass may
+// measure in place of a model claim, and false for a check outside the E14.4
+// authoring set. symbol_not_live, symbol_absent and absence are synthesized at
+// the scope their forms read; module_version and fixed_code_present are entry
+// facts, attempted for the installed module (the version check ignores scope,
+// the fixed-code check reads the module's own tree).
+func completionSynthesisKey(c Claim) (completionClaimKey, bool) {
+	subject := normalizeSubject(c.Subject)
+	if subject == "" {
+		return completionClaimKey{}, false
+	}
+	switch c.Check {
+	case CheckAbsence:
+		if c.Scope != ScopeAllGo {
+			return completionClaimKey{}, false
+		}
+		return completionClaimKey{check: CheckAbsence, subject: subject, scope: ScopeAllGo}, true
+	case CheckSymbolAbsent:
+		if c.Scope != ScopeFirstParty {
+			return completionClaimKey{}, false
+		}
+		return completionClaimKey{check: CheckSymbolAbsent, subject: subject, scope: ScopeFirstParty}, true
+	case CheckSymbolNotLive:
+		if c.Scope != ScopeAllGo {
+			return completionClaimKey{}, false
+		}
+		return completionClaimKey{check: CheckSymbolNotLive, subject: subject, scope: ScopeAllGo}, true
+	case CheckModuleVersion:
+		return completionClaimKey{check: CheckModuleVersion, subject: subject}, true
+	case CheckFixedCodePresent:
+		scope := c.Scope
+		if scope == "" {
+			scope = Scope(moduleScopePrefix + subject)
+		}
+		if scope != Scope(moduleScopePrefix+subject) {
+			return completionClaimKey{}, false
+		}
+		return completionClaimKey{check: CheckFixedCodePresent, subject: subject, scope: scope}, true
+	}
+	return completionClaimKey{}, false
+}
+
+// completionDecisiveGap names the first decisive claim that forbids the
+// completion pass. A REFUTED claim always vetoes. An UNVERIFIED non-tool-limit
+// claim vetoes unless the pass is authorized to synthesize the same check,
+// subject and scope in its place: the synthesized result then stands in for
+// the model's claim, and one the pass cannot measure leaves the model claim
+// vetoing. The E11 tool-limit rule is unchanged.
+func completionDecisiveGap(claims []Claim) string {
+	for i, c := range claims {
+		if !isDecisive(c) {
+			continue
+		}
+		if c.Status == StatusRefuted {
+			return "a refuted decisive claim " + claimLabel(c, i)
+		}
+		if c.Status != StatusUnverified || govulncheckUnmeasured(c) {
+			continue
+		}
+		if _, ok := completionSynthesisKey(c); !ok {
+			return "a non-tool-limit unverified decisive claim " + claimLabel(c, i)
+		}
+	}
+	return ""
+}
+
 // applyCompletionPass completes the category the model proposed with the facts
 // its own claims admit: a module version for the entries its route claims
 // name (else every present entry) and the standard library with the measured
 // toolchain, a fixed-code comparison for every present entry's module, and an
 // all_go absence, first_party symbol absence or all_go symbol-not-live fact
-// only for a subject the model already claimed under that check. The runtime
-// adds no model turn and never changes the category; it closes with
-// "completed" only when the re-judged category becomes accepted.
+// only for a subject the model already claimed under that check. A decisive
+// UNVERIFIED model claim of a fact the pass measures is replaced by that
+// synthesized fact and recorded as the replacement. The runtime adds no model
+// turn and never changes the category; it closes with "completed" only when
+// the re-judged category becomes accepted.
 func applyCompletionPass(ctx context.Context, env Env, adv *Advisory, obs map[string]Observation, answer *verifiedAnswer) {
 	const name = "completion"
 	if answer == nil || ctx.Err() != nil {
@@ -1476,7 +1532,7 @@ func applyCompletionPass(ctx context.Context, env Env, adv *Advisory, obs map[st
 		closureGap(answer, name, "the module graph is not measured")
 		return
 	}
-	if gap := closureDecisiveGap(answer.Claims); gap != "" {
+	if gap := completionDecisiveGap(answer.Claims); gap != "" {
 		closureGap(answer, name, gap)
 		return
 	}
@@ -1484,8 +1540,12 @@ func applyCompletionPass(ctx context.Context, env Env, adv *Advisory, obs map[st
 	evidence := append([]Claim(nil), answer.Claims...)
 	var synthesized []SynthesizedClaim
 	seen := map[string]bool{}
+	// standIns names the measured fact that can replace one decisive model
+	// claim: the synthesized claim or the verified fact the pass reused. A
+	// failed or refused attempt records no stand-in.
+	standIns := map[completionClaimKey]SynthesizedClaim{}
 
-	recordAttempt := func(check CheckKind, subject string, scope Scope, id, reason string, status VerifyStatus) {
+	recordAttempt := func(check CheckKind, subject string, scope Scope, id, reason string, status VerifyStatus) SynthesizedClaim {
 		if strings.TrimSpace(id) == "" {
 			id = nextCompletionClaimID(evidence, synthesized)
 		}
@@ -1495,10 +1555,12 @@ func applyCompletionPass(ctx context.Context, env Env, adv *Advisory, obs map[st
 		if status == "" {
 			status = StatusUnverified
 		}
-		synthesized = append(synthesized, SynthesizedClaim{
+		record := SynthesizedClaim{
 			ID: id, Check: check, Subject: subject, Scope: scope,
 			Status: status, Reason: reason,
-		})
+		}
+		synthesized = append(synthesized, record)
+		return record
 	}
 
 	// attempt measures one candidate through the shared closure plumbing and
@@ -1508,14 +1570,23 @@ func applyCompletionPass(ctx context.Context, env Env, adv *Advisory, obs map[st
 		if ctx.Err() != nil {
 			return
 		}
-		key := string(candidate.Check) + "\x00" + normalizeSubject(candidate.Subject) + "\x00" + string(candidate.Scope)
-		if seen[key] {
+		key := completionClaimKey{
+			check:   candidate.Check,
+			subject: normalizeSubject(candidate.Subject),
+			scope:   candidate.Scope,
+		}
+		seenKey := string(key.check) + "\x00" + key.subject + "\x00" + string(key.scope)
+		if seen[seenKey] {
 			return
 		}
-		seen[key] = true
+		seen[seenKey] = true
 		// The model's own verified fact of this check and subject (and scope)
 		// is reused by the policy; it is not a runtime synthesis.
-		if _, ok := verifiedClosureFact(evidence, candidate.Check, candidate.Subject, candidate.Scope); ok {
+		if fact, ok := verifiedClosureFact(evidence, candidate.Check, candidate.Subject, candidate.Scope); ok {
+			standIns[key] = SynthesizedClaim{
+				ID: fact.ID, Check: fact.Check, Subject: fact.Subject,
+				Scope: fact.Scope, Status: fact.Status,
+			}
 			return
 		}
 		if refusal != "" {
@@ -1543,16 +1614,28 @@ func applyCompletionPass(ctx context.Context, env Env, adv *Advisory, obs map[st
 				})
 				return
 			}
-			synthesized = append(synthesized, SynthesizedClaim{
+			record := SynthesizedClaim{
 				ID: fact.ID, Check: fact.Check, Subject: fact.Subject,
 				Scope: fact.Scope, Status: fact.Status, Reason: fact.Reason,
-			})
+			}
+			synthesized = append(synthesized, record)
+			standIns[key] = record
 			return
 		}
-		if ok || ctx.Err() != nil {
+		if ok {
+			standIns[key] = SynthesizedClaim{
+				ID: fact.ID, Check: fact.Check, Subject: fact.Subject,
+				Scope: fact.Scope, Status: fact.Status,
+			}
 			return
 		}
-		recordAttempt(candidate.Check, candidate.Subject, candidate.Scope, fact.ID, fact.Reason, fact.Status)
+		if ctx.Err() != nil {
+			return
+		}
+		record := recordAttempt(candidate.Check, candidate.Subject, candidate.Scope, fact.ID, fact.Reason, fact.Status)
+		if record.Status == StatusRefuted {
+			standIns[key] = record
+		}
 	}
 
 	// (i) module_version for the entries the model's route claims name, else
@@ -1636,11 +1719,60 @@ func applyCompletionPass(ctx context.Context, env Env, adv *Advisory, obs map[st
 			attempt(Claim{Check: CheckSymbolAbsent, Subject: subject, Scope: ScopeFirstParty}, false, "")
 		case CheckSymbolNotLive:
 			candidate := Claim{Check: CheckSymbolNotLive, Subject: subject, Scope: ScopeAllGo}
-			if _, ok := verifiedClosureFact(evidence, candidate.Check, candidate.Subject, candidate.Scope); ok {
+			if fact, ok := verifiedClosureFact(evidence, candidate.Check, candidate.Subject, candidate.Scope); ok {
+				standIns[completionClaimKey{check: candidate.Check, subject: subject, scope: candidate.Scope}] =
+					SynthesizedClaim{ID: fact.ID, Check: fact.Check, Subject: fact.Subject,
+						Scope: fact.Scope, Status: fact.Status}
 				continue
 			}
 			attempt(candidate, false, completionSymbolNotLiveRefusal(ctx, env, adv, c, subject))
 		}
+	}
+
+	// A decisive UNVERIFIED model claim whose fact the pass measured is
+	// replaced by the synthesized claim: E14.4 completes a half the model
+	// attempted. The model claim is recorded as the replacement and removed
+	// from the evidence. A stand-in the product refutes still rejects the
+	// answer, and a claim with no measured stand-in stays in place and vetoes.
+	refutedReplacement := false
+	replaced := make([]bool, len(answer.Claims))
+	var replacements []SynthesizedClaim
+	for i, c := range answer.Claims {
+		if c.Status != StatusUnverified || !isDecisive(c) || govulncheckUnmeasured(c) {
+			continue
+		}
+		key, ok := completionSynthesisKey(c)
+		if !ok {
+			continue
+		}
+		standIn, ok := standIns[key]
+		if !ok {
+			continue
+		}
+		replaced[i] = true
+		if standIn.Status == StatusRefuted {
+			refutedReplacement = true
+		}
+		id := strings.TrimSpace(c.ID)
+		if id == "" {
+			id = claimLabel(c, i)
+		}
+		replacements = append(replacements, SynthesizedClaim{
+			ID: id, Check: c.Check, Subject: c.Subject, Scope: c.Scope,
+			Status: StatusUnverified, Used: false,
+			Reason: "replaced by " + strings.TrimSpace(standIn.ID),
+		})
+	}
+	if len(replacements) > 0 {
+		kept := make([]Claim, 0, len(evidence)-len(replacements))
+		for i, c := range evidence {
+			if i < len(replaced) && replaced[i] {
+				continue
+			}
+			kept = append(kept, c)
+		}
+		evidence = kept
+		synthesized = append(synthesized, replacements...)
 	}
 
 	if len(synthesized) == 0 {
@@ -1653,10 +1785,11 @@ func applyCompletionPass(ctx context.Context, env Env, adv *Advisory, obs map[st
 		env.Shipped, env.GoVersion, env.GoVersionSource)
 	answer.Claims = evidence
 	answer.RuntimeObservations = citedRuntimeObservations(obs, evidence)
-	if !policy.Accepted {
+	if !policy.Accepted || refutedReplacement {
 		// The model's category still fails under every existing gate. The
 		// verified runtime facts stay published and every attempt stays
-		// recorded; no closure fired.
+		// recorded; no closure fired. A refuted stand-in rejects even when the
+		// remaining evidence would satisfy the category.
 		answer.Policy.Synthesized = synthesized
 		return
 	}
@@ -2494,7 +2627,7 @@ func refineAnswer(ctx context.Context, cfg Config, env Env, adv *Advisory, res *
 	if answer.Category != CategoryUncertain && answer.Policy.Accepted {
 		return strings.Join(problems, "; ")
 	}
-	if cerr := res.Continue(ctx, commitFeedback(*answer, hint)); cerr != nil {
+	if cerr := res.Continue(ctx, commitFeedback(*answer, hint, adv, env)); cerr != nil {
 		problems = append(problems, "commit continuation failed: "+cerr.Error())
 		logf(cfg, "triage: commit continuation failed, keeping the previous answer: %v", cerr)
 	} else if res.Final == nil {
@@ -2505,30 +2638,145 @@ func refineAnswer(ctx context.Context, cfg Config, env Env, adv *Advisory, res *
 	return strings.Join(problems, "; ")
 }
 
+// commitRowOrder is the decision-table order the commit turn selects rows in:
+// the first complete shape the verified claims supply wins.
+var commitRowOrder = []Category{
+	CategoryCodeNotPresent,
+	CategoryCodeNotReachable,
+	CategoryRequiresConfiguration,
+	CategoryVulnerable,
+}
+
 // commitFeedback renders the one continuation turn that asks a model whose
-// summary states a conclusion to restate it as decisive claims. When the
-// rejected answer left obligations unmeasured, the turn lists them and puts
-// the measurement instruction first, so the model measures instead of
-// restating the same incomplete negative. When the runtime verified the
-// precondition form for an advisory-named callable, the turn names it: the
-// evidence is in hand, only the answer shape is wrong.
-func commitFeedback(answer verifiedAnswer, hint string) string {
-	commit := map[string]string{"instruction": commitInstruction}
+// answer the policy did not accept to restate it as the first decision-table
+// row its verified claims already complete. The row is chosen deterministically
+// from the policy's own per-entry closures and positive form, never from the
+// model's stated category. When the rejected answer left obligations
+// unmeasured, the turn lists them and puts the measurement instruction first;
+// when the runtime verified the precondition form, its hint precedes the row.
+func commitFeedback(answer verifiedAnswer, hint string, adv *Advisory, env Env) string {
+	row, claims := commitRow(answer, adv, env)
+	instruction := commitRowInstruction(row, claims, answer.Policy)
+	if hint != "" {
+		instruction = "Read precondition_hint before answering. " + instruction
+	}
+	commit := map[string]string{"instruction": instruction}
 	if unmeasured := answer.Policy.ObligationInstructions(); unmeasured != "" {
 		commit["unmeasured"] = unmeasured
-		commit["instruction"] = commitObligationInstruction + " " + commitInstruction
+		commit["instruction"] = commitObligationInstruction + " " + instruction
 	}
 	if hint != "" {
 		commit["precondition_hint"] = hint
-		commit["instruction"] = "Read precondition_hint before answering. " + commit["instruction"]
 	}
 	raw, err := json.Marshal(map[string]any{
 		"commit": commit,
 	})
 	if err != nil {
-		return `{"commit":{"instruction":"Your summary states a conclusion but no decisive claim. Reply with the complete final answer."}}`
+		return `{"commit":{"instruction":"Your claims complete no shape; answer uncertain only with the missing fact named: the runtime could not render the commit turn."}}`
 	}
 	return string(raw)
+}
+
+// commitRow returns the first decision-table category whose complete form the
+// verified claims satisfy, in commitRowOrder, and the claims the restated
+// answer must carry. It falls back to uncertain when no form is complete.
+func commitRow(answer verifiedAnswer, adv *Advisory, env Env) (Category, string) {
+	for _, row := range commitRowOrder {
+		if commitRowComplete(answer.Claims, adv, env, row) {
+			return row, commitClaimLabels(answer.Claims)
+		}
+	}
+	return CategoryUncertain, ""
+}
+
+// commitRowComplete reports whether the policy accepts the category on these
+// claims and the category's per-entry forms are complete. The policy acceptance
+// keeps a row from being named when an independent veto (a failed decisive
+// claim, a reachable trace against a negative, a fixed-code contradiction)
+// would reject the restated answer.
+func commitRowComplete(claims []Claim, adv *Advisory, env Env, category Category) bool {
+	if !decideWithGoVersionSource(category, claims, adv, env.Graph, env.Shipped, env.GoVersion, env.GoVersionSource).Accepted {
+		return false
+	}
+	switch category {
+	case CategoryCodeNotPresent:
+		closed, open, _ := codeNotPresentClosures(claims, adv, env.Graph,
+			releaseProofRequirements(adv, env.Graph, env.GoVersion, env.GoVersionSource), nil)
+		return len(closed) > 0 && len(open) == 0
+	case CategoryCodeNotReachable:
+		closed, open, _, _ := codeNotReachableClosures(claims, adv, env.Graph, nil, env.Shipped)
+		return len(closed) > 0 && len(open) == 0
+	case CategoryRequiresConfiguration:
+		var preconditions []Claim
+		for _, c := range claims {
+			if c.Check == CheckPreconditionNotUsed && isDecisive(c) && c.Status == StatusVerified {
+				preconditions = append(preconditions, c)
+			}
+		}
+		if len(preconditions) == 0 {
+			return false
+		}
+		_, open, _, presentClosed, _ := preconditionClosures(preconditions, claims, adv, env.Graph)
+		return presentClosed > 0 && len(open) == 0
+	}
+	return true
+}
+
+// commitRowInstruction renders the one selected row. The uncertain row names
+// the policy's first reason as the missing fact; every other row carries the
+// verified claims' check, subject and scope so the restatement is exact.
+func commitRowInstruction(row Category, claims string, policy PolicyResult) string {
+	if row == CategoryUncertain {
+		missing := "the snapshot does not settle the case"
+		if len(policy.Reasons) > 0 {
+			missing = policy.Reasons[0]
+		}
+		return fmt.Sprintf("Your claims complete no shape; answer uncertain only with the missing fact named: %s. Reply with the complete final answer.", missing)
+	}
+	if claims == "" {
+		claims = "none"
+	}
+	return fmt.Sprintf("Your verified claims complete the %s shape: restate the answer as %s with exactly these claims: %s. Reply with the complete final answer.", row, row, claims)
+}
+
+// commitClaimLabels lists the verified decisive claims in the check/subject/
+// scope form the restatement must carry. When every verified claim is
+// supporting, the supporting labels are listed instead: a form the policy
+// accepts counts any role.
+func commitClaimLabels(claims []Claim) string {
+	decisive := make([]string, 0, len(claims))
+	supporting := make([]string, 0, len(claims))
+	for _, c := range claims {
+		if c.Status != StatusVerified || c.Check == CheckOther {
+			continue
+		}
+		label := commitClaimLabel(c)
+		if isDecisive(c) {
+			decisive = append(decisive, label)
+			continue
+		}
+		supporting = append(supporting, label)
+	}
+	if len(decisive) > 0 {
+		return strings.Join(decisive, "; ")
+	}
+	return strings.Join(supporting, "; ")
+}
+
+// commitClaimLabel renders one claim as check, subject, scope and, for a
+// version claim, its want.
+func commitClaimLabel(c Claim) string {
+	parts := []string{string(c.Check)}
+	if subject := normalizeSubject(c.Subject); subject != "" {
+		parts = append(parts, subject)
+	}
+	if scope := strings.TrimSpace(string(c.Scope)); scope != "" {
+		parts = append(parts, scope)
+	}
+	if want := strings.TrimSpace(c.Want); want != "" {
+		parts = append(parts, "want="+want)
+	}
+	return strings.Join(parts, " ")
 }
 
 // preconditionHint renders the verified precondition claim for the first

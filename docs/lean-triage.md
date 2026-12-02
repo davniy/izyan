@@ -233,8 +233,13 @@ under that check. The authoring condition is the cost cap and the false-safe
 guard: the runtime never introduces a reachability subject the model did not
 raise, it refuses a `symbol_not_live` synthesis for a generator entry or when a
 first-party file that imports `reflect` carries the symbol's last segment as a
-quoted string, and a refuted or non-tool-limit unverified decisive model claim
-stops the pass. The E12 per-entry conditions apply unchanged: a generator entry
+quoted string, and a refuted decisive model claim stops the pass while a
+non-tool-limit unverified one stops it unless the pass synthesizes the same
+check, subject and scope. A decisive UNVERIFIED model claim replaced this way
+is dropped from the evidence, the synthesized fact stands in for it, and the
+model claim is recorded under `policy.synthesized` as `replaced by rt-<n>`; a
+stand-in the product refutes, or a synthesis the pass cannot measure, still
+rejects. The E12 per-entry conditions apply unchanged: a generator entry
 or a verified `generated_code` positive keeps the fixed-code comparison off.
 Synthesized claims go through the same observation, citation
 and verification plumbing as the closures, are reused when the model's verified
@@ -453,7 +458,10 @@ without the measured graph.
 The verifier refutes a first-party import absence — decisive or supporting —
 when a vendored third-party package imports the vulnerable package and
 first-party code uses that package: the claim carries both file locations and a
-decisive claim makes the answer `UNKNOWN` with a fact a human can check. A
+decisive claim makes the answer `UNKNOWN` with a fact a human can check. The
+prompt's negative rows carry the same condition: no first-party govulncheck
+trace to the advisory and no first-party import chain into the advisory's
+package (a vendored or module dependency importing it counts). A
 rejected proposal keeps the model's category in the report with
 `policy.accepted=false` and the reasons.
 
@@ -965,10 +973,20 @@ and states the rules: a verified `govulncheck_unreachable` alone decides
 line is not reachability evidence. The system prompt's govulncheck description
 states the generator limit: a generator's output is invisible to
 govulncheck, so `govulncheck_unreachable` returns UNVERIFIED on generated
-vulnerable code and cannot carry a negative; the lexical forms decide.
+vulnerable code and cannot carry a negative; the lexical forms decide. The
+system prompt's decision table states the four accepted shapes with their exact
+scopes, the negative-row completeness condition and the citation rule.
 There is no second call-graph turn. A
 failed continuation keeps the previous answer and is recorded as a warning,
 shown on the report card; a non-`ok` lazy scan records its status there too.
+The commit turn keeps the unmeasured-obligations prefix and the verified
+precondition hint ahead of one selected row. It names the first complete
+decision-table shape the verified claims satisfy, in the order
+`code_not_present` > `code_not_reachable` > `requires_configuration` >
+`vulnerable`. The row carries the verified claims' check, subject and scope,
+plus a version claim's `want`; when none is complete, the turn asks for
+`uncertain` with the policy's first reason as the missing fact. The
+evidence-repair instruction is unchanged.
 
 A control-check turn challenges an accepted `vulnerable` answer when the
 pre-measured seeds carry a measured signal: a first-party hit of a control

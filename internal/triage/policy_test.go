@@ -721,13 +721,13 @@ func TestDecideGeneratedCode(t *testing.T) {
 		t.Fatalf("basis = %q, want generated_code without the transitive basis", basis)
 	}
 
-	// The installed generator's version may be unclassified (a pseudo-version
-	// or a range the advisory cannot order): the pre-fix emission is code
-	// evidence about that generator, so the form still holds.
+	// E16.4: an unclassified generator version is a non-winning route. The
+	// positive requires an affected classification, so the form no longer
+	// holds on VersionUnknown.
 	unclassified := module
 	unclassified.VersionStatus = VersionUnknown
-	if got := decide(CategoryVulnerable, []Claim{unclassified, transitive, used, generated}, adv, nil); !got.Accepted {
-		t.Fatalf("generated form rejected an unclassified generator version: %+v", got)
+	if got := decide(CategoryVulnerable, []Claim{unclassified, transitive, used, generated}, adv, nil); got.Accepted {
+		t.Fatalf("an unclassified generator version carried the generated form: %+v", got)
 	}
 
 	// A replace of the module with itself is a version pin; another module's
@@ -2415,13 +2415,13 @@ func TestDecideVulnerableOutsideRanges(t *testing.T) {
 		}
 	})
 
-	t.Run("an unknown claim prevents the veto", func(t *testing.T) {
+	t.Run("an unknown claim does not carry the positive", func(t *testing.T) {
 		got := decide(CategoryVulnerable, []Claim{
 			positive,
 			releaseVersionClaim("m1", "example.com/vulnlib", VersionUnknown),
 		}, adv, releaseNotAffectedGraph(false))
-		if !got.Accepted {
-			t.Fatalf("an unknown release vetoed vulnerable: %+v", got)
+		if got.Accepted {
+			t.Fatalf("an unknown release carried the positive: %+v", got)
 		}
 	})
 

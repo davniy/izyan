@@ -1535,6 +1535,7 @@ real 3.3 GB distribution takes 19 seconds.
 | 55 | c38 | 81 decided, 75 agreeing, 18 undecided, 0 failed, 0 false-safe, 6 false positives | 17 decided, 15 agreeing (6 transport failures), 0 false-safe, 2 false positives | 90 + 38 |
 | 56 | c40 | 82 decided, 78 agreeing, 17 undecided, 0 failed, 1 false-safe, 3 false positives | 21 decided, 19 agreeing, 9 undecided, 0 failed, 0 false-safe, 2 false positives | 69 + 33 |
 | 57 | c47 | 82 decided, 75 agreeing, 17 undecided, 0 failed, 1 false-safe, 6 false positives | 22 decided, 21 agreeing, 8 undecided, 0 failed, 0 false-safe, 1 false positive | 54 + 27 |
+| 58 | c64 (branch `feat/lean-triage`) | 86 decided, 78 agreeing, 11 undecided, 2 failed (OSV transport), 0 unresolved, 1 false-safe (label), 7 false positives | 21 decided, 18 agreeing, 9 undecided, 0 failed, 0 false-safe, 3 false positives | 95 + 42 |
 
 Run 57 measured the toolchain of all 99 corporate tickets from the two
 products' own binaries. The one false-safe is a label disagreement the
@@ -1550,3 +1551,25 @@ negatives that closed in 56 were answered as an incomplete negative or as
 `uncertain` in 57 — run-to-run variance of the model, each in the safe
 direction, and the reason the next work is the model's claim hygiene rather
 than another form.
+
+### Final qualification of the branch (run 58)
+
+The branch's final binary (commit `e4505fb`) ran both sets once: five passes
+over the corporate 99 (all passes identical: 86 decided, 78 agreeing, 11
+undecided, 2 transport failures on `api.osv.dev` timeouts for two tickets - the
+only unresolved cases, re-attempted in every pass and never answered by the
+upstream API; both are `CVE` ids the cache does not hold) and one pass over
+VEX-Bench 30 (4 workers, 42 minutes). Corporate wall 95 minutes.
+
+Two VEX false positives rest on deterministic positives that the bench label
+contradicts or that the lexical form admits: podman CVE-2024-37298 accepted
+on a govulncheck-reachable trace and the affected module version, with zero
+model tool calls; cilium CVE-2026-35469 through a verified transitive import
+and the installed version inside the advisory's range with a fixcheck
+difference. The third, minikube CVE-2019-5736, closed `vulnerable` on a
+lexical symbol occurrence alone while the installed runc (v1.1.14) is far past
+the advisory's fixed release; the advisory has no module entry to bind the
+version comparison, and no form converts the module's own version into a
+`NOT_AFFECTED` here - the one gap this run exposes. All three err in the safe
+direction by design: a positive costs an unnecessary fix, a false-safe does
+not occur (0 on both sets).

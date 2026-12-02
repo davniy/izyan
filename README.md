@@ -1,6 +1,6 @@
 # Izyan (Vuln Analyzer)
 
-Оригинальный репозиторий: [https://github.com/fedorovmv/izyan](https://github.com/fedorovmv/izyan)
+Оригинальный репозиторий: [https://github.com/davniy/izyan](https://github.com/davniy/izyan)
 
 **Izyan** (рус. *«Изъян»* — дефект, уязвимость) — статический анализатор эксплуатируемости уязвимостей в коде на **Go**.
 
@@ -89,10 +89,10 @@ flowchart TD
 
 ```bash
 # Установка через go install
-go install github.com/fedorovmv/izyan/cmd/izyan@latest
+go install github.com/davniy/izyan/cmd/izyan@latest
 
 # Либо сборка из исходников
-git clone https://github.com/fedorovmv/izyan.git
+git clone https://github.com/davniy/izyan.git
 cd izyan
 go build -o izyan ./cmd/izyan
 ```
@@ -156,6 +156,40 @@ Izyan поддерживает гибкие варианты передачи в
 
 ---
 
+## Триаж уязвимостей (`izyan triage`)
+
+`triage` — рекомендуемый путь для триажа тикета: он отвечает на один вопрос —
+эксплуатируема ли конкретная уязвимость в конкретном снапшоте продукта — и
+возвращает одно из трёх решений:
+
+* **`EXPLOITABLE`** — уязвимый код достижим из кода продукта;
+* **`NOT_AFFECTED`** — с проверенным основанием (модуля нет в сборке,
+  установленный релиз вне диапазона advisory, код совпадает с исправленным);
+* **`UNKNOWN`** — с названным недостающим фактом, а не «на глаз».
+
+Модель предлагает категорию и claims; детерминированные проверки измеряют
+каждый claim по снапшоту; политика принимает или отклоняет ответ; runtime-
+замыкания решают только на верифицированных фактах. `NOT_AFFECTED` не
+публикуется без проверенной формы, а `UNKNOWN` всегда называет, чего не хватило.
+
+```bash
+izyan triage --cve CVE-2023-48795 --repo /srv/example.com/product --out ./triage
+izyan triage --cve CVE-2023-48795 --repo /srv/example.com/product --out ./triage \
+  --distribution /srv/example.com/product/bin/server
+```
+
+На измеренном наборе из 99 корпоративных тикетов: 86 решены, 78 совпали с
+решением человека; единственный false-safe — расхождение с меткой человека
+(продукты несут релиз выше исправленного, байт-в-байт совпадающий с опубликованным).
+Результаты на VEX-Bench 30 и все таблицы — в [`docs/lean-triage.md`](docs/lean-triage.md).
+
+`izyan triage` — рекомендуемый путь для триажа тикета; `izyan analyze` остаётся
+legacy-контуром глубокого анализа одной advisory. Полные правила и формы —
+[`docs/lean-triage.md`](docs/lean-triage.md), флаги и артефакты —
+[`docs/cli.md#triage`](docs/cli.md#triage).
+
+---
+
 ## Документация и детальные руководства
 
 Вся расширенная документация вынесена в специализированные разделы:
@@ -170,7 +204,7 @@ Izyan поддерживает гибкие варианты передачи в
 
 ## Участие в разработке и форки
 
-Проект открыт для сообщества! Если вы форкаете или зеркалируете репозиторий (в том числе во внутренние корпоративные контуры), сохраняйте ссылку на оригинальный репозиторий: [https://github.com/fedorovmv/izyan](https://github.com/fedorovmv/izyan).
+Проект открыт для сообщества! Если вы форкаете или зеркалируете репозиторий (в том числе во внутренние корпоративные контуры), сохраняйте ссылку на оригинальный репозиторий: [https://github.com/davniy/izyan](https://github.com/davniy/izyan).
 
 Все доработки, исправления дефектов и поддержка новых уязвимостей приветствуются обратно в апстрим через Pull Requests. Подробные правила, инварианты безопасности (`false-safe = 0`, no case-specific hardcode) и чеклист перед отправкой описаны в [**`CONTRIBUTING.md`**](CONTRIBUTING.md).
 

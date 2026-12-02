@@ -110,3 +110,62 @@
 * **Cleared Rate**: **20 из 38 (53%)** — автоматическое доказанное снятие алертов;
 * **Signal-Cleared Rate**: **9 из 26 (35%)** — снятие ложных алертов там, где `govulncheck` выдал шумные сигналы `REACHABLE` / `package-level`;
 * **False-Safe Rate**: **0 из 38 (0%)** — абсолютное соблюдение инварианта безопасности: ни одна реальная уязвимость не была ошибочно признана безопасной.
+
+---
+
+## 8. Как проходит триаж одного тикета
+
+Один кейс: advisory `CVE-2023-48795`, снапшот `/srv/example.com/product`,
+каталог решения `./triage`.
+
+```bash
+izyan triage --cve CVE-2023-48795 --repo /srv/example.com/product \
+  --commit <sha> --out ./triage
+```
+
+1. **Входы.** Advisory резолвится из OSV (или кэша); снапшот задаёт `--repo`,
+   ревизию — `--commit`; тикет, `--go-version` и `--distribution` добавляют
+   контекст, но не подменяют измерения.
+2. **Предварительный замер.** Без вызова Go-toolchain читается
+   `go.mod`/`vendor/modules.txt`, измеряется shipped-surface (`main`-пакеты и
+   их импорт-замыкание), toolchain и, если задан, дистрибутив. `PreMeasure`
+   выполняет стартовые чтения, поиски, объявления и версии модулей; в
+   `lazy`-режиме call-graph ещё не запускался.
+3. **Ответ модели.** Модель получает кейс, факты продукта, исходники
+   зависимостей, advisory и справку инструментов. Она делает tool-вызовы
+   (`read`, `search`, `symbols`, `modules`, `govulncheck`, …) и возвращает
+   категорию, claims и открытые вопросы.
+4. **Верификация.** Runtime повторяет каждое цитированное наблюдение,
+   сравнивает канонический текст и SHA-256 и сам вычисляет предикат claim.
+   Claim получает `VERIFIED`, `REFUTED` или `UNVERIFIED`; refuted/unverified
+   decisive claim делает ответ `UNKNOWN`.
+5. **Политика.** Форма категории проверяется по каждой записи advisory;
+   `NOT_AFFECTED` требует полной проверенной формы, `UNKNOWN` сохраняет
+   причину отказа в `policy.reasons` и `policy.obligations`.
+6. **Замыкания.** Runtime может закрыть кейс без нового хода модели:
+   `absent_modules` (все модули и пути отсутствуют), `fixed_code`
+   (установленные пакеты байт-в-байт совпадают с исправленным релизом) или
+   `completed` (категория модели дополнена измеренными фактами). Затем
+   release-доказательство может заменить категорию на `code_not_present`.
+7. **Карточка.** `decision.md` — одна страница для человека; `decision.json`
+   хранит полное доказательство, `vex.json` — OpenVEX, `transcript.jsonl` —
+   ходы сессии.
+
+**Решённый кейс.** Заголовок `# CVE-… — NOT_AFFECTED (code_not_present)`,
+`Action: Close the ticket: …`, строка `Basis` с проверенной формой, в
+таблице Evidence — `VERIFIED` у decisive claims, `## Open questions` —
+`_None._`.
+
+**UNKNOWN.** Заголовок `# CVE-… — UNKNOWN (uncertain)`, `Action: Needs human
+review: …` с первым `policy.reason`, открытые вопросы называют недостающий
+факт (например, «no ticket-stated Go release»), а в Evidence видно, какой
+claim остался `UNVERIFIED` или `REFUTED` и почему.
+
+**Закрытый runtime-замыканием.** В заголовке уже заменённые вердикт и
+категория (`NOT_AFFECTED (code_not_present)`), `Basis` — форма замыкания, в
+Evidence — `rt-*` claims с измеренным фактом («the installed … packages are
+byte-identical to the fixed release», «module … is not in the build»).
+`policy.closed`, `policy.model_category` и `policy.synthesized` видны в
+`decision.json`.
+
+Полные правила форм, проверок и замыканий — в [`lean-triage.md`](lean-triage.md).

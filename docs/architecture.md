@@ -359,3 +359,71 @@ flowchart TD
 * **Exec Gate (`--allow-exec`)**: по умолчанию анализатор работает строго статически и не выполняет код из анализируемого репозитория. Запуск сборок и тестов (`go build`, `go test`) разрешен только при явном указании флага `--allow-exec`.
 * **Аудируемость вызовов**: любой запуск дочерних процессов протоколируется в `tool_executions` со сверкой контрольных сумм при повторных прогонах.
 * **Изоляция секретов**: файл `.env` с ключами доступа к LLM исключен из репозитория (`.gitignore`), а приватные пути хоста маскируются в отчетах.
+
+---
+
+## 10. Lean-контур триажа (`internal/triage`)
+
+`izyan triage` — отдельный от legacy-анализатора контур: одна advisory, один
+снапшот, один вердикт. Он не строит полную модель эксплойта, а проверяет
+claims модели детерминированными измерениями. Реализация —
+[`internal/triage`](../internal/triage/); полные правила форм, проверок и
+output — в [`lean-triage.md`](lean-triage.md).
+
+Поток данных:
+
+1. **Предварительные измерения снапшота.** `LoadModuleGraph` читает
+   `vendor/modules.txt` или `go.mod` без вызова Go-toolchain; измеряются
+   shipped-surface (`first_party` — импорт-замыкание `main`-пакетов),
+   toolchain (`measureToolchain`) и дистрибутив (`scanDistribution`).
+   Advisory резолвится через OSV и кэш, исходники затронутых модулей
+   материализуются из `vendor`, module cache или `go mod download`.
+   `PreMeasure` выполняет стартовый набор наблюдений (чтения, поиски,
+   объявления, версии модулей, call-graph в режиме `always`) — модель
+   стартует не с пустого места.
+2. **Сессия модели.** Один system-prompt и один user-prompt с кейсом,
+   фактами продукта, исходниками зависимостей, advisory и справкой
+   инструментов. Модель отвечает одним JSON-объектом: tool call или final
+   answer. Доступны `read`, `search`, `symbols`, `modules`, `fetch`,
+   `fixcheck`, `releasecheck`, `generated`, `govulncheck`; бюджеты — 24
+   tool-вызова, 40 model-вызовов, 10 минут, 2 repair-тура.
+3. **Верификация claims.** Каждый claim объявляет `check`, `subject`,
+   `scope` и цитирует наблюдения. Runtime повторно исполняет наблюдение,
+   сравнивает канонический текст и SHA-256, затем сам вычисляет предикат
+   (`checks.go`). Статус — `VERIFIED`, `REFUTED` или `UNVERIFIED`; роль —
+   decisive или supporting. Refuted/unverified decisive claim делает ответ
+   `UNKNOWN`; failed supporting claim просто не считается.
+4. **Политика категорий.** `policy.go` связывает субъекты с записями
+   advisory, проверяет полноту формы по каждой записи и вычисляет
+   `PolicyResult`: `accepted`, `reasons`, `basis`, `obligations`,
+   `unmeasured`. Формы — `vulnerable`, `code_not_present`,
+   `code_not_reachable`, `requires_*`, `*_protected`, `false_positive` и
+   `uncertain` — описаны в [`lean-triage.md`](lean-triage.md). Ни одна
+   категория не принимается без проверенных claims; негатив без полной
+   формы не принимается.
+5. **Runtime-замыкания и completion-проход.** `absent_modules` закрывает
+   `code_not_present`, когда все модули отсутствуют, а все пути advisory
+   отсутствуют в `all_go`; `fixed_code` — когда установленные пакеты
+   байт-в-байт совпадают с исправленным релизом; `completed` дополняет
+   категорию модели фактами, которые она сама подняла. Замыкания сами
+   синтезируют и верифицируют наблюдения, пишут `policy.closed`,
+   `policy.model_category` и `policy.synthesized` и не добавляют ход
+   модели. После них release-доказательство может заменить категорию на
+   `code_not_present`, если покрыт весь набор.
+6. **Читатели поверхности, toolchain и дистрибутива.** Shipped-surface
+   ограничивает `first_party` измеренным замыканием `main`-пакетов;
+   `measureToolchain` выбирает релиз Go (бинарь > `--go-version` > тикет >
+   `go.mod`); `scanDistribution` обходит бинарь, каталог или ZIP и читает
+   каждый Go-бинарь через `debug/buildinfo`.
+7. **Отчёт.** `decision.json` (схема `lean-triage/v1`), `decision.md`,
+   `vex.json` и `transcript.jsonl`.
+
+**Что детерминировано.** Модель авторствует только предложение: категорию,
+claims и open questions. Runtime владеет наблюдениями, их хешами, статусами
+верификации, политикой, замыканиями и вердиктом; модель не может записать
+`status`, `basis` или `policy` и не может усилить негатив.
+
+**Инварианты.** `NOT_AFFECTED` публикуется только с проверенной формой;
+`UNKNOWN` называет недостающий факт; вердикт без проверенных claims
+невозможен; runtime-замыкание решает только на собственных проверенных
+фактах; в движке нет логики конкретной CVE, продукта или класса уязвимости.

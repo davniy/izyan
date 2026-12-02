@@ -19,11 +19,15 @@ Go vulnerability analyzer. Определяет применимость и эк
 
 * Go-код: `internal/`.
 * CLI: `cmd/izyan`.
-* Модуль: `github.com/fedorovmv/izyan`.
+* Модуль: `github.com/davniy/izyan`.
+* `internal/triage` — lean-контур триажа, справочник [`docs/lean-triage.md`](docs/lean-triage.md).
 * Тестовые mini-repo: `testdata/`.
 * Канонический backlog: `docs/dev/gap-analysis.md`.
 * Бенчмарки и корпуса: автономный `eval/corpus-real.json` (38 кейсов) и live-корпус `eval/live-corpus.json` (`eval/README.md`).
 * Приватные локальные пути не коммитить.
+* Публикационные правила: в исходниках, тестах и документации нет названий
+  продуктов, номеров тикетов и приватных путей. История коммитов следует §5
+  `CONTRIBUTING.md`: каждый коммит собирается и проходит свои тесты.
 
 ## Правила изменения
 
@@ -73,6 +77,7 @@ go test ./...
 | правка `internal/goanalysis/knowledge.json`, `--knowledge` | `knowledge-base.md`                 |
 | `internal/goanalysis`                | `provenance-and-bounds.md`, `dynamic-markers.md` |
 | `internal/evaluator`, `cmd/izyan` | `evaluators.md`                                  |
+| `internal/triage`, `cmd/izyan triage` | `docs/lean-triage.md`                         |
 | `internal/llm`, `internal/states`, `internal/cveanalysis` | `llm-layer.md`              |
 | документация и закрытие backlog      | `docs-sync.md`                                   |
 

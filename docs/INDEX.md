@@ -12,6 +12,7 @@
   сессий разработки; после завершения фичи удаляются)
 - `dev/` — живое состояние разработки: бэклог (`gap-analysis.md`),
   хроника реализации (`implementation-status.md`), внутренняя механика (`analysis-internals.md`)
+- `dev/research/` — исследования и read-only разборы (не нормативные)
 - `agent-rules/` — рабочие правила для агентов (on-demand, индекс в
   `AGENTS.md`; не проектная документация, а инструкции исполнителя)
 - `dev/history/` — исторический архив: начальная архитектура и завершённые фичи
@@ -23,11 +24,13 @@
 
 | Файл | Статус | Назначение |
 |---|---|---|
-| [`goals-scope.md`](goals-scope.md) | актуальный | Цель, задачи, границы, verdicts, MVP — charter проекта |
-| [`architecture.md`](architecture.md) | актуальный | Архитектура: входы/выходы, конвейер состояний, средства, модель данных |
-| [`cli.md`](cli.md) | актуальный | Справочник команд, флагов, выходных артефактов |
+| [`goals-scope.md`](goals-scope.md) | актуальный | Цель, задачи, границы, verdicts, MVP — charter проекта; цель и пределы lean-триажа |
+| [`architecture.md`](architecture.md) | актуальный | Архитектура: входы/выходы, конвейер состояний, средства, модель данных; [lean-контур триажа](architecture.md#10-lean-контур-триажа-internaltriage) |
+| [`cli.md`](cli.md) | актуальный | Справочник команд, флагов, выходных артефактов; [`triage`](cli.md#triage) и `triage bench` |
 | [`knowledge-base.md`](knowledge-base.md) | актуальный | База знаний экосистемы: формат файла, расширение `--knowledge`, версии и digest |
-| [`how-it-works.md`](how-it-works.md) | актуальный | Методология и гарантии безопасности (Security Deep Dive): вердикты, предохранители, AI governance |
+| [`how-it-works.md`](how-it-works.md) | актуальный | Методология и гарантии безопасности (Security Deep Dive): вердикты, предохранители, AI governance; [триаж одного тикета](how-it-works.md#8-как-проходит-триаж-одного-тикета) |
+| [`lean-triage.md`](lean-triage.md) | актуальный | Lean-контур триажа: категории, проверки, формы политики, runtime-замыкания, output и bench |
+| [`../README.md#триаж-уязвимостей-izyan-triage`](../README.md#триаж-уязвимостей-izyan-triage) | актуальный | Быстрый старт `izyan triage`: три решения, два примера, измеренный headline |
 
 ### Для разработчиков (`dev/`)
 
@@ -58,6 +61,8 @@
 | [`dev/gap-analysis.md`](dev/gap-analysis.md) | актуальный | Gap analysis спека↔код + канонический бэклог (§2) |
 | [`dev/implementation-status.md`](dev/implementation-status.md) | живой | Хроника реализации срезов и выполненных задач |
 | [`dev/analysis-internals.md`](dev/analysis-internals.md) | актуальный | Механика реализации: evaluators, NV, pattern library, toolchain, audit |
+| [`dev/research/2026-12-02-legacy-evidence-contracts-mining.md`](dev/research/2026-12-02-legacy-evidence-contracts-mining.md) | исследование | Что legacy-линия evidence contracts даёт lean-движку: ранжированные куски и цена переноса |
+| [`dev/research/2026-11-30-commit-chain-audit.md`](dev/research/2026-11-30-commit-chain-audit.md) | исследование | Аудит истории коммитов: приближает ли она триаж-задачу |
 | [`dev/plans/`](dev/plans/) | рабочая | Каталог для временных пошаговых планов реализации (чек-листы сессий) |
 
 #### Архитектурные решения (`dev/decisions/`)
@@ -74,7 +79,7 @@
 | [`dev/history/README.md`](dev/history/README.md) | Описание эволюции архитектуры и структуры архива |
 | [`dev/history/01-initial-architecture.md`](dev/history/01-initial-architecture.md) | Исходная архитектура до анализа OSS-референсов |
 | [`dev/history/go-skeleton-state-machine.md`](dev/history/go-skeleton-state-machine.md) | Bootstrap-каркас Go-структур до реализации ядра |
-| [`dev/history/features/`](dev/history/features/) | Архив завершённых дизайн-спецификаций фич и планов реализации MVP (18 документов) |
+| [`dev/history/features/`](dev/history/features/) | Архив завершённых дизайн-спецификаций фич и планов реализации MVP (26 документов) |
 
 ## Рекомендуемый порядок чтения coding-agent'ом
 

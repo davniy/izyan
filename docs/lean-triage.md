@@ -1343,8 +1343,8 @@ primary and every fallback model.
 
 ### Reaching sites, generated code and closing rules
 
-Specs `docs/dev/specs/2026-11-30-lean-triage-gates.md` and
-`docs/dev/specs/2026-11-30-lean-triage-closing.md`, from two read-only
+Designs `docs/dev/history/features/2026-11-30-lean-triage-gates-design.md` and
+`docs/dev/history/features/2026-11-30-lean-triage-closing-design.md`, from two read-only
 investigations of runs 11–25 and a first run on 99 corporate tickets:
 
 * **Facts in the first prompt.** The advisory's backticked prerequisite

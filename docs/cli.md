@@ -1,6 +1,6 @@
 # CLI-справочник
 
-Бинарь собирается как `izyan` (`go build -o izyan ./cmd/izyan`). Пять сабкоманд: `analyze`, `scan`, `eval`, `remediate`, `knowledge`.
+Бинарь собирается как `izyan` (`go build -o izyan ./cmd/izyan`). Сабкоманды: `analyze`, `triage` (с подкомандой `triage bench`), `scan`, `eval`, `remediate`, `knowledge`.
 
 ## analyze — полный анализ одной advisory
 
@@ -129,7 +129,7 @@ izyan analyze --repo /path/to/project --vuln GO-2026-6443 --vuln-file ./advisory
 
 ```json
 {
-  "id": "SEC-538506",
+  "id": "APP-538506",
   "vulnerability": "GO-2026-6443",
   "aliases": ["CVE-2026-84445"],
   "component": "api-gateway",
@@ -144,7 +144,7 @@ izyan analyze --repo /path/to/project --vuln GO-2026-6443 --vuln-file ./advisory
 Если тикет содержит полный встроенный OSV-документ, его можно положить в поле `"osv"`:
 ```json
 {
-  "id": "SEC-538506",
+  "id": "APP-538506",
   "vulnerability": "GO-2026-6443",
   "component": "api-gateway",
   "release": "24.2",
@@ -176,7 +176,7 @@ izyan analyze --repo /path/to/project --ticket ./ticket.json --checkout-release
    ```
    Анализатор автоматически находит:
    - Идентификаторы уязвимостей (`GO-…`, `CVE-…`, `GHSA-…`, `BDU:…`);
-   - Номер тикета (`[A-Z]+-\d+`, например `SEC-538506`, `JIRA-1234`, `APP-1001`);
+   - Номер тикета (`[A-Z]+-\d+`, например `APP-538506`, `APP-1234`, `APP-1001`);
    - Затронутую библиотеку/модуль и версию;
    - Название компонента и релиза.
    Номер тикета, компонент и релиз автоматически сохраняются в кейсе и выводятся в `report.md`, `report.en.md` и `report.json`.
@@ -195,16 +195,16 @@ izyan analyze --repo /path/to/project --ticket ./ticket.json --checkout-release
    Чтобы не передавать `--repo` каждый раз вручную, можно завести `repos.json` (или `.izyan-repos.json`) в текущей директории либо передать `--repo-map <path>`:
    ```json
    {
-     "GATEWAY": "/Users/developer/work/gateway",
-     "CORE": "/Users/developer/work/core",
-     "SEC-1001": "/Users/developer/work/gateway"
+     "GATEWAY": "/srv/example.com/gateway",
+     "CORE": "/srv/example.com/core",
+     "APP-1001": "/srv/example.com/gateway"
    }
    ```
    Или в структурированном виде:
    ```json
    {
-     "components": { "GATEWAY": "/Users/developer/work/gateway" },
-     "tickets":    { "SEC-1001": "/Users/developer/work/gateway" }
+     "components": { "GATEWAY": "/srv/example.com/gateway" },
+     "tickets":    { "APP-1001": "/srv/example.com/gateway" }
    }
    ```
    При запуске `izyan analyze --ticket ticket.json` анализатор автоматически сопоставит компонент или номер тикета с локальным репозиторием.
@@ -220,6 +220,140 @@ izyan analyze --repo /path/to/project --ticket ./ticket.json --checkout-release
    - Если текущий `HEAD` чист и уже указывает на нужный коммит, анализ выполняется на месте без создания лишнего worktree;
    - По завершении анализа worktree гарантированно и чисто удаляется;
    - Запись о чекауте конкретного коммита релиза заносится в limitations и доказательную базу аудита.
+
+<a id="triage"></a>
+## triage — триаж одной уязвимости
+
+```bash
+izyan triage --cve CVE-2023-48795 --repo /srv/example.com/product --out ./triage
+```
+
+Решает, эксплуатируема ли advisory в конкретном снапшоте, и пишет `decision.json`,
+`decision.md`, `vex.json` и `transcript.jsonl`. Обязательны `--cve`, `--repo` и
+`--out`; правила форм и инварианты — в [`lean-triage.md`](lean-triage.md).
+
+| Флаг | По умолчанию | Что делает |
+|---|---|---|
+| `--cve <id[,id…]>` | — (обязателен) | CVE/GHSA/GO-идентификаторы через запятую или пробел (список через пробел нужно цитировать); загружаются по порядку, 404 переводит к следующему |
+| `--repo <path>` | — (обязателен) | каталог снапшота продукта |
+| `--out <dir>` | — (обязателен) | каталог решения (`decision.json`, `decision.md`, `vex.json`, `transcript.jsonl`) |
+| `--commit <sha>` | пусто | ревизия снапшота; только записывается в `decision.json` |
+| `--ticket <file>` | пусто | текстовый контекст тикета; единственный дословно названный релиз Go становится фактом toolchain, если не заданы `--distribution` и `--go-version` |
+| `--go-version <1.N.P>` | пусто | релиз Go, которым собран продукт; выше тикета и `go.mod`, ниже бинаря из `--distribution` |
+| `--distribution <path>` | пусто | бинарь, каталог или ZIP поставки для измерения toolchain; выше любого объявления |
+| `--model <name>` | `LLM_BUILD_MODEL`, затем `LLM_ANALYZE_MODEL` | модель primary-сессии |
+| `--fallback-model <name>` | нет; повторяемый | второй исследователь, запускается при абстенции primary |
+| `--llm-env <file>` | пусто (только окружение) | dotenv-файл с `LLM_*` |
+| `--reasoning-effort <value>` | пусто | gateway-specific reasoning effort; выигрывает у `LLM_REASONING_EFFORT` из файла |
+| `--max-tool-calls <n>` | `24` | бюджет tool-вызовов модели |
+| `--timeout <duration>` | `10m` | дедлайн одного кейса |
+| `--cache-dir <dir>` | `<out>/cache` | кэш advisory, fetch и исходников модулей |
+| `--download-modules` | `false` | докачать отсутствующие исходники модулей через `go mod download` |
+| `--govulncheck-mode off\|lazy\|always` | `lazy` | когда запускать call-graph: никогда, после сессии или до неё |
+| `--govulncheck-bin <path>` | пусто (PATH, затем `$HOME/go/bin`) | исполняемый файл govulncheck |
+| `--govulncheck-db <path\|url>` | пусто | база уязвимостей (`-db`; `file://` для локального зеркала) |
+| `--govulncheck-tags <tags>` | пусто | build tags для скана |
+| `--govulncheck-timeout <duration>` | `5m` | таймаут одного скана |
+| `--govulncheck-mem-limit <size>` | `4GiB` | `GOMEMLIMIT` одного процесса govulncheck |
+| `--govulncheck-max-concurrent <n>` | `0` | одновременных сканов; `0` — из бюджета 16 GiB / лимита, `-1` — без ограничения |
+
+### Источники версии Go
+
+Версия выбирается из самого узкого источника: привязанный бинарь из
+`--distribution` (`go_version_source: binary`) > `--go-version`
+(`metadata`) > версия, дословно названная в `--ticket` (`ticket`) > директивы
+`go`/`toolchain` в `go.mod` (`go.mod`). Расхождение объявления с бинарём
+фиксируется в `case.go_version_conflict`; `toolchain`-директива остаётся
+подсказкой и сама по себе не закрывает advisory стандартной библиотеки.
+
+### Что принимает `--distribution`
+
+Путь, никогда не URL: Go-бинарь, каталог или ZIP, включая вложенные ZIP.
+Обход лексический и ограниченный (глубина 6, 50 000 членов, 8 GiB суммарно,
+1 GiB на лист); каждый ELF/PE/Mach-O проверяется через `debug/buildinfo`, а в
+факт идёт только бинарь, привязанный к снапшоту по модулю или ревизии.
+`case.binaries` фиксирует каждый бинарь с binding, digest и причиной
+исключения. Java-архивы учитываются, но не вскрываются; несуществующий путь —
+ошибка.
+
+### LLM-окружение
+
+`--llm-env` загружает dotenv-файл; уже выставленные переменные окружения он не
+переопределяет. Модель: `--model`, затем `LLM_BUILD_MODEL`, затем
+`LLM_ANALYZE_MODEL`. `LLM_BASE_URL` задаёт OpenAI-compatible endpoint, запрос
+идёт на `<base>/chat/completions`; также читаются `LLM_API_KEY`,
+`LLM_TIMEOUT_SEC` (по умолчанию 300), `LLM_MAX_TOKENS` (8000),
+`LLM_INSECURE_TLS` и `LLM_REASONING_EFFORT`. `--reasoning-effort`
+экспортируется в `LLM_REASONING_EFFORT` до загрузки файла, поэтому выигрывает у
+файла; файл выигрывает у незаданной переменной. `LLM_ENABLED` для `triage` не
+используется: модель обязательна.
+
+### Что создаётся на выходе
+
+`decision.json` (схема `lean-triage/v1`):
+
+* `verdict` (`EXPLOITABLE`, `NOT_AFFECTED`, `UNKNOWN`), `category` и `summary`;
+* `claims[]` — `check`, `subject`, `scope`, `status` (`VERIFIED`, `REFUTED`,
+  `UNVERIFIED`), `reason` и цитации наблюдений;
+* `policy` — `accepted`, `reasons`, `basis` (проверенные формы, которые
+  вынесли решение), `routes` (маршруты достижимости и их привязка к entry),
+  `obligations` (неизмеренные пути и символы отклонённого негатива),
+  `unmeasured` (govulncheck-claims, которые не решил инструментальный предел),
+  `closures` (не сработавшие runtime-замыкания и их первое невыполненное
+  условие), `synthesized` (измеренные completion-проходом факты с флагом
+  `used`), `closed` (`absent_modules`, `fixed_code` или `completed`),
+  `model_category` (категория модели, заменённая замыканием) и `superseded`;
+* `case` — `cve`/`identifiers`, `repo_path`, `commit`, `main_module`,
+  `vendored`, `go_version`, `go_version_source`, `go_version_conflict`,
+  `binaries`, `shipped_roots`/`outside_shipped` (измеренное замыкание
+  main-пакетов и исключённые first-party каталоги), `shipped_complete`,
+  `shipped_unknown_reasons` и `product_shape`;
+* `model`, `usage`, `timing`, `advisory`, `fallbacks`, `error`/`warning`,
+  `runtime_observations` (полные `rt-*` наблюдения, на которые ссылаются
+  claims).
+
+`decision.md` — одна карточка для человека: вердикт и категория в заголовке,
+summary, action, basis, таблица evidence, открытые вопросы и измерение.
+`vex.json` — OpenVEX-утверждение (`affected`, `not_affected` с обоснованием
+или `under_investigation`). `transcript.jsonl` — ходы сессии: что модели
+показали и что она ответила.
+
+## triage bench — прогон по задачам VEX-Bench
+
+```bash
+izyan triage bench --tasks /srv/example.com/vex-bench.jsonl \
+  --repos-dir /srv/example.com/repos --out ./bench --workers 4
+```
+
+Каждая задача проходит тот же `Run`, что и одиночный кейс; ground truth в
+модель не попадает. Снапшот ищется как
+`<repos-dir>/<owner>/<repo>/<commit>`, отсутствующий считается `failed`, а не
+safe. Версия Go и дистрибутив берутся из `metadata.go_version` и
+`metadata.distribution` задачи.
+
+| Флаг | По умолчанию | Что делает |
+|---|---|---|
+| `--tasks <file>` | — (обязателен) | JSONL задач VEX-Bench |
+| `--repos-dir <dir>` | — (обязателен) | корень снапшотов `<owner>/<repo>/<sha>` |
+| `--out <dir>` | — (обязателен) | каталог решений и метрик |
+| `--case <glob\|substring>` | пусто | фильтр по `task_id` |
+| `--workers <n>` | `4` | параллельных кейсов; в `always`-режиме ужимается до слотов govulncheck |
+| `--model`, `--fallback-model`, `--llm-env`, `--reasoning-effort` | как у `triage` | модель и её окружение |
+| `--timeout <duration>` | `15m` | дедлайн одного кейса |
+| `--cache-dir <dir>` | `<out>/cache` | общий кэш advisory, fetch и модулей |
+| `--download-modules` | `false` | докачивать исходники модулей |
+| `--govulncheck-*` | как у `triage` | `mode` (`lazy`), `bin`, `db`, `tags`, `timeout` (`5m`), `mem-limit` (`4GiB`), `max-concurrent` (`0`) |
+
+Повторный прогон переиспользует кейс, только если все три артефакта
+(`decision.json`, `decision.md`, `vex.json`) на месте, схема, список
+идентификаторов и commit совпадают, а `error` пуст. Кейс с `error`
+перезапускается.
+
+Сводка печатает строку
+`cases=… correct=… decided=… abstain=… failed=… false_safe=… false_positive=…`,
+затем accuracy, decided_rate, safe_clear, exploitability_recall и
+category_correct; те же метрики лежат в `metrics.json`, `metrics.md` и
+`cases.jsonl`.
 
 ## scan — массовый прогон зависимостей
 
@@ -282,7 +416,10 @@ izyan knowledge [--knowledge <path>]
 показываются до прогона анализа. Формат файла, поля и правила мержа —
 в [`knowledge-base.md`](knowledge-base.md).
 
-## Общие флаги (все сабкоманды)
+## Общие флаги legacy-контура
+
+Флаги ниже действуют в `analyze`, `scan`, `eval` и `remediate`; `triage`
+использует собственный набор из раздела выше.
 
 | Флаг | Что делает |
 |---|---|
@@ -300,7 +437,9 @@ izyan knowledge [--knowledge <path>]
 ## LLM-конфигурация
 
 LLM-слой включается только при `LLM_ENABLED` в truthy-значении
-(`1`/`true`/`yes`/`on`) — иначе анализ идёт детерминистически.
+(`1`/`true`/`yes`/`on`) — иначе анализ идёт детерминистически. `triage`
+не использует `LLM_ENABLED`: его модель обязательна и настраивается
+разделом [`triage`](#triage--триаж-одной-уязвимости).
 Переменные читаются из окружения или из dotenv-файла: явный `--llm-env
 <path>`, иначе `.env` в cwd или в корне `--repo`. Значения из
 dotenv **не переопределяют** уже выставленные переменные окружения.

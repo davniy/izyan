@@ -34,7 +34,7 @@ func clearTriageArtifacts(dir string) error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("triage: read previous artifacts: %w", err)
+		return fmt.Errorf("triage: read report directory: %w", err)
 	}
 	for _, entry := range entries {
 		name := entry.Name()

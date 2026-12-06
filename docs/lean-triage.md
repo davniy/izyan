@@ -1583,3 +1583,33 @@ v1.10.0 family in a product that trusts its own broker (module version in the
 range, the advisory symbols live or reachable). Every basis is deterministic
 and correct; the missing piece is the precondition (trust boundary), which is
 the next work. The one false-safe is the fixed-release label disagreement.
+
+## Local diagnostic report
+
+After a triage run, generate a diagnostic draft for debugging Izyan without
+rerunning the analysis:
+
+```bash
+izyan triage diagnostic --input ./case-result --expected-verdict NOT_AFFECTED \
+  --llm-env ./approved-llm.env --model generator --review-model reviewer
+```
+
+The expected verdict and model overrides are optional; the reviewer defaults to
+the generator model, but uses an independent request. Existing LLM settings
+(including `LLM_MAX_TOKENS`, timeout and reasoning effort) apply. Raise the
+output budget if the report needs more detail; incomplete responses fail.
+
+The command reads `decision.json`, `transcript.jsonl` and any fallback
+transcripts. Both requests receive original case artifacts, so use only an
+endpoint explicitly approved to process those artifacts. Missing primary
+transcript is disclosed to the models. No source tree is scanned, no analysis
+is repeated, and no existing decision or VEX file is changed.
+
+Outputs are local drafts in the input directory: `diagnostic.md` and
+`diagnostic-review.json`. On repeat runs these two files are replaced. A FAIL,
+invalid or incomplete review, or model error returns a nonzero exit status;
+review failures do not produce a PASS result. A failed candidate and review
+findings can contain confidential material and must stay local. PASS is only
+an advisory LLM result, not a guarantee or authorization to export. Review
+both direct and indirect disclosures under the applicable data-handling rules
+before transferring any report. Never send the entire case directory.

@@ -1591,8 +1591,7 @@ rerunning the analysis:
 
 ```bash
 izyan triage diagnostic --input ./case-result --expected-verdict NOT_AFFECTED \
-  --llm-env ./approved-llm.env --approved-endpoint https://approved.example/v1 \
-  --model generator --review-model reviewer
+  --llm-env ./approved-llm.env --model generator --review-model reviewer
 ```
 
 The expected verdict and model overrides are optional; the reviewer defaults to
@@ -1602,16 +1601,9 @@ output budget if the report needs more detail; incomplete responses fail.
 
 The command reads `decision.json`, `transcript.jsonl` and any fallback
 transcripts. Both requests receive original case artifacts, so use only an
-endpoint explicitly approved to process those artifacts. The required
-`--approved-endpoint` must match the effective `LLM_BASE_URL` before either
-request. A conflicting dotenv endpoint is rejected, and diagnostic requests
-never follow HTTP redirects. The flag confirms the destination, not its
-organizational approval or the gateway's downstream model routing. Missing primary
+endpoint explicitly approved to process those artifacts. Missing primary
 transcript is disclosed to the models. No source tree is scanned, no analysis
-is repeated, and no existing decision or VEX file is changed. Each new triage
-run replaces the previous run's decision, VEX, transcripts and diagnostic
-outputs in its output directory; caches and unrelated files are preserved.
-Use separate output directories for concurrent runs and to retain history.
+is repeated, and no existing decision or VEX file is changed.
 
 Outputs are local drafts in the input directory: `diagnostic.md` and
 `diagnostic-review.json`. On repeat runs these two files are replaced. A FAIL,

@@ -139,7 +139,6 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		Category: CategoryUncertain,
 		Model:    ModelInfo{Requested: strings.TrimSpace(cfg.Model)},
 	}
-	cleanupErr := clearTriageArtifacts(cfg.Case.OutDir)
 	// A distribution binary from another revision raises its question before
 	// any answer exists; the error path and the final decision both publish it.
 	var distributionQuestions []string
@@ -150,14 +149,12 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 			d.OpenQuestions = appendOpenQuestion(d.OpenQuestions, question)
 		}
 		d.ElapsedMS = time.Since(started).Milliseconds()
-		// Preserve the analysis error in the decision, but never publish
-		// a fresh decision alongside artifacts we could not invalidate.
-		reportErr := cleanupErr
-		if reportErr == nil && cfg.Case.OutDir != "" {
+		var reportErr error
+		if cfg.Case.OutDir != "" {
 			reportErr = WriteReport(cfg.Case.OutDir, d)
-		}
-		if reportErr != nil {
-			logf(cfg, "triage: report: %v", reportErr)
+			if reportErr != nil {
+				logf(cfg, "triage: report: %v", reportErr)
+			}
 		}
 		logf(cfg, "triage: %s: %v", cve, err)
 		return d, reportErr
@@ -179,9 +176,6 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	root, err := filepath.EvalSymlinks(repoPath)
 	if err != nil {
 		return fail(fmt.Errorf("triage: resolve repository path %s: %w", repoPath, err))
-	}
-	if cleanupErr != nil {
-		return fail(cleanupErr)
 	}
 	// Every measurement and prompt path uses the resolved root, so a symlinked
 	// snapshot is walked as its target; the decision keeps the caller's path.

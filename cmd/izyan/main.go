@@ -73,7 +73,7 @@ func usage() {
   izyan knowledge [--knowledge <path>]  # dump the effective ecosystem knowledge base
   izyan triage  --cve <id> --repo <path> --out <dir> [--commit <sha>] [--model <id>] [--llm-env <file>]  # one ticket: exploitability decision
   izyan triage bench --tasks <vex_bench.jsonl> --repos-dir <dir> --out <dir> [--case <glob>] [--workers <n>]  # VEX-Bench run
-  izyan triage diagnostic --input <dir> --approved-endpoint <url> [--expected-verdict <verdict>] [--model <id>] [--review-model <id>] [--llm-env <file>]
+  izyan triage diagnostic --input <dir> [--expected-verdict <verdict>] [--model <id>] [--review-model <id>] [--llm-env <file>]
   izyan version                           # show version information
 
 options:

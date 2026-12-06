@@ -35,8 +35,8 @@ func diagnosticFixture(t *testing.T) string {
 	dir := t.TempDir()
 	for name, content := range map[string]string{
 		"decision.json":                 `{"verdict":"UNKNOWN"}`,
-		"transcript.jsonl":               `{"Role":"user","Content":"synthetic observation"}`,
-		"transcript-fallback-0-test.jsonl": `{"Role":"assistant","Content":"second investigator"}`,
+		"transcript.jsonl":              `{"Role":"user","Content":"synthetic observation"}`,
+		"transcript-fallback-0-test.jsonl":`{"Role":"assistant","Content":"second investigator"}`,
 		"unrelated.txt":                 "must not be read",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
@@ -71,9 +71,9 @@ func TestWriteDiagnostic(t *testing.T) {
 
 func TestWriteDiagnosticReviewFailure(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		reply Reply
-		err error
+		name       string
+		reply      Reply
+		err        error
 		wantReview bool
 	}{
 		{name: "findings", reply: Reply{Content: `{"status":"FAIL","findings":[{"fragment":"section 1","reason":"private identifier","recommendation":"generalize"}]}`}, wantReview: true},

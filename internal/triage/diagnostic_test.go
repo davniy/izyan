@@ -34,10 +34,10 @@ func diagnosticFixture(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	for name, content := range map[string]string{
-		"decision.json":                 `{"verdict":"UNKNOWN"}`,
-		"transcript.jsonl":              `{"Role":"user","Content":"synthetic observation"}`,
-		"transcript-fallback-0-test.jsonl":`{"Role":"assistant","Content":"second investigator"}`,
-		"unrelated.txt":                 "must not be read",
+		"decision.json":                    `{"verdict":"UNKNOWN"}`,
+		"transcript.jsonl":                 `{"Role":"user","Content":"synthetic observation"}`,
+		"transcript-fallback-0-test.jsonl": `{"Role":"assistant","Content":"second investigator"}`,
+		"unrelated.txt":                    "must not be read",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
 			t.Fatal(err)

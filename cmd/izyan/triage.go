@@ -14,6 +14,9 @@ import (
 )
 
 func runTriage(args []string) error {
+	if len(args) > 0 && args[0] == "diagnostic" {
+		return runTriageDiagnostic(args[1:])
+	}
 	if len(args) > 0 && args[0] == "bench" {
 		return runTriageBench(args[1:])
 	}

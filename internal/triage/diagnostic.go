@@ -65,7 +65,7 @@ func WriteDiagnostic(ctx context.Context, dir string, expected Verdict, generato
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if name != transcriptName && !(strings.HasPrefix(name, "transcript-fallback-") && strings.HasSuffix(name, ".jsonl")) {
+		if !isTriageTranscript(name) {
 			continue
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, name))

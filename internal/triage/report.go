@@ -18,6 +18,43 @@ const (
 	transcriptName   = "transcript.jsonl"
 )
 
+// isTriageTranscript identifies only the transcript artifacts owned by triage.
+func isTriageTranscript(name string) bool {
+	return name == transcriptName || (strings.HasPrefix(name, "transcript-fallback-") && strings.HasSuffix(name, ".jsonl"))
+}
+
+// clearTriageArtifacts invalidates the previous run before publishing any new
+// observations. A case output directory belongs to one run at a time.
+func clearTriageArtifacts(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("triage: read previous artifacts: %w", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		switch name {
+		case decisionJSONName, decisionMDName, vexJSONName, "diagnostic.md", "diagnostic-review.json":
+		default:
+			if !isTriageTranscript(name) {
+				continue
+			}
+		}
+		if entry.IsDir() {
+			return fmt.Errorf("triage: artifact path %s is a directory", name)
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("triage: remove previous artifact %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
 // WriteReport writes decision.json, decision.md and vex.json into dir.
 func WriteReport(dir string, d *Decision) error {
 	if strings.TrimSpace(dir) == "" {

@@ -36,6 +36,7 @@ type LLMConfig struct {
 	Timeout         time.Duration
 	MaxTokens       int
 	InsecureTLS     bool
+	NoRedirects     bool // refuse redirects when sending diagnostic artifacts
 }
 
 // LoadDotEnv loads KEY=VALUE lines from path into the environment. Blank lines
@@ -43,6 +44,16 @@ type LLMConfig struct {
 // quotes are stripped from values. Variables already present in the
 // environment are never overridden, including ones set to the empty string.
 func LoadDotEnv(path string) error {
+	return loadDotEnv(path, false)
+}
+
+// LoadDiagnosticDotEnv preserves normal dotenv precedence except that a
+// conflicting LLM_BASE_URL is rejected rather than silently ignored.
+func LoadDiagnosticDotEnv(path string) error {
+	return loadDotEnv(path, true)
+}
+
+func loadDotEnv(path string, rejectEndpointConflict bool) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -67,7 +78,11 @@ func LoadDotEnv(path string) error {
 				value = value[1 : len(value)-1]
 			}
 		}
-		if _, set := os.LookupEnv(key); set {
+		if current, set := os.LookupEnv(key); set {
+			if rejectEndpointConflict && key == "LLM_BASE_URL" &&
+				strings.TrimRight(strings.TrimSpace(current), "/") != strings.TrimRight(strings.TrimSpace(value), "/") {
+				return fmt.Errorf("triage diagnostic: LLM_BASE_URL conflicts with dotenv file")
+			}
 			continue
 		}
 		if err := os.Setenv(key, value); err != nil {
@@ -138,10 +153,13 @@ func NewLLMCompleter(cfg LLMConfig) Completer {
 	if cfg.InsecureTLS {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec -- explicit opt-in for internal endpoints
 	}
-	return &llmCompleter{
-		cfg:  cfg,
-		http: &http.Client{Timeout: cfg.Timeout, Transport: tr},
+	client := &http.Client{Timeout: cfg.Timeout, Transport: tr}
+	if cfg.NoRedirects {
+		client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
 	}
+	return &llmCompleter{cfg: cfg, http: client}
 }
 
 type llmChatMessage struct {

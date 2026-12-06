@@ -95,6 +95,9 @@ type verifiedAnswer struct {
 // alongside that Decision.
 func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	started := time.Now()
+	if err := clearTriageArtifacts(cfg.Case.OutDir); err != nil {
+		return nil, err
+	}
 	if cfg.HTTP == nil {
 		cfg.HTTP = &http.Client{Timeout: 30 * time.Second}
 	}

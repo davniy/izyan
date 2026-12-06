@@ -60,3 +60,17 @@ func TestDiagnosticClientRefusesRedirect(t *testing.T) {
 		t.Fatal("expected redirect error")
 	}
 }
+
+func TestRunRejectsUnusableArtifactDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, transcriptName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d, err := Run(context.Background(), Config{Case: Case{OutDir: dir}})
+	if err == nil || d == nil || d.Error == "" {
+		t.Fatalf("expected a decision and artifact cleanup error, got %v, %v", d, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, decisionJSONName)); !os.IsNotExist(err) {
+		t.Fatalf("unexpected decision file after cleanup failure: %v", err)
+	}
+}

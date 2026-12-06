@@ -95,9 +95,6 @@ type verifiedAnswer struct {
 // alongside that Decision.
 func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	started := time.Now()
-	if err := clearTriageArtifacts(cfg.Case.OutDir); err != nil {
-		return nil, err
-	}
 	if cfg.HTTP == nil {
 		cfg.HTTP = &http.Client{Timeout: 30 * time.Second}
 	}
@@ -141,6 +138,11 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		Verdict:  VerdictUnknown,
 		Category: CategoryUncertain,
 		Model:    ModelInfo{Requested: strings.TrimSpace(cfg.Model)},
+	}
+	if err := clearTriageArtifacts(cfg.Case.OutDir); err != nil {
+		d.Error = err.Error()
+		d.ElapsedMS = time.Since(started).Milliseconds()
+		return d, err
 	}
 	// A distribution binary from another revision raises its question before
 	// any answer exists; the error path and the final decision both publish it.

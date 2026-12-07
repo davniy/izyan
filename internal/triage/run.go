@@ -283,6 +283,30 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		d.Timing.ScanMS = time.Since(preStarted).Milliseconds()
 	}
 
+	if cfg.SemanticReviewer != nil {
+		d.Semantic = &SemanticReview{}
+		if cfg.Govulncheck.Mode.effective() == GovulncheckModeLazy && runCtx.Err() == nil && time.Until(deadlineOf(runCtx)) >= govulncheckMinTimeout {
+			scanStarted := time.Now()
+			scan := RunGovulncheck(runCtx, env, cfg.Govulncheck, GovulncheckDeciding, cfg.Log)
+			d.Timing.ScanMS = time.Since(scanStarted).Milliseconds()
+			env.GovulncheckScan = scan
+			pre = append([]Observation{govulncheckObservation("gov-1", adv, scan)}, pre...)
+		}
+		semanticStarted := time.Now()
+		runSemantic(runCtx, cfg, env, g, pre, d)
+		d.Timing.ModelMS = time.Since(semanticStarted).Milliseconds()
+		for _, question := range distributionQuestions {
+			d.OpenQuestions = appendOpenQuestion(d.OpenQuestions, question)
+		}
+		d.ElapsedMS = time.Since(started).Milliseconds()
+		if cfg.Case.OutDir != "" {
+			if err := WriteReport(cfg.Case.OutDir, d); err != nil {
+				return d, err
+			}
+		}
+		return d, nil
+	}
+
 	// One evidence-repair round and one commit round run inside investigate:
 	// each re-measures what the model already measured. A failed continuation
 	// never discards the previous answer; its verified claims and policy

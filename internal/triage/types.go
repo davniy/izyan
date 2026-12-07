@@ -691,6 +691,8 @@ type Timing struct {
 
 // Decision is the output document of one triage run.
 type Decision struct {
+	// Semantic is an experimental recommendation, never an authoritative verdict.
+	Semantic *SemanticReview `json:"semantic,omitempty"`
 	SchemaVersion string   `json:"schema_version"`
 	Case          CaseInfo `json:"case"`
 	Verdict       Verdict  `json:"verdict"`
@@ -895,6 +897,9 @@ type Completer interface {
 
 // Config is one triage run.
 type Config struct {
+	// SemanticReviewer enables the opt-in experiment instead of deterministic admission.
+	SemanticReviewer *FallbackSpec
+
 	Case                Case
 	Completer           Completer
 	HTTP                *http.Client
@@ -1046,6 +1051,9 @@ type BenchCase struct {
 
 // BenchConfig is one benchmark run.
 type BenchConfig struct {
+	// SemanticReviewer enables scoring model-reviewed recommendations.
+	SemanticReviewer *FallbackSpec
+
 	TasksPath string
 	ReposDir  string
 	OutDir    string
@@ -1071,6 +1079,8 @@ type BenchConfig struct {
 
 // BenchSummary is the aggregate of one benchmark run.
 type BenchSummary struct {
+	// Evaluation identifies experimental scores, not official VEX decisions.
+	Evaluation string `json:"evaluation,omitempty"`
 	SchemaVersion        string  `json:"schema_version"`
 	Tasks                int     `json:"tasks"`
 	Exploitable          int     `json:"exploitable"`

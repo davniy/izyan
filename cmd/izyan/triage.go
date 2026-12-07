@@ -29,6 +29,7 @@ func runTriage(args []string) error {
 	distribution := fs.String("distribution", "", "Go binary, directory, or ZIP whose Go binaries measure the product toolchain (optional, outranks every declaration)")
 	out := fs.String("out", "", "output directory (decision.json, decision.md, vex.json)")
 	model := fs.String("model", "", "model override (default LLM_BUILD_MODEL)")
+	semanticModel := fs.String("semantic-review-model", "", "experimental LLM reviewer model (recommendations only; no automatic verdict)")
 	var fallbackModels fallbackModelList
 	fs.Var(&fallbackModels, "fallback-model", "second investigator model used when the primary abstains (repeatable)")
 	llmEnv := fs.String("llm-env", "", "dotenv file with LLM_* variables")
@@ -68,6 +69,10 @@ func runTriage(args []string) error {
 	if err != nil {
 		return err
 	}
+	semanticReviewer, err := triageSemanticReviewer(*semanticModel, fallbacks)
+	if err != nil {
+		return err
+	}
 	var ticketText string
 	if *ticket != "" {
 		raw, err := os.ReadFile(*ticket)
@@ -97,6 +102,8 @@ func runTriage(args []string) error {
 		Fallbacks:       fallbacks,
 		Govulncheck:     gvc,
 		Log:             func(format string, a ...any) { fmt.Fprintf(os.Stderr, format+"\n", a...) },
+
+		SemanticReviewer: semanticReviewer,
 	})
 	if err != nil {
 		return err
@@ -107,6 +114,9 @@ func runTriage(args []string) error {
 	}
 	for _, reason := range d.Policy.Reasons {
 		fmt.Printf("policy: %s\n", reason)
+	}
+	if d.Semantic != nil {
+		fmt.Printf("experimental recommendation: %s (%s); human review required\n", d.Semantic.Recommendation.Verdict(), d.Semantic.Recommendation)
 	}
 	fmt.Printf("decision: %s\n", filepath.Join(*out, "decision.json"))
 	fmt.Printf("report:   %s\n", filepath.Join(*out, "decision.md"))
@@ -121,6 +131,7 @@ func runTriageBench(args []string) error {
 	caseGlob := fs.String("case", "", "task id filter (glob or substring)")
 	workers := fs.Int("workers", 4, "parallel cases")
 	model := fs.String("model", "", "model override (default LLM_BUILD_MODEL)")
+	semanticModel := fs.String("semantic-review-model", "", "experimental LLM reviewer model (recommendations only; no automatic verdict)")
 	var fallbackModels fallbackModelList
 	fs.Var(&fallbackModels, "fallback-model", "second investigator model used when the primary abstains (repeatable)")
 	llmEnv := fs.String("llm-env", "", "dotenv file with LLM_* variables")
@@ -159,6 +170,10 @@ func runTriageBench(args []string) error {
 	if err != nil {
 		return err
 	}
+	semanticReviewer, err := triageSemanticReviewer(*semanticModel, fallbacks)
+	if err != nil {
+		return err
+	}
 	summary, err := triage.RunBench(context.Background(), triage.BenchConfig{
 		TasksPath:       *tasks,
 		ReposDir:        *repos,
@@ -174,9 +189,14 @@ func runTriageBench(args []string) error {
 		Fallbacks:       fallbacks,
 		Govulncheck:     gvc,
 		Log:             func(format string, a ...any) { fmt.Fprintf(os.Stderr, format+"\n", a...) },
+
+		SemanticReviewer: semanticReviewer,
 	})
 	if err != nil {
 		return err
+	}
+	if summary.Evaluation != "" {
+		fmt.Printf("evaluation: %s (not authoritative verdicts)\n", summary.Evaluation)
 	}
 	fmt.Printf("cases=%d correct=%d decided=%d abstain=%d failed=%d false_safe=%d false_positive=%d\n",
 		summary.Tasks, summary.Correct, summary.Decided, summary.Abstain, summary.Failed,
@@ -215,6 +235,20 @@ func triageCompleter(llmEnv, model string) (triage.Completer, string, error) {
 		return nil, "", fmt.Errorf("%w (set LLM_BASE_URL and LLM_BUILD_MODEL or LLM_ANALYZE_MODEL, or pass --llm-env)", err)
 	}
 	return triage.NewLLMCompleter(cfg), cfg.Model, nil
+}
+
+func triageSemanticReviewer(model string, fallbacks []triage.FallbackSpec) (*triage.FallbackSpec, error) {
+	if model == "" {
+		return nil, nil
+	}
+	if len(fallbacks) != 0 {
+		return nil, fmt.Errorf("--semantic-review-model and --fallback-model are mutually exclusive")
+	}
+	completer, usedModel, err := triageCompleter("", model)
+	if err != nil {
+		return nil, err
+	}
+	return &triage.FallbackSpec{Model: usedModel, Completer: completer}, nil
 }
 
 // fallbackModelList collects repeated --fallback-model values in flag order.

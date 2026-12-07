@@ -306,7 +306,13 @@ func RunBench(ctx context.Context, cfg BenchConfig) (BenchSummary, error) {
 	close(jobs)
 	wg.Wait()
 
+	if cfg.SemanticReviewer != nil {
+		results = semanticBenchProjection(results)
+	}
 	summary := ScoreBench(selected, results)
+	if cfg.SemanticReviewer != nil {
+		summary.Evaluation = "semantic_recommendation"
+	}
 	summary.ElapsedMS = time.Since(start).Milliseconds()
 	if err := writeBenchOutputs(cfg.OutDir, selected, results, summary); err != nil {
 		return summary, err
@@ -385,7 +391,7 @@ func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*De
 		}
 		return d
 	}
-	if d := resumableBenchDecision(dir, c); d != nil {
+	if d := resumableBenchDecision(dir, c); d != nil && (d.Semantic != nil) == (cfg.SemanticReviewer != nil) {
 		return d
 	}
 	clearBenchArtifacts(dir)
@@ -406,6 +412,8 @@ func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*De
 		Fallbacks:       cfg.Fallbacks,
 		Govulncheck:     cfg.Govulncheck,
 		Log:             cfg.Log,
+
+		SemanticReviewer: cfg.SemanticReviewer,
 	}
 
 	d, err := runner(runCtx, runCfg)
@@ -588,6 +596,9 @@ func writeBenchOutputs(outDir string, cases []BenchCase, results map[string]*Dec
 func renderBenchMetrics(cases []BenchCase, results map[string]*Decision, s BenchSummary) string {
 	var b strings.Builder
 	b.WriteString("# VEX-Bench results\n\n")
+	if s.Evaluation == "semantic_recommendation" {
+		b.WriteString("Experimental scores of agreed LLM recommendations, not authoritative verdicts. Accepted means model agreement.\n\n")
+	}
 	b.WriteString("| Metric | Value |\n|---|---|\n")
 	row := func(k, v string) {
 		fmt.Fprintf(&b, "| %s | %s |\n", k, v)

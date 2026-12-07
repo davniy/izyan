@@ -76,6 +76,8 @@ type session struct {
 	lastResort bool
 	final      *finalAnswer
 
+	observationPrefix string
+
 	maxTools int
 	maxCalls int
 	maxObs   int
@@ -377,7 +379,7 @@ func (s *session) continueToFinal(ctx context.Context, feedback string, singleRe
 			args = map[string]any{}
 		}
 		obs := Observation{
-			ID:   fmt.Sprintf("obs-%d", s.usage.ToolCalls+1),
+			ID:   fmt.Sprintf("%s-%d", nonEmpty(s.observationPrefix, "obs"), s.usage.ToolCalls+1),
 			Kind: kind,
 			Args: args,
 		}

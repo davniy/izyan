@@ -98,6 +98,9 @@ func writeTranscriptFile(dir, name string, messages []Message) error {
 
 // actionFor renders the one-line human action for a decision.
 func actionFor(d *Decision) string {
+	if d.Semantic != nil {
+		return "Experimental model recommendation only; human review required. Do not automatically close this ticket."
+	}
 	switch d.Verdict {
 	case VerdictExploitable:
 		return "Patch: update the affected module to a fixed version and re-check the call site."
@@ -152,6 +155,10 @@ func decisionMarkdown(d *Decision) string {
 	fmt.Fprintf(&b, "**Action:** %s\n\n", actionFor(d))
 	if len(d.Policy.Basis) > 0 {
 		fmt.Fprintf(&b, "Basis: %s\n\n", strings.Join(d.Policy.Basis, ", "))
+	}
+
+	if d.Semantic != nil {
+		writeSemanticMarkdown(&b, d.Semantic)
 	}
 
 	b.WriteString("## Evidence\n\n")

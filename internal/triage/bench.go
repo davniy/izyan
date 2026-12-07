@@ -36,6 +36,8 @@ type benchTaskJSON struct {
 
 // benchCaseRow is one line of cases.jsonl.
 type benchCaseRow struct {
+	Evaluation string `json:"evaluation,omitempty"`
+
 	TaskID             string   `json:"task_id"`
 	GroundTruth        string   `json:"gt"`
 	Verdict            Verdict  `json:"verdict"`
@@ -560,7 +562,7 @@ func writeBenchOutputs(outDir string, cases []BenchCase, results map[string]*Dec
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	for _, c := range cases {
-		row := benchCaseRow{TaskID: c.TaskID, GroundTruth: c.GroundTruth}
+		row := benchCaseRow{TaskID: c.TaskID, GroundTruth: c.GroundTruth, Evaluation: summary.Evaluation}
 		if d := results[c.TaskID]; d != nil {
 			row.Verdict = d.Verdict
 			row.Category = d.Category

@@ -693,6 +693,7 @@ type Timing struct {
 type Decision struct {
 	// Semantic is an experimental recommendation, never an authoritative verdict.
 	Semantic *SemanticReview `json:"semantic,omitempty"`
+
 	SchemaVersion string   `json:"schema_version"`
 	Case          CaseInfo `json:"case"`
 	Verdict       Verdict  `json:"verdict"`
@@ -1081,6 +1082,7 @@ type BenchConfig struct {
 type BenchSummary struct {
 	// Evaluation identifies experimental scores, not official VEX decisions.
 	Evaluation string `json:"evaluation,omitempty"`
+
 	SchemaVersion        string  `json:"schema_version"`
 	Tasks                int     `json:"tasks"`
 	Exploitable          int     `json:"exploitable"`

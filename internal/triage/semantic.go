@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // SemanticReview is an experimental, human-review-only result. Agreement
@@ -110,7 +111,14 @@ func runSemantic(ctx context.Context, cfg Config, env Env, g *ModuleGraph, seed 
 	result := d.Semantic
 	result.Recommendation = CategoryUncertain
 	d.Policy.Reasons = []string{"experimental semantic review: human verification required"}
-	primary, err := semanticSession(ctx, cfg, env, g, seed, nil)
+	// Keep part of the shared case deadline available for the independent review.
+	primaryCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		primaryCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)*2/3)
+		defer cancel()
+	}
+	primary, err := semanticSession(primaryCtx, cfg, env, g, seed, nil)
 	if primary != nil {
 		result.Proposal = primary.Final
 		result.Evidence = semanticEvidence(primary.Final, primary.Observations)
@@ -151,6 +159,7 @@ func runSemantic(ctx context.Context, cfg Config, env Env, g *ModuleGraph, seed 
 	}
 	if err != nil {
 		result.Reason = "reviewer: " + err.Error()
+		d.Error = result.Reason
 		return
 	}
 	if problem := semanticAnswerProblem(review.Final, review.Observations); problem != "" {

@@ -103,3 +103,19 @@ go run ./cmd/izyan eval --corpus eval/corpus-real.json -j 4
 - [ ] Нет регрессий на бенчмарках (`false-safe = 0`).
 - [ ] В коде и тестах нет хардкода имён анализируемых продуктов и приватных путей.
 - [ ] Описание PR содержит понятное объяснение решаемой проблемы и архитектурного подхода.
+
+## 7. Beta and stable releases
+
+Development PRs target `develop`. Successful CI on a code-changing push to
+`develop` automatically tags a pre-release `vX.Y.Z-beta.N`. The target
+version is calculated from the latest reachable stable tag using Conventional
+Commits; N increments for that target version. A retry of the same commit
+reuses its beta tag. Documentation-only pushes do not publish a beta.
+To retry or request a beta manually, run the CI workflow on `develop`.
+
+Beta releases are published in GitHub Releases with the pre-release flag and
+never replace Latest. The existing Release workflow builds the same platform
+archives for both channels. Stable releases on `master` consider only
+reachable stable tags. Merge the stable-tag compatibility change into
+`master` before enabling beta publication; merge/synchronize master into
+develop as usual. Promote tested changes to master for a stable release.

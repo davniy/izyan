@@ -5,10 +5,14 @@ on:
     branches: [ master, develop ]
   push:
     branches: [ master, develop ]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -89,3 +93,62 @@ jobs:
             -ldflags="-s -w -X main.Version=ci-${{ github.sha }} -X main.Commit=${{ github.sha }} -X main.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             -o dist/${{ matrix.binary }} \
             ./cmd/izyan
+
+  beta:
+    name: Tag & publish beta
+    needs: build-check
+    if: github.ref == 'refs/heads/develop' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    concurrency:
+      group: beta-release-develop
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tag beta and dispatch release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          git fetch origin master --tags --force --quiet
+          # Until master uses the stable-only version calculation, beta tags
+          # could break its legacy release workflow. Fail closed during rollout.
+          if ! git show origin/master:.github/scripts/next-version.sh >/dev/null 2>&1; then
+            echo "::error::Merge the stable-tag compatibility PR into master first."
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            changed=$(git diff --name-only "$BEFORE" HEAD | grep -Ev '^(docs/)|\.(md|MD|png|jpg|jpeg|svg|gif)$|^LICENSE$' || true)
+            if [[ -z "$changed" ]]; then
+              echo "Documentation-only push; skip beta."
+              exit 0
+            fi
+          fi
+          base=$(bash .github/scripts/next-version.sh)
+          if [[ -z "$base" ]]; then
+            echo "No unreleased code changes; skip beta."
+            exit 0
+          fi
+          # Reuse an existing beta tag for this commit when retrying a run.
+          tag=$(git tag --points-at HEAD --list "${base}-beta.*" --sort=-v:refname | grep -E -- '-beta\.[1-9][0-9]*$' | sed -n '1p' || true)
+          if [[ -z "$tag" ]]; then
+            last=$(git tag --list "${base}-beta.*" --sort=-v:refname | grep -E -- '-beta\.[1-9][0-9]*$' | sed -n '1p' || true)
+            n=0
+            if [[ -n "$last" ]]; then n=${last##*.}; fi
+            tag="${base}-beta.$((n + 1))"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" -m "Beta $tag" HEAD
+            git push origin "refs/tags/$tag"
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists."
+            exit 0
+          fi
+          gh workflow run release.yml --ref develop -f tag="$tag"

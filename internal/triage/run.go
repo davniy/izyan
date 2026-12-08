@@ -292,6 +292,11 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 			env.GovulncheckScan = scan
 			pre = append([]Observation{govulncheckObservation("gov-1", adv, scan)}, pre...)
 		}
+		if cfg.DownloadModules {
+			if graph := measureSemanticPackageGraph(runCtx, env, cfg); graph != nil {
+				pre = append([]Observation{*graph}, pre...)
+			}
+		}
 		semanticStarted := time.Now()
 		runSemantic(runCtx, cfg, env, g, pre, d)
 		d.Timing.ModelMS = time.Since(semanticStarted).Milliseconds()

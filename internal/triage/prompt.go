@@ -599,7 +599,16 @@ func BuildUserPrompt(cfg *Config, adv *Advisory, g *ModuleGraph, seed []Observat
 	b.WriteString("- fixcheck {\"module\":\"example.com/dep\"} — advisory symbols compared between the installed version and the first fixed release; status identical|differs|unknown.\n")
 	b.WriteString("- releasecheck {\"module\":\"example.com/dep\"} — every advisory package compared between the vendor tree and the published release at the installed version; status identical|differs|unknown. A replacement or an unvendored snapshot never verifies.\n")
 	b.WriteString("- generated {\"dependency\":\"example.com/gen/wrapper\"} — a vendored wrapper the product imports that imports a non-importable plugin/ or internal/ advisory package; reports generator binaries, header-matched artifacts, installed-only and fixed-only emitted lines, and status pre_fix|fixed|unknown. Positive evidence only; never an absence.\n")
-	b.WriteString("- govulncheck {\"modules\":[\"example.com/dep\"]} — call-graph reachability scan; when the case carries a measured block, cite it rather than re-running. When it carries none, the call graph was not measured: decide from the lexical forms, do not cite govulncheck_* claims; the runtime may show it later. A generator's output is invisible to govulncheck: for an advisory whose vulnerable code is generated, govulncheck_unreachable returns UNVERIFIED (generator) and cannot carry a negative; use the lexical forms.\n")
+	if cfg != nil && cfg.SemanticReviewer != nil {
+		b.WriteString("The modules tool matches module names. Its exact-path result does not measure whether a package is in the build. Use the measured package_graph for package inclusion and direct importers when it is available. Use govulncheck for measured symbol reachability.\n")
+		if cfg.Govulncheck.Mode.effective() == GovulncheckModeOff {
+			b.WriteString("- govulncheck is disabled for this case. Do not call it or cite a scan.\n")
+		} else {
+			b.WriteString("- govulncheck {\"modules\":[\"example.com/dep\"]} — read the case's measured call graph, when available. An unavailable or failed scan supplies no reachability evidence.\n")
+		}
+	} else {
+		b.WriteString("- govulncheck {\"modules\":[\"example.com/dep\"]} — call-graph reachability scan; when the case carries a measured block, cite it rather than re-running. When it carries none, the call graph was not measured: decide from the lexical forms, do not cite govulncheck_* claims; the runtime may show it later. A generator's output is invisible to govulncheck: for an advisory whose vulnerable code is generated, govulncheck_unreachable returns UNVERIFIED (generator) and cannot carry a negative; use the lexical forms.\n")
+	}
 	b.WriteString("- fetch {\"url\":\"<advisory reference URL>\"} — verbatim reference text, allowlisted by the advisory.\n")
 	b.WriteString("Cite observation ids exactly as the runtime returns them (obs-1, obs-2, ...).\n")
 	return b.String()

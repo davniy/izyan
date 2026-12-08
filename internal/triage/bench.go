@@ -393,7 +393,7 @@ func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*De
 		}
 		return d
 	}
-	if d := resumableBenchDecision(dir, c); d != nil && (d.Semantic != nil) == (cfg.SemanticReviewer != nil) {
+	if d := resumableBenchDecision(dir, c, cfg); d != nil {
 		return d
 	}
 	clearBenchArtifacts(dir)
@@ -476,8 +476,9 @@ var benchArtifacts = []string{decisionJSONName, decisionMDName, vexJSONName}
 // resumableBenchDecision returns the stored decision for one case only when
 // its report is complete and still describes this task: same schema, same
 // ordered identifier list, same commit (or an unpinned stored commit) and no
-// error. Anything else is stale and the case runs again.
-func resumableBenchDecision(dir string, c BenchCase) *Decision {
+// error. The mode must match. Semantic reports also need matching model names
+// and the current review protocol.
+func resumableBenchDecision(dir string, c BenchCase, cfg BenchConfig) *Decision {
 	for _, name := range benchArtifacts {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			return nil
@@ -516,6 +517,17 @@ func resumableBenchDecision(dir string, c BenchCase) *Decision {
 	}
 	if d.Error != "" {
 		return nil
+	}
+	if (d.Semantic != nil) != (cfg.SemanticReviewer != nil) {
+		return nil
+	}
+	if r := d.Semantic; r != nil {
+		if d.Model.Requested != strings.TrimSpace(cfg.Model) || r.ReviewerModel.Requested != strings.TrimSpace(cfg.SemanticReviewer.Model) {
+			return nil
+		}
+		if r.RecommendationVerdict == "" || r.ReviewProtocol != semanticReviewProtocol {
+			return nil
+		}
 	}
 	return &d
 }
@@ -599,7 +611,7 @@ func renderBenchMetrics(cases []BenchCase, results map[string]*Decision, s Bench
 	var b strings.Builder
 	b.WriteString("# VEX-Bench results\n\n")
 	if s.Evaluation == "semantic_recommendation" {
-		b.WriteString("Experimental scores of agreed LLM recommendations, not authoritative verdicts. Accepted means model agreement.\n\n")
+		b.WriteString("Experimental scores of analyst recommendations. Accepted means the reviewer found the cited evidence sufficient.\n\n")
 	}
 	b.WriteString("| Metric | Value |\n|---|---|\n")
 	row := func(k, v string) {

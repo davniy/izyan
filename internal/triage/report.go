@@ -98,8 +98,22 @@ func writeTranscriptFile(dir, name string, messages []Message) error {
 
 // actionFor renders the one-line human action for a decision.
 func actionFor(d *Decision) string {
-	if d.Semantic != nil {
-		return "Experimental model recommendation only; human review required. Do not automatically close this ticket."
+	if r := d.Semantic; r != nil {
+		switch r.RecommendationVerdict {
+		case VerdictExploitable:
+			return "Prioritize for remediation review. Verify the cited evidence."
+		case VerdictNotAffected:
+			return "Verify the cited justification before closing the ticket."
+		default:
+			if r.Review == nil && r.Proposal != nil && r.Proposal.Category == CategoryUncertain {
+				for _, question := range r.Proposal.OpenQuestions {
+					if question = strings.TrimSpace(question); question != "" {
+						return question
+					}
+				}
+			}
+			return "Resolve the disagreement or missing evidence described below."
+		}
 	}
 	switch d.Verdict {
 	case VerdictExploitable:
@@ -134,7 +148,13 @@ func decisionMarkdown(d *Decision) string {
 	if category == "" {
 		category = CategoryUncertain
 	}
-	fmt.Fprintf(&b, "# %s — %s (%s)\n\n", cve, verdict, category)
+	if d.Semantic == nil {
+		fmt.Fprintf(&b, "# %s — %s (%s)\n\n", cve, verdict, category)
+	} else if d.Semantic.RecommendationVerdict == VerdictUnknown {
+		fmt.Fprintf(&b, "# %s — needs analyst review\n\nOfficial verdict: %s\n\n", cve, verdict)
+	} else {
+		fmt.Fprintf(&b, "# %s — recommended %s\n\nOfficial verdict: %s\n\n", cve, d.Semantic.RecommendationLabel(), verdict)
+	}
 	if summary := strings.TrimSpace(d.Summary); summary != "" {
 		b.WriteString(summary)
 		b.WriteString("\n\n")

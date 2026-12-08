@@ -4,7 +4,26 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/davniy/izyan/internal/affected"
 )
+
+func TestSemanticPackageGraphReportsDirectImporters(t *testing.T) {
+	packages := []affected.Package{
+		{ImportPath: "example.com/app", Imports: []string{"example.com/wrapper"}},
+		{ImportPath: "example.com/wrapper", Imports: []string{"example.com/lib/parser"}},
+		{ImportPath: "example.com/lib/parser"},
+	}
+	result := renderSemanticPackageGraph(packages, []string{"example.com/lib/parser", "example.com/lib/other"})
+	for _, want := range []string{
+		"example.com/lib/parser: in_graph=true direct_importers=example.com/wrapper",
+		"example.com/lib/other: in_graph=false",
+	} {
+		if !strings.Contains(result, want) {
+			t.Errorf("missing %q in %s", want, result)
+		}
+	}
+}
 
 func TestSemanticAnswerAllowsFreeformEvidence(t *testing.T) {
 	answer := &finalAnswer{
@@ -13,17 +32,24 @@ func TestSemanticAnswerAllowsFreeformEvidence(t *testing.T) {
 		Claims:   []Claim{{Statement: "The control normalizes the input.", Observations: []string{"obs-1"}}},
 	}
 	obs := map[string]Observation{"obs-1": {ID: "obs-1", Result: "source snippet"}}
-	if problem := semanticAnswerProblem(answer, obs); problem != "" {
+	if problem, _ := semanticAnswerProblem(answer, obs); problem != "" {
 		t.Fatal(problem)
 	}
 	answer.Claims[0].Observations = []string{"invented"}
-	if problem := semanticAnswerProblem(answer, obs); problem == "" {
+	if problem, badCitation := semanticAnswerProblem(answer, obs); problem == "" || !badCitation {
 		t.Fatal("invented citation was accepted")
 	}
 	answer.Claims[0].Observations = []string{"obs-1"}
 	obs["obs-1"] = Observation{ID: "obs-1", Error: "unavailable"}
-	if problem := semanticAnswerProblem(answer, obs); problem == "" {
+	if problem, badCitation := semanticAnswerProblem(answer, obs); problem == "" || !badCitation {
 		t.Fatal("failed observation was accepted")
+	}
+	for _, status := range []string{govulncheckStatusFailed, govulncheckStatusUnavailable, govulncheckStatusTimeout, govulncheckStatusOK} {
+		obs["obs-1"] = govulncheckObservation("obs-1", nil, &GovulncheckScan{Status: status})
+		problem, badCitation := semanticAnswerProblem(answer, obs)
+		if accepted := problem == "" && !badCitation; accepted != (status == govulncheckStatusOK) {
+			t.Errorf("scan status %s: accepted=%t, problem=%q", status, accepted, problem)
+		}
 	}
 }
 
@@ -31,11 +57,14 @@ func TestSemanticBenchProjectionDoesNotChangeDecision(t *testing.T) {
 	d := &Decision{
 		Verdict:  VerdictUnknown,
 		Category: CategoryUncertain,
-		Semantic: &SemanticReview{Recommendation: CategoryRuntimeProtected},
+		Semantic: &SemanticReview{RecommendationVerdict: VerdictNotAffected},
 	}
-	projected := semanticBenchProjection(map[string]*Decision{"case": d})["case"]
-	if projected.Verdict != VerdictNotAffected || !projected.Policy.Accepted {
-		t.Fatal("agreed recommendation not scored")
+	projected := semanticBenchProjection(map[string]*Decision{"case": d})
+	bench := ScoreBench([]BenchCase{{
+		TaskID: "case", GroundTruth: "not_exploitable", GroundTruthCategory: string(CategoryRuntimeProtected),
+	}}, projected)
+	if bench.Correct != 1 || bench.CategoryCorrect != 0 || !projected["case"].Policy.Accepted {
+		t.Fatalf("binary-only agreement scored incorrectly: %+v", bench)
 	}
 	if d.Verdict != VerdictUnknown || d.Policy.Accepted {
 		t.Fatal("authoritative decision was modified")
@@ -53,42 +82,130 @@ func TestSemanticInvestigationAndReview(t *testing.T) {
 	}
 	adv := &Advisory{ID: "CVE-2024-0001", Summary: "vulnlib vulnerability"}
 	for _, tc := range []struct {
-		name     string
-		category Category
-		want     Category
+		name        string
+		assessment  semanticAssessment
+		issue       string
+		want        Category
+		wantVerdict Verdict
 	}{
-		{"agree", CategoryRuntimeProtected, CategoryRuntimeProtected},
-		{"disagree", CategoryVulnerable, CategoryUncertain},
-		{"abstain", CategoryUncertain, CategoryUncertain},
+		{"accepts a bare assessment without classifying", assessmentAccept, "", CategoryRuntimeProtected, VerdictNotAffected},
+		{"identifies a decisive missing fact", assessmentNeedsEvidence, "Check whether the deployment enables the feature.", CategoryUncertain, VerdictUnknown},
+		{"identifies a contradiction", assessmentContradicted, "The cited call bypasses the proposed control.", CategoryUncertain, VerdictUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			primary := &scriptedTriageCompleter{replies: []Reply{
 				{Content: `{"tool":"search","args":{"subject":"ServeAgent","scope":"first_party"}}`},
 				{Content: `{"final":{"category":"runtime_protected","summary":"Product-specific analysis","claims":[{"statement":"ServeAgent is declared","observations":["obs-1"]}]}}`},
 			}}
+			claims := `[{"statement":"Call site exists","observations":["review-obs-1","obs-1"]}]`
+			if tc.assessment == assessmentNeedsEvidence {
+				claims = "[]"
+			}
+			assessment := `{"assessment":"` + string(tc.assessment) + `","summary":"Independent review","decisive_issue":"` + tc.issue + `","claims":` + claims + `}`
+			if tc.assessment != assessmentAccept {
+				assessment = `{"final":` + assessment + `}`
+			}
 			reviewer := &scriptedTriageCompleter{replies: []Reply{
 				{Content: `{"tool":"search","args":{"subject":"vulnlib.Run","scope":"first_party"}}`},
-				{Content: `{"final":{"category":"` + string(tc.category) + `","summary":"Independent analysis","claims":[{"statement":"Call site exists","observations":["review-obs-1","obs-1"]}]}}`},
+				{Content: assessment},
 			}}
 			cfg := Config{
 				Case:      Case{CVE: adv.ID, RepoPath: repo},
 				Completer: primary,
+				Model:     "investigator",
 
 				SemanticReviewer: &FallbackSpec{Model: "reviewer", Completer: reviewer},
 			}
 			d := &Decision{Verdict: VerdictUnknown, Category: CategoryUncertain, Semantic: &SemanticReview{}}
 			runSemantic(context.Background(), cfg, Env{Repo: repo, Advisory: adv}, g, nil, d)
-			if d.Error != "" || d.Semantic.Recommendation != tc.want {
-				t.Fatalf("recommendation = %s, error = %s, reason = %s", d.Semantic.Recommendation, d.Error, d.Semantic.Reason)
+			if d.Error != "" || d.Semantic.Recommendation != tc.want || d.Semantic.RecommendationVerdict != tc.wantVerdict {
+				t.Fatalf("recommendation = %s, error = %s, reason = %s", d.Semantic.RecommendationLabel(), d.Error, d.Semantic.Reason)
 			}
 			if d.Verdict != VerdictUnknown || d.Policy.Accepted {
 				t.Fatal("experimental result changed official verdict")
+			}
+			if got := vexDocumentFor(d).Statements[0].Status; got != "under_investigation" {
+				t.Fatalf("official VEX status = %s", got)
+			}
+			if tc.issue != "" && d.Semantic.Reason != tc.issue {
+				t.Fatalf("analyst did not receive the decisive issue: %q", d.Semantic.Reason)
+			}
+			if d.Model.Requested != cfg.Model || d.Semantic.ReviewerModel.Requested != cfg.SemanticReviewer.Model {
+				t.Fatal("configured model identities were lost")
 			}
 			if len(reviewer.calls) != 2 || !strings.Contains(lastUserMessage(t, reviewer.calls[0]), "obs-1") {
 				t.Fatal("reviewer did not receive primary evidence")
 			}
 			if strings.Contains(primary.calls[0].System, "Decision table") {
 				t.Fatal("formal policy leaked into the semantic prompt")
+			}
+		})
+	}
+}
+
+func TestSemanticCitationRepair(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	g, err := LoadModuleGraph(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adv := &Advisory{ID: "CVE-2024-0001", Summary: "vulnlib vulnerability"}
+	env := Env{Repo: repo, Advisory: adv}
+	seed := []Observation{{ID: "scan-1", Kind: KindGovulncheck, Error: "scan unavailable"}}
+	answer := func(id string) Reply {
+		return Reply{Content: `{"final":{"category":"runtime_protected","summary":"Measured source","claims":[{"statement":"A call site exists","observations":["` + id + `"]}]}}`}
+	}
+	reviewAnswer := func(id string) Reply {
+		return Reply{Content: `{"final":{"assessment":"accept","summary":"Measured source supports the proposal","claims":[{"statement":"A call site exists","observations":["` + id + `"]}]}}`}
+	}
+	for _, tt := range []struct {
+		name      string
+		badID     string
+		corrected string
+		want      Verdict
+		primary   bool
+	}{
+		{"reviewer corrects failed scan citation", "scan-1", "review-obs-1", VerdictNotAffected, false},
+		{"reviewer corrects missing citation", "obs-4", "review-obs-1", VerdictNotAffected, false},
+		{"reviewer keeps missing citation", "obs-4", "obs-4", VerdictUnknown, false},
+		{"investigator corrects failed observation citation", "scan-1", "obs-1", VerdictNotAffected, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			search := Reply{Content: `{"tool":"search","args":{"subject":"ServeAgent","scope":"first_party"}}`}
+			investigator := &scriptedTriageCompleter{replies: []Reply{search, answer("obs-1")}}
+			reviewer := &scriptedTriageCompleter{replies: []Reply{search, reviewAnswer(tt.badID), reviewAnswer(tt.corrected)}}
+			repairing := reviewer
+			successfulIDs := `IDs: ["obs-1" "review-obs-1"]`
+			if tt.primary {
+				investigator.replies = []Reply{search, answer(tt.badID), answer(tt.corrected)}
+				reviewer.replies = []Reply{search, reviewAnswer("review-obs-1")}
+				repairing = investigator
+				successfulIDs = `IDs: ["obs-1"]`
+			}
+			cfg := Config{
+				Case:             Case{CVE: adv.ID, RepoPath: repo},
+				Completer:        investigator,
+				Govulncheck:      GovulncheckConfig{Mode: GovulncheckModeOff},
+				SemanticReviewer: &FallbackSpec{Model: "reviewer", Completer: reviewer},
+			}
+			d := &Decision{Verdict: VerdictUnknown, Category: CategoryUncertain, Semantic: &SemanticReview{}}
+			runSemantic(context.Background(), cfg, env, g, seed, d)
+
+			if len(repairing.calls) != 3 || d.Usage.LLMCalls != 5 {
+				t.Fatalf("repairing session calls=%d, total=%d, want one correction", len(repairing.calls), d.Usage.LLMCalls)
+			}
+			if feedback := lastUserMessage(t, repairing.calls[2]); !strings.Contains(feedback, tt.badID) ||
+				!strings.Contains(feedback, successfulIDs) {
+				t.Fatalf("correction feedback = %q", feedback)
+			}
+			if d.Semantic.RecommendationVerdict != tt.want || d.Verdict != VerdictUnknown || d.Error != "" {
+				t.Fatalf("unexpected decision after repair: %+v, error=%q", d.Semantic, d.Error)
+			}
+			if !strings.Contains(d.Semantic.InvestigatorCitationIssue+d.Semantic.ReviewCitationIssue, tt.badID) {
+				t.Fatalf("initial citation error missing: %+v", d.Semantic)
+			}
+			if prompt := lastUserMessage(t, investigator.calls[0]); !strings.Contains(prompt, "govulncheck is disabled") {
+				t.Fatal("disabled scan was advertised as available")
 			}
 		})
 	}

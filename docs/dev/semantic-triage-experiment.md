@@ -5,21 +5,29 @@ Hypothesis: generic measurement tools plus independent semantic review will gene
 Build from this branch. Use an approved LLM endpoint for both models. The reviewer can be a different model (recommended).
 
 ```sh
-izyan triage --repo /path/to/snapshot --cve CVE-ID --out ./baseline --model investigator
-izyan triage --repo /path/to/snapshot --cve CVE-ID --out ./semantic --model investigator --semantic-review-model reviewer
+izyan triage --repo /path/to/snapshot --cve CVE-ID --out ./baseline --model investigator \
+  --download-modules --govulncheck-mode always
+izyan triage --repo /path/to/snapshot --cve CVE-ID --out ./semantic --model investigator \
+  --semantic-review-model reviewer --download-modules --govulncheck-mode always
 ```
 
-The semantic run uses existing snapshot/advisory preparation and tools. One investigator and one independent reviewer each use the existing bounded tool session. The reviewer sees the proposal and its cited observations and may investigate independently. The code only checks the answer format and whether references resolve to successful observations. It does not interpret claim semantics or apply policy forms, gates, runtime closures, repairs of evidence, or fallback investigators. Protocol repair remains. Both sessions share the original case deadline and have individual tool/call budgets; the investigator gets at most two thirds of the remaining time, reserving the rest for review. Lazy govulncheck is measured before the sessions in this mode; use the same explicit scan mode for both comparison runs.
+The semantic run uses existing snapshot/advisory preparation and tools. One investigator and one independent reviewer each use the existing bounded tool session. The reviewer sees the proposal and its cited observations and may investigate independently. The code checks the answer format and whether references resolve to successful observations. Semantic review bypasses the policy forms, gates, runtime closures, and fallback investigators. Both sessions share the original case deadline and have individual tool and call budgets. The investigator gets at most two thirds of the remaining time, reserving the rest for review. Lazy govulncheck is measured before the sessions in this mode. Use the same explicit scan mode for both comparison runs.
 
-The official decision and VEX always remain UNKNOWN / under_investigation. The separate semantic object in decision.json contains the proposal, review, cited evidence, recommendation and reason. Model agreement is not proof. Human review is required. If the reviewer disagrees, abstains, fails, or cites unavailable evidence, the recommendation is uncertain.
+The experimental result is a decision for an analyst. The reviewer evaluates the evidence for the investigator's proposed category. An `accept` assessment endorses the proposal with cited observations. A `needs_evidence` assessment identifies the missing fact and how to verify it. A `contradicted` assessment identifies the contradiction and cites the evidence. Both blocking assessments record a `decisive_issue` for the analyst. The reviewer can return the assessment directly or inside the `final` object.
+
+The official decision and VEX remain UNKNOWN / under_investigation. The separate semantic object in decision.json records the proposal, review, cited evidence, recommendation and reason. An accepted proposal supplies the analyst recommendation. Each model gets one final response to correct invalid citations or withdraw unsupported claims within its existing budget. The report records the initial citation issue. A future VEX publication flow can use this record and capture the analyst's approval. Automated publication requires an explicit approval policy and separate validation on held-out projects.
+
+Install `govulncheck` and enable module downloads when the snapshot's dependencies can be fetched. This lets Izyan inspect dependency source and measure symbol reachability in the build. With module downloads enabled, the experimental path also measures `go list -deps -test` for advisory packages and records whether they enter the build graph and which packages directly import them. Failed or unavailable measurements supply diagnostics. An exact module-name lookup supplies module identity and version information.
 
 ## Benchmark
 
-Use fresh, different output directories with identical cases, model, timeout, scan mode and module-source settings.
+Use fresh, different output directories with identical cases, investigator model, timeout, scan mode and module-source settings. When resuming a semantic run, the benchmark reruns cases if either requested model name changes or the stored result comes from a different review protocol. Use a fresh directory when changing other evaluation settings.
 
 ```sh
-izyan triage bench --tasks tasks.jsonl --repos-dir snapshots --out bench-base --model investigator --govulncheck-mode always
-izyan triage bench --tasks tasks.jsonl --repos-dir snapshots --out bench-semantic --model investigator --semantic-review-model reviewer --govulncheck-mode always
+izyan triage bench --tasks tasks.jsonl --repos-dir snapshots --out bench-base --model investigator \
+  --download-modules --govulncheck-mode always
+izyan triage bench --tasks tasks.jsonl --repos-dir snapshots --out bench-semantic --model investigator \
+  --semantic-review-model reviewer --download-modules --govulncheck-mode always
 ```
 
 Experimental metrics.json labels evaluation as semantic_recommendation. Only benchmark aggregate/row verdicts and accepted flags are projected from the recommendation; case artifacts remain UNKNOWN. Compare decided rate, accuracy, false-safe, false-positive, and review time, especially on held-out corporate projects. Compare equal time budgets; no tuning on held-out cases. Do not use benchmark projection as a production verdict. If there is no substantial improvement, discard the experiment rather than build another verification framework.

@@ -108,15 +108,19 @@ func runTriage(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%s: %s (%s) in %.1fs\n", d.Case.CVE, d.Verdict, d.Category, time.Since(start).Seconds())
+	if d.Semantic == nil {
+		fmt.Printf("%s: %s (%s) in %.1fs\n", d.Case.CVE, d.Verdict, d.Category, time.Since(start).Seconds())
+	} else {
+		fmt.Printf("%s: experimental recommendation %s in %.1fs (human review required)\n",
+			d.Case.CVE, d.Semantic.RecommendationLabel(), time.Since(start).Seconds())
+		fmt.Printf("review: %s\n", d.Semantic.Reason)
+		fmt.Printf("official verdict: %s\n", d.Verdict)
+	}
 	if d.Error != "" {
 		fmt.Printf("error: %s\n", d.Error)
 	}
 	for _, reason := range d.Policy.Reasons {
 		fmt.Printf("policy: %s\n", reason)
-	}
-	if d.Semantic != nil {
-		fmt.Printf("experimental recommendation: %s (%s); human review required\n", d.Semantic.Recommendation.Verdict(), d.Semantic.Recommendation)
 	}
 	fmt.Printf("decision: %s\n", filepath.Join(*out, "decision.json"))
 	fmt.Printf("report:   %s\n", filepath.Join(*out, "decision.md"))

@@ -442,11 +442,13 @@ func claimFromInput(in claimInput) Claim {
 // control_on_path on report readback.
 func (f *finalAnswer) UnmarshalJSON(data []byte) error {
 	var wire struct {
-		Category      Category     `json:"category"`
-		Confidence    string       `json:"confidence"`
-		Summary       string       `json:"summary"`
-		Claims        []claimInput `json:"claims"`
-		OpenQuestions []string     `json:"open_questions"`
+		Category      Category           `json:"category"`
+		Assessment    semanticAssessment `json:"assessment"`
+		DecisiveIssue string             `json:"decisive_issue"`
+		Confidence    string             `json:"confidence"`
+		Summary       string             `json:"summary"`
+		Claims        []claimInput       `json:"claims"`
+		OpenQuestions []string           `json:"open_questions"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
@@ -457,6 +459,8 @@ func (f *finalAnswer) UnmarshalJSON(data []byte) error {
 	}
 	*f = finalAnswer{
 		Category:      wire.Category,
+		Assessment:    wire.Assessment,
+		DecisiveIssue: wire.DecisiveIssue,
 		Confidence:    wire.Confidence,
 		Summary:       wire.Summary,
 		Claims:        claims,

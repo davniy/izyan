@@ -688,6 +688,7 @@ func TestRunBenchResumeSemanticDecision(t *testing.T) {
 		{"changed investigator", "new-investigator", "reviewer", semanticReviewProtocol, VerdictNotAffected, false},
 		{"changed reviewer", "investigator", "new-reviewer", semanticReviewProtocol, VerdictNotAffected, false},
 		{"old consensus report", "investigator", "reviewer", "", VerdictNotAffected, false},
+		{"prior review protocol", "investigator", "reviewer", "evidence-assessment/v2", VerdictNotAffected, false},
 		{"missing verdict", "investigator", "reviewer", semanticReviewProtocol, "", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

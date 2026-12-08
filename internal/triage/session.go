@@ -36,13 +36,14 @@ const (
 
 // finalAnswer is the content of a {"final":{...}} turn.
 type finalAnswer struct {
-	Category      Category           `json:"category,omitempty"`
-	Assessment    semanticAssessment `json:"assessment,omitempty"`
-	DecisiveIssue string             `json:"decisive_issue,omitempty"`
-	Confidence    string             `json:"confidence"`
-	Summary       string             `json:"summary"`
-	Claims        []Claim            `json:"claims"`
-	OpenQuestions []string           `json:"open_questions"`
+	Category            Category           `json:"category,omitempty"`
+	Assessment          semanticAssessment `json:"assessment,omitempty"`
+	DecisiveIssue       string             `json:"decisive_issue,omitempty"`
+	DeploymentCondition string             `json:"deployment_condition,omitempty"`
+	Confidence          string             `json:"confidence"`
+	Summary             string             `json:"summary"`
+	Claims              []Claim            `json:"claims"`
+	OpenQuestions       []string           `json:"open_questions"`
 }
 
 // turnEnvelope is one assistant turn. Exactly one of Tool and Final is used;

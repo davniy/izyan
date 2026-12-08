@@ -2,6 +2,7 @@ package triage
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -140,6 +141,101 @@ func TestSemanticInvestigationAndReview(t *testing.T) {
 				t.Fatal("formal policy leaked into the semantic prompt")
 			}
 		})
+	}
+}
+
+func TestSemanticRecommendationsRequireDeploymentEvidence(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	graph, err := LoadModuleGraph(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	advisory := &Advisory{ID: "CVE-2024-0001", Summary: "Example advisory"}
+	claims := []Claim{{Statement: "The snapshot ships a default profile.", Observations: []string{"profile-1"}}}
+	seed := []Observation{{ID: "profile-1", Kind: KindRead, Result: "A default profile is present in the source tree."}}
+	for _, tc := range []struct {
+		category          Category
+		proposalCondition string
+		reviewCondition   string
+		want              Verdict
+		wantCheck         string
+	}{
+		{category: CategoryPerimeterProtected, want: VerdictUnknown, wantCheck: "effective network exposure"},
+		{category: CategoryRequiresConfiguration, want: VerdictUnknown, wantCheck: "effective configuration"},
+		{category: CategoryRequiresEnvironment, want: VerdictUnknown, wantCheck: "runtime environment"},
+		{category: CategoryCodeNotReachable, proposalCondition: "the deployed profile keeps the feature disabled", want: VerdictUnknown, wantCheck: "deployed profile"},
+		{category: CategoryRuntimeProtected, reviewCondition: "the production policy applies the filter", want: VerdictUnknown, wantCheck: "production policy"},
+		{category: CategoryRuntimeProtected, want: VerdictNotAffected},
+		{category: CategoryVulnerable, reviewCondition: "a feature flag is set", want: VerdictExploitable},
+	} {
+		t.Run(string(tc.category)+"/"+tc.wantCheck, func(t *testing.T) {
+			completer := func(answer finalAnswer) *scriptedTriageCompleter {
+				t.Helper()
+				payload, err := json.Marshal(map[string]finalAnswer{"final": answer})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return &scriptedTriageCompleter{replies: []Reply{{Content: string(payload)}}}
+			}
+			cfg := Config{
+				Case: Case{CVE: advisory.ID, RepoPath: repo},
+				Completer: completer(finalAnswer{
+					Category: tc.category, Summary: "The proposed assessment.",
+					DeploymentCondition: tc.proposalCondition, Claims: claims,
+				}),
+				SemanticReviewer: &FallbackSpec{Completer: completer(finalAnswer{
+					Assessment: assessmentAccept, Summary: "Evidence review.",
+					DeploymentCondition: tc.reviewCondition, Claims: claims,
+				})},
+			}
+			d := &Decision{Category: CategoryUncertain, Verdict: VerdictUnknown, Semantic: &SemanticReview{}}
+			runSemantic(context.Background(), cfg, Env{Repo: repo, Advisory: advisory}, graph, seed, d)
+
+			if d.Error != "" || d.Semantic.RecommendationVerdict != tc.want {
+				t.Fatalf("recommendation = %s, error = %s", d.Semantic.RecommendationLabel(), d.Error)
+			}
+			if tc.want == VerdictUnknown {
+				if d.Semantic.Recommendation != CategoryUncertain || !strings.Contains(d.Semantic.NextCheck, tc.wantCheck) {
+					t.Fatalf("unexpected conditional recommendation: %+v", d.Semantic)
+				}
+				var report strings.Builder
+				writeSemanticMarkdown(&report, d.Semantic)
+				if !strings.Contains(report.String(), "**Next check**\n\n"+d.Semantic.NextCheck) {
+					t.Fatal("deployment check missing from the analyst report")
+				}
+			} else if d.Semantic.NextCheck != "" {
+				t.Fatalf("unexpected next check: %q", d.Semantic.NextCheck)
+			}
+			if d.Semantic.Proposal.Category != tc.category || d.Semantic.Review.Assessment != assessmentAccept {
+				t.Fatal("original proposal or independent review was lost")
+			}
+			if got := vexDocumentFor(d).Statements[0].Status; got != "under_investigation" {
+				t.Fatalf("official VEX status = %s", got)
+			}
+		})
+	}
+}
+
+func TestSemanticAbstentionReturnsNextCheck(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	graph, err := LoadModuleGraph(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	advisory := &Advisory{ID: "CVE-2024-0001", Summary: "Example advisory"}
+	reviewer := &scriptedTriageCompleter{}
+	cfg := Config{
+		Case:             Case{CVE: advisory.ID, RepoPath: repo},
+		Completer:        &scriptedTriageCompleter{replies: []Reply{{Content: `{"final":{"category":"uncertain","summary":"The build target is unknown","open_questions":[" ", "Confirm the shipped build target.", "Check the running version."]}}`}}},
+		SemanticReviewer: &FallbackSpec{Completer: reviewer},
+	}
+	d := &Decision{Category: CategoryUncertain, Verdict: VerdictUnknown, Semantic: &SemanticReview{}}
+	runSemantic(context.Background(), cfg, Env{Repo: repo, Advisory: advisory}, graph, nil, d)
+	if d.Error != "" || d.Semantic.RecommendationVerdict != VerdictUnknown || len(reviewer.calls) != 0 {
+		t.Fatalf("unexpected decision after investigator abstained: %+v", d.Semantic)
+	}
+	if d.Semantic.NextCheck != "Confirm the shipped build target." {
+		t.Fatalf("next check = %q", d.Semantic.NextCheck)
 	}
 }
 

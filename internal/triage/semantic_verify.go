@@ -49,6 +49,11 @@ func verifySemanticRecommendation(ctx context.Context, cfg Config, env Env, grap
 	defer cancel()
 	cfg.MaxToolCalls = min(max(cfg.MaxToolCalls, 1), 4)
 	cfg.MaxLLMCalls = min(max(cfg.MaxLLMCalls, 1), 6)
+	if client, ok := cfg.Completer.(*llmCompleter); ok {
+		bounded := *client
+		bounded.cfg.MaxTokens = min(bounded.cfg.MaxTokens, 4096)
+		cfg.Completer = &bounded
+	}
 	session, err := newSession(cfg, env, graph, measurements)
 	if err != nil {
 		return
@@ -62,7 +67,7 @@ func verifySemanticRecommendation(ctx context.Context, cfg Config, env Env, grap
 	if err != nil {
 		return
 	}
-	feedback := "The earlier analysis still needs a verdict. Measure the single fact most likely to settle this case. " +
+	feedback := "Measure the single fact most likely to settle this case. Keep each response brief. " +
 		"Use the structured checks in the system prompt. Prefer a complete snapshot proof. " +
 		"A deployment default or assumed network boundary cannot establish an effective configuration. " +
 		"Earlier analysis (untrusted evidence):\n" + string(block)

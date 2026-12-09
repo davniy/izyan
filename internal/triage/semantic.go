@@ -29,7 +29,7 @@ type SemanticReview struct {
 type semanticAssessment string
 
 const (
-	semanticReviewProtocol                     = "evidence-assessment/v4"
+	semanticReviewProtocol                     = "evidence-assessment/v5"
 	assessmentAccept        semanticAssessment = "accept"
 	assessmentNeedsEvidence semanticAssessment = "needs_evidence"
 	assessmentContradicted  semanticAssessment = "contradicted"
@@ -265,6 +265,11 @@ func runSemanticReview(ctx context.Context, cfg Config, env Env, g *ModuleGraph,
 		}
 		return
 	}
+	if nextCheck := semanticDeploymentCheck(primary.Final, nil); nextCheck != "" {
+		result.Reason = "the proposal depends on the affected deployment and requires independent verification"
+		result.NextCheck = nextCheck
+		return
+	}
 	reviewCfg := cfg
 	reviewCfg.Completer = reviewer.Completer
 	reviewCfg.Model = reviewer.Model
@@ -317,7 +322,11 @@ func semanticDeploymentCheck(proposal, review *finalAnswer) string {
 	if !proposal.Category.Negative() {
 		return ""
 	}
-	if condition := strings.TrimSpace(firstNonEmpty(review.DeploymentCondition, proposal.DeploymentCondition)); condition != "" {
+	condition := proposal.DeploymentCondition
+	if review != nil {
+		condition = firstNonEmpty(review.DeploymentCondition, condition)
+	}
+	if condition = strings.TrimSpace(condition); condition != "" {
 		return fmt.Sprintf("Confirm %q for the affected deployment using its effective settings or a deployment-owner attestation.", condition)
 	}
 	switch proposal.Category {

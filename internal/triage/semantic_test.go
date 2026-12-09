@@ -207,8 +207,13 @@ func TestSemanticRecommendationsRequireDeploymentEvidence(t *testing.T) {
 			} else if d.Semantic.NextCheck != "" {
 				t.Fatalf("unexpected next check: %q", d.Semantic.NextCheck)
 			}
-			if d.Semantic.Proposal.Category != tc.category || d.Semantic.Review.Assessment != assessmentAccept {
-				t.Fatal("original proposal or independent review was lost")
+			if d.Semantic.Proposal.Category != tc.category {
+				t.Fatal("original proposal was lost")
+			}
+			blockedBeforeReview := semanticDeploymentCheck(d.Semantic.Proposal, nil) != ""
+			if blockedBeforeReview && d.Semantic.Review != nil ||
+				!blockedBeforeReview && (d.Semantic.Review == nil || d.Semantic.Review.Assessment != assessmentAccept) {
+				t.Fatal("independent review did not follow the expected branch")
 			}
 			if got := vexDocumentFor(d).Statements[0].Status; got != "under_investigation" {
 				t.Fatalf("official VEX status = %s", got)
@@ -272,7 +277,7 @@ func TestSemanticAbstentionResolvesFromSnapshot(t *testing.T) {
 	}
 }
 
-func TestSemanticAbstentionGetsVerifiedContinuation(t *testing.T) {
+func TestSemanticVerificationResolvesDeploymentDependentProposal(t *testing.T) {
 	repo := leanTriageFixtureRepo(t)
 	graph, err := LoadModuleGraph(repo)
 	if err != nil {
@@ -280,7 +285,7 @@ func TestSemanticAbstentionGetsVerifiedContinuation(t *testing.T) {
 	}
 	advisory := releaseClosureAdvisory("Run")
 	investigator := &scriptedTriageCompleter{replies: []Reply{
-		{Content: fallbackUncertainFinal},
+		{Content: `{"final":{"category":"requires_environment","summary":"This might depend on the deployment profile.","claims":[{"statement":"A default profile is present","observations":["profile-1"]}]}}`},
 		{Content: `{"tool":"search","args":{"subject":"Run","scope":"first_party"}}`},
 		{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"}}`},
 		{Content: `{"final":{"category":"vulnerable","summary":"The affected dependency is used.","claims":[
@@ -288,23 +293,25 @@ func TestSemanticAbstentionGetsVerifiedContinuation(t *testing.T) {
 			{"id":"c2","statement":"The installed release is affected","role":"decisive","check":"module_version","subject":"example.com/vulnlib","want":"v1.0.0","observations":["verify-obs-2"]}
 		]}}`},
 	}}
+	reviewer := &scriptedTriageCompleter{}
 	cfg := Config{
 		Case: Case{CVE: advisory.ID, RepoPath: repo}, Completer: investigator,
-		MaxToolCalls: 2, MaxLLMCalls: 3, SemanticReviewer: &FallbackSpec{Completer: &scriptedTriageCompleter{}},
+		MaxToolCalls: 2, MaxLLMCalls: 3, SemanticReviewer: &FallbackSpec{Completer: reviewer},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	d := &Decision{Category: CategoryUncertain, Verdict: VerdictUnknown, Semantic: &SemanticReview{}}
-	runSemantic(ctx, cfg, Env{Repo: repo, Advisory: advisory, Graph: graph}, graph, nil, d)
+	seed := []Observation{{ID: "profile-1", Kind: KindRead, Result: "A default profile is present in the source tree."}}
+	runSemantic(ctx, cfg, Env{Repo: repo, Advisory: advisory, Graph: graph}, graph, seed, d)
 
 	result := d.Semantic
 	if result.RecommendationVerdict != VerdictExploitable || result.Verification == nil || !result.Verification.Policy.Accepted {
 		t.Fatalf("continuation recommendation = %+v", result)
 	}
-	if d.Usage.LLMCalls != 4 || d.Usage.ToolCalls != 2 || len(result.Evidence) != 2 {
+	if d.Usage.LLMCalls != 4 || d.Usage.ToolCalls != 2 || len(result.Evidence) != 3 || len(reviewer.calls) != 0 {
 		t.Fatalf("usage or citations from the continuation were lost: %+v, %+v", d.Usage, result.Evidence)
 	}
-	if result.Proposal.Category != CategoryUncertain || result.Verification.InitialReason == "" || d.Verdict != VerdictUnknown {
+	if result.Proposal.Category != CategoryRequiresEnvironment || result.Verification.InitialReason == "" || d.Verdict != VerdictUnknown {
 		t.Fatal("the initial assessment or official status was replaced")
 	}
 }

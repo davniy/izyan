@@ -288,10 +288,10 @@ func TestSemanticVerificationResolvesDeploymentDependentProposal(t *testing.T) {
 		{Content: `{"final":{"category":"requires_environment","summary":"This might depend on the deployment profile.","claims":[{"statement":"A default profile is present","observations":["profile-1"]}]}}`},
 		{Content: `{"tool":"search","args":{"subject":"Run","scope":"first_party"}}`},
 		{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"}}`},
-		{Content: `{"final":{"category":"vulnerable","summary":"The affected dependency is used.","claims":[
-			{"id":"c1","statement":"Run occurs in first-party code","role":"decisive","check":"occurrence","subject":"Run","scope":"first_party","observations":["verify-obs-1"]},
-			{"id":"c2","statement":"The installed release is affected","role":"decisive","check":"module_version","subject":"example.com/vulnlib","want":"v1.0.0","observations":["verify-obs-2"]}
-		]}}`},
+		{Content: `{"final":{"category":"uncertain","summary":"The affected dependency is used.","claims":[
+			{"id":"c1","statement":"Run occurs in first-party code","role":"supporting","check":"occurrence","subject":"Run","scope":"first_party","observations":["verify-obs-1"]},
+			{"id":"c2","statement":"The installed release is affected","role":"supporting","check":"module_version","subject":"example.com/vulnlib","want":"v1.0.0","observations":["verify-obs-2"]}
+		],"open_questions":["Confirm the deployment boundary."]}}`},
 	}}
 	reviewer := &scriptedTriageCompleter{}
 	cfg := Config{
@@ -313,6 +313,9 @@ func TestSemanticVerificationResolvesDeploymentDependentProposal(t *testing.T) {
 	}
 	if result.Proposal.Category != CategoryRequiresEnvironment || result.Verification.InitialReason == "" || d.Verdict != VerdictUnknown {
 		t.Fatal("the initial assessment or official status was replaced")
+	}
+	if !basisContains(result.Verification.OpenQuestions, "Confirm the deployment boundary.") {
+		t.Fatal("the continuation lost an open deployment question")
 	}
 }
 

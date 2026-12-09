@@ -13,6 +13,7 @@ type semanticVerification struct {
 	Category      Category     `json:"category"`
 	Policy        PolicyResult `json:"policy"`
 	Claims        []Claim      `json:"claims,omitempty"`
+	OpenQuestions []string     `json:"open_questions,omitempty"`
 	CheckError    string       `json:"check_error,omitempty"`
 }
 
@@ -81,6 +82,10 @@ func verifySemanticRecommendation(ctx context.Context, cfg Config, env Env, grap
 		return
 	}
 	answer = verifyAnswer(checkCtx, env, env.Advisory, res.Final, res.Observations)
+	if answer.Category == CategoryUncertain && strings.TrimSpace(res.Final.DeploymentCondition) == "" &&
+		(result.Review == nil || result.Review.Assessment != assessmentContradicted) {
+		answer = semanticPositiveFromEvidence(checkCtx, env, answer, res.Observations)
+	}
 	if checkCtx.Err() != nil {
 		result.Verification = &semanticVerification{Category: CategoryUncertain, CheckError: checkCtx.Err().Error()}
 		return
@@ -92,6 +97,37 @@ func verifySemanticRecommendation(ctx context.Context, cfg Config, env Env, grap
 		}
 	}
 	recordSemanticVerification(d, answer, res.Observations)
+}
+
+func semanticPositiveFromEvidence(ctx context.Context, env Env, answer verifiedAnswer, obs map[string]Observation) verifiedAnswer {
+	claims := slices.Clone(answer.Claims)
+	changed := false
+	for i := range claims {
+		claim := &claims[i]
+		if claim.Status != StatusVerified || isDecisive(*claim) {
+			continue
+		}
+		switch {
+		case claim.Check == CheckModuleVersion && claim.VersionStatus == VersionAffected,
+			claim.Check == CheckOccurrence && claim.Scope == ScopeFirstParty,
+			claim.Check == CheckSymbolLive:
+			claim.Role = RoleDecisive
+			changed = true
+		}
+	}
+	if !changed {
+		return answer
+	}
+	candidate := verifyAnswer(ctx, env, env.Advisory, &finalAnswer{
+		Category:      CategoryVulnerable,
+		Summary:       "The verified snapshot evidence satisfies the vulnerable policy.",
+		Claims:        claims,
+		OpenQuestions: answer.OpenQuestions,
+	}, obs)
+	if candidate.Policy.Accepted {
+		return candidate
+	}
+	return answer
 }
 
 func semanticPolicyAccepts(answer verifiedAnswer, graph *ModuleGraph, deploymentCondition string) bool {
@@ -120,9 +156,10 @@ func semanticPolicyAccepts(answer verifiedAnswer, graph *ModuleGraph, deployment
 func recordSemanticVerification(d *Decision, answer verifiedAnswer, obs map[string]Observation) {
 	result := d.Semantic
 	result.Verification = &semanticVerification{
-		Category: answer.Category,
-		Policy:   answer.Policy,
-		Claims:   answer.Claims,
+		Category:      answer.Category,
+		Policy:        answer.Policy,
+		Claims:        answer.Claims,
+		OpenQuestions: answer.OpenQuestions,
 	}
 	for _, observation := range semanticEvidence(&finalAnswer{Claims: answer.Claims}, obs) {
 		if !slices.ContainsFunc(result.Evidence, func(o Observation) bool { return o.ID == observation.ID }) {

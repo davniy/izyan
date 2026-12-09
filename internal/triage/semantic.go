@@ -29,7 +29,7 @@ type SemanticReview struct {
 type semanticAssessment string
 
 const (
-	semanticReviewProtocol                     = "evidence-assessment/v5"
+	semanticReviewProtocol                     = "evidence-assessment/v6"
 	assessmentAccept        semanticAssessment = "accept"
 	assessmentNeedsEvidence semanticAssessment = "needs_evidence"
 	assessmentContradicted  semanticAssessment = "contradicted"
@@ -377,13 +377,16 @@ func writeSemanticMarkdown(b *strings.Builder, r *SemanticReview) {
 	if verification := r.Verification; verification != nil {
 		b.WriteString("### Snapshot verification\n\n")
 		if verification.InitialReason != "" {
-			fmt.Fprintf(b, "Initial assessment: %s\n\n", verification.InitialReason)
+			fmt.Fprintf(b, "**Initial assessment**\n\n%s\n\n", verification.InitialReason)
 		}
 		if verification.CheckError != "" {
-			fmt.Fprintf(b, "Additional check: %s\n\n", verification.CheckError)
+			fmt.Fprintf(b, "**Additional check**\n\n%s\n\n", verification.CheckError)
 		}
 		writeFallbackEvidence(b, verification.Claims)
 		b.WriteByte('\n')
+		for _, question := range verification.OpenQuestions {
+			fmt.Fprintf(b, "- %s\n", question)
+		}
 	}
 }
 

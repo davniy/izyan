@@ -299,7 +299,7 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		}
 		semanticStarted := time.Now()
 		runSemantic(runCtx, cfg, env, g, pre, d)
-		d.Timing.ModelMS = time.Since(semanticStarted).Milliseconds()
+		d.Timing.ModelMS = time.Since(semanticStarted).Milliseconds() - d.Timing.FallbackMS
 		for _, question := range distributionQuestions {
 			d.OpenQuestions = appendOpenQuestion(d.OpenQuestions, question)
 		}

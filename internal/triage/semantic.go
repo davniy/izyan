@@ -12,23 +12,24 @@ import (
 
 // SemanticReview records the proposed analyst decision and its evidence review.
 type SemanticReview struct {
-	ReviewProtocol            string        `json:"review_protocol,omitempty"`
-	Proposal                  *finalAnswer  `json:"proposal,omitempty"`
-	Review                    *finalAnswer  `json:"review,omitempty"`
-	Recommendation            Category      `json:"recommendation,omitempty"`
-	RecommendationVerdict     Verdict       `json:"recommendation_verdict,omitempty"`
-	ReviewerModel             ModelInfo     `json:"reviewer_model"`
-	Reason                    string        `json:"reason"`
-	NextCheck                 string        `json:"next_check,omitempty"`
-	InvestigatorCitationIssue string        `json:"investigator_citation_issue,omitempty"`
-	ReviewCitationIssue       string        `json:"review_citation_issue,omitempty"`
-	Evidence                  []Observation `json:"evidence,omitempty"`
+	ReviewProtocol            string                `json:"review_protocol,omitempty"`
+	Proposal                  *finalAnswer          `json:"proposal,omitempty"`
+	Review                    *finalAnswer          `json:"review,omitempty"`
+	Recommendation            Category              `json:"recommendation,omitempty"`
+	RecommendationVerdict     Verdict               `json:"recommendation_verdict,omitempty"`
+	ReviewerModel             ModelInfo             `json:"reviewer_model"`
+	Reason                    string                `json:"reason"`
+	NextCheck                 string                `json:"next_check,omitempty"`
+	InvestigatorCitationIssue string                `json:"investigator_citation_issue,omitempty"`
+	ReviewCitationIssue       string                `json:"review_citation_issue,omitempty"`
+	Evidence                  []Observation         `json:"evidence,omitempty"`
+	Verification              *semanticVerification `json:"verification,omitempty"`
 }
 
 type semanticAssessment string
 
 const (
-	semanticReviewProtocol                     = "evidence-assessment/v3"
+	semanticReviewProtocol                     = "evidence-assessment/v4"
 	assessmentAccept        semanticAssessment = "accept"
 	assessmentNeedsEvidence semanticAssessment = "needs_evidence"
 	assessmentContradicted  semanticAssessment = "contradicted"
@@ -211,6 +212,15 @@ func checkSemanticCitations(ctx context.Context, cfg Config, session *sessionRes
 }
 
 func runSemantic(ctx context.Context, cfg Config, env Env, g *ModuleGraph, seed []Observation, d *Decision) {
+	runSemanticReview(ctx, cfg, env, g, seed, d)
+	if d.Semantic.RecommendationVerdict == VerdictUnknown && ctx.Err() == nil {
+		started := time.Now()
+		verifySemanticRecommendation(ctx, cfg, env, g, seed, d)
+		d.Timing.FallbackMS = time.Since(started).Milliseconds()
+	}
+}
+
+func runSemanticReview(ctx context.Context, cfg Config, env Env, g *ModuleGraph, seed []Observation, d *Decision) {
 	result := d.Semantic
 	result.ReviewProtocol = semanticReviewProtocol
 	result.Recommendation = CategoryUncertain
@@ -353,6 +363,17 @@ func writeSemanticMarkdown(b *strings.Builder, r *SemanticReview) {
 		for _, q := range item.answer.OpenQuestions {
 			fmt.Fprintf(b, "- Open question: %s\n", q)
 		}
+		b.WriteByte('\n')
+	}
+	if verification := r.Verification; verification != nil {
+		b.WriteString("### Snapshot verification\n\n")
+		if verification.InitialReason != "" {
+			fmt.Fprintf(b, "Initial assessment: %s\n\n", verification.InitialReason)
+		}
+		if verification.CheckError != "" {
+			fmt.Fprintf(b, "Additional check: %s\n\n", verification.CheckError)
+		}
+		writeFallbackEvidence(b, verification.Claims)
 		b.WriteByte('\n')
 	}
 }

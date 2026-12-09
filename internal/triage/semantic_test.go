@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/davniy/izyan/internal/affected"
 )
@@ -236,6 +237,97 @@ func TestSemanticAbstentionReturnsNextCheck(t *testing.T) {
 	}
 	if d.Semantic.NextCheck != "Confirm the shipped build target." {
 		t.Fatalf("next check = %q", d.Semantic.NextCheck)
+	}
+}
+
+func TestSemanticAbstentionResolvesFromSnapshot(t *testing.T) {
+	repo := releaseClosureRepo(t)
+	graph, err := LoadModuleGraph(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	advisory := releaseClosureAdvisory("Run")
+	investigator := &scriptedTriageCompleter{replies: []Reply{{Content: fallbackUncertainFinal}}}
+	reviewer := &scriptedTriageCompleter{}
+	cfg := Config{
+		Case: Case{CVE: advisory.ID, RepoPath: repo}, Completer: investigator,
+		SemanticReviewer: &FallbackSpec{Completer: reviewer},
+	}
+	d := &Decision{Category: CategoryUncertain, Verdict: VerdictUnknown, Semantic: &SemanticReview{}}
+	runSemantic(context.Background(), cfg, Env{Repo: repo, Advisory: advisory, Graph: graph}, graph, nil, d)
+
+	result := d.Semantic
+	if result.RecommendationVerdict != VerdictNotAffected || result.Recommendation != CategoryCodeNotPresent {
+		t.Fatalf("snapshot recommendation = %s, reason = %s", result.RecommendationLabel(), result.Reason)
+	}
+	if result.Verification == nil || !result.Verification.Policy.Accepted ||
+		!basisContains(result.Verification.Policy.Basis, "module_version:not_affected") || len(result.Evidence) == 0 {
+		t.Fatalf("missing accepted, auditable snapshot proof: %+v", result)
+	}
+	if len(investigator.calls) != 1 || len(reviewer.calls) != 0 {
+		t.Fatal("snapshot verification used another model turn")
+	}
+	if got := vexDocumentFor(d).Statements[0].Status; got != "under_investigation" {
+		t.Fatalf("official VEX status = %s", got)
+	}
+}
+
+func TestSemanticAbstentionGetsVerifiedContinuation(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	graph, err := LoadModuleGraph(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	advisory := releaseClosureAdvisory("Run")
+	investigator := &scriptedTriageCompleter{replies: []Reply{
+		{Content: fallbackUncertainFinal},
+		{Content: `{"tool":"search","args":{"subject":"Run","scope":"first_party"}}`},
+		{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"}}`},
+		{Content: `{"final":{"category":"vulnerable","summary":"The affected dependency is used.","claims":[
+			{"id":"c1","statement":"Run occurs in first-party code","role":"decisive","check":"occurrence","subject":"Run","scope":"first_party","observations":["verify-obs-1"]},
+			{"id":"c2","statement":"The installed release is affected","role":"decisive","check":"module_version","subject":"example.com/vulnlib","want":"v1.0.0","observations":["verify-obs-2"]}
+		]}}`},
+	}}
+	cfg := Config{
+		Case: Case{CVE: advisory.ID, RepoPath: repo}, Completer: investigator,
+		MaxToolCalls: 2, MaxLLMCalls: 3, SemanticReviewer: &FallbackSpec{Completer: &scriptedTriageCompleter{}},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	d := &Decision{Category: CategoryUncertain, Verdict: VerdictUnknown, Semantic: &SemanticReview{}}
+	runSemantic(ctx, cfg, Env{Repo: repo, Advisory: advisory, Graph: graph}, graph, nil, d)
+
+	result := d.Semantic
+	if result.RecommendationVerdict != VerdictExploitable || result.Verification == nil || !result.Verification.Policy.Accepted {
+		t.Fatalf("continuation recommendation = %+v", result)
+	}
+	if d.Usage.LLMCalls != 4 || d.Usage.ToolCalls != 2 || len(result.Evidence) != 2 {
+		t.Fatalf("usage or citations from the continuation were lost: %+v, %+v", d.Usage, result.Evidence)
+	}
+	if result.Proposal.Category != CategoryUncertain || result.Verification.InitialReason == "" || d.Verdict != VerdictUnknown {
+		t.Fatal("the initial assessment or official status was replaced")
+	}
+}
+
+func TestSemanticVerificationDoesNotAssumeDeploymentControls(t *testing.T) {
+	answer := verifiedAnswer{
+		Category: CategoryRequiresConfiguration,
+		Policy:   PolicyResult{Accepted: true, Basis: []string{"lexical:quote+presence"}},
+	}
+	if semanticPolicyAccepts(answer, &ModuleGraph{}, "") {
+		t.Fatal("a quoted configuration default cannot close the case")
+	}
+	answer.Policy.Basis = []string{"precondition_not_used"}
+	if !semanticPolicyAccepts(answer, &ModuleGraph{}, "") {
+		t.Fatal("a verified missing build prerequisite should close the case")
+	}
+	if semanticPolicyAccepts(answer, &ModuleGraph{}, "the deployed service disables the optional component") {
+		t.Fatal("a deployment assumption survived snapshot verification")
+	}
+	answer.Category = CategoryCodeNotReachable
+	answer.Policy.Basis = []string{"lexical:import_absence_all_go (checkout only)"}
+	if semanticPolicyAccepts(answer, &ModuleGraph{}, "") {
+		t.Fatal("an incomplete source scope cannot prove non-reachability")
 	}
 }
 

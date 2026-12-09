@@ -675,6 +675,73 @@ func TestRunBenchResumeValidatesIdentity(t *testing.T) {
 	})
 }
 
+func TestRunBenchResumeSemanticDecision(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		investigator string
+		reviewer     string
+		protocol     string
+		verdict      Verdict
+		reuse        bool
+	}{
+		{"matching models and protocol", "investigator", "reviewer", semanticReviewProtocol, VerdictNotAffected, true},
+		{"changed investigator", "new-investigator", "reviewer", semanticReviewProtocol, VerdictNotAffected, false},
+		{"changed reviewer", "investigator", "new-reviewer", semanticReviewProtocol, VerdictNotAffected, false},
+		{"old consensus report", "investigator", "reviewer", "", VerdictNotAffected, false},
+		{"prior review protocol", "investigator", "reviewer", "evidence-assessment/v2", VerdictNotAffected, false},
+		{"review without snapshot verification", "investigator", "reviewer", "evidence-assessment/v3", VerdictNotAffected, false},
+		{"missing verdict", "investigator", "reviewer", semanticReviewProtocol, "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := BenchConfig{
+				OutDir:           t.TempDir(),
+				Model:            tt.investigator,
+				SemanticReviewer: &FallbackSpec{Model: tt.reviewer},
+			}
+			c := BenchCase{TaskID: "alpha", CVE: "CVE-2025-1", CommitSHA: benchSHAAlpha, RepoPath: t.TempDir()}
+			stored := &Decision{
+				SchemaVersion: SchemaVersion,
+				Case:          benchCaseInfo(c),
+				Verdict:       VerdictUnknown,
+				Category:      CategoryUncertain,
+				Model:         ModelInfo{Requested: "investigator", Returned: "investigator-version"},
+				Semantic: &SemanticReview{
+					ReviewProtocol:        tt.protocol,
+					ReviewerModel:         ModelInfo{Requested: "reviewer", Returned: "reviewer-version"},
+					Proposal:              &finalAnswer{Category: CategoryRuntimeProtected},
+					Review:                &finalAnswer{Assessment: assessmentAccept},
+					Recommendation:        CategoryRuntimeProtected,
+					RecommendationVerdict: tt.verdict,
+				},
+			}
+			if err := WriteReport(filepath.Join(cfg.OutDir, "cases", c.TaskID), stored); err != nil {
+				t.Fatal(err)
+			}
+
+			ran := false
+			runner := func(_ context.Context, cfg Config) (*Decision, error) {
+				ran = true
+				fresh := *stored
+				fresh.Model = ModelInfo{Requested: cfg.Model}
+				fresh.Semantic = &SemanticReview{
+					ReviewProtocol:        semanticReviewProtocol,
+					ReviewerModel:         ModelInfo{Requested: cfg.SemanticReviewer.Model},
+					Recommendation:        CategoryUncertain,
+					RecommendationVerdict: VerdictUnknown,
+				}
+				return &fresh, nil
+			}
+			got := runBenchCase(context.Background(), runner, cfg, c, time.Second)
+			if got.Error != "" || ran == tt.reuse {
+				t.Fatalf("ran=%t, want %t; error=%q", ran, !tt.reuse, got.Error)
+			}
+			if ran && got.Semantic.RecommendationVerdict != VerdictUnknown {
+				t.Fatalf("rerun kept stale recommendation: %+v", got.Semantic)
+			}
+		})
+	}
+}
+
 func TestRunBenchResumeMissingSnapshotIsNotScored(t *testing.T) {
 	root := t.TempDir()
 	tasksPath := filepath.Join(root, "tasks.jsonl")

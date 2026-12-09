@@ -1091,6 +1091,11 @@ izyan triage bench --tasks <vex_bench.jsonl> --repos-dir <repos> --out /tmp/benc
 from the environment. `--download-modules` lets the run fetch the affected
 modules' source into `<out>/cache/gomod` when it is not cached.
 
+For OpenCode Go, set `LLM_BASE_URL=https://opencode.ai/inference/go/openai/v1`
+and supply the API key as `LLM_API_KEY`. Izyan sends the session header with
+a separate identifier for each investigator and reviewer conversation. The
+client honors the standard proxy environment variables.
+
 `--cve`, `--repo`, and `--out` identify the case. `--cve` accepts one or more
 CVE/GHSA/GO identifiers separated by commas or Unicode whitespace; quote a
 whitespace-separated list. The loader tries them in input order, advances on a

@@ -2,6 +2,7 @@ package triage
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -35,20 +36,25 @@ const (
 
 // finalAnswer is the content of a {"final":{...}} turn.
 type finalAnswer struct {
-	Category      Category `json:"category"`
-	Confidence    string   `json:"confidence"`
-	Summary       string   `json:"summary"`
-	Claims        []Claim  `json:"claims"`
-	OpenQuestions []string `json:"open_questions"`
+	Category            Category               `json:"category,omitempty"`
+	Assessment          semanticAssessment     `json:"assessment,omitempty"`
+	DecisiveIssue       string                 `json:"decisive_issue,omitempty"`
+	DeploymentCondition string                 `json:"deployment_condition,omitempty"`
+	Configuration       *semanticConfiguration `json:"configuration,omitempty"`
+	Confidence          string                 `json:"confidence"`
+	Summary             string                 `json:"summary"`
+	Claims              []Claim                `json:"claims"`
+	OpenQuestions       []string               `json:"open_questions"`
 }
 
 // turnEnvelope is one assistant turn. Exactly one of Tool and Final is used;
 // an unknown or empty tool is a protocol error.
 type turnEnvelope struct {
-	Tool  string          `json:"tool"`
-	Args  map[string]any  `json:"args"`
-	Why   string          `json:"why"`
-	Final json.RawMessage `json:"final"`
+	Tool       string          `json:"tool"`
+	Args       map[string]any  `json:"args"`
+	Why        string          `json:"why"`
+	Final      json.RawMessage `json:"final"`
+	Assessment json.RawMessage `json:"assessment"`
 }
 
 // session is the mutable state of one bounded tool-call conversation. A
@@ -59,6 +65,7 @@ type session struct {
 	env    Env
 	system string
 	seed   []Observation
+	id     string
 
 	messages     []Message
 	observations map[string]Observation
@@ -75,6 +82,9 @@ type session struct {
 	// category-only answer after the repair budget ran out.
 	lastResort bool
 	final      *finalAnswer
+
+	observationPrefix string
+	evidenceReview    bool
 
 	maxTools int
 	maxCalls int
@@ -147,6 +157,7 @@ func newSession(cfg Config, env Env, g *ModuleGraph, seed []Observation) (*sessi
 	s := &session{
 		cfg:          cfg,
 		env:          env,
+		id:           "ses_" + rand.Text(),
 		system:       BuildSystemPromptFor(env.Shipped),
 		seed:         seed,
 		observations: map[string]Observation{},
@@ -211,6 +222,7 @@ func (r *sessionResult) refresh() {
 func (s *session) continueToFinal(ctx context.Context, feedback string, singleReply bool) error {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
+	ctx = context.WithValue(ctx, llmSessionIDKey{}, s.id)
 	if singleReply {
 		// A turn that cannot be attempted must not enter the transcript: the
 		// caller keeps the previous answer and reports the overrun.
@@ -309,6 +321,9 @@ func (s *session) continueToFinal(ctx context.Context, feedback string, singleRe
 			}
 			continue
 		}
+		if s.evidenceReview && strings.TrimSpace(turn.Tool) == "" && !hasFinal(turn.Final) && len(turn.Assessment) != 0 {
+			turn.Final = json.RawMessage(raw)
+		}
 
 		// A turn is exactly one action: either a tool call or the final
 		// answer, never both and never a final the policy cannot read.
@@ -332,7 +347,11 @@ func (s *session) continueToFinal(ctx context.Context, feedback string, singleRe
 				}
 				continue
 			}
-			if problem := finalAnswerProblem(&final, s.lastResort); problem != "" {
+			validateFinal := finalAnswerProblem
+			if s.evidenceReview {
+				validateFinal = semanticReviewAnswerProblem
+			}
+			if problem := validateFinal(&final, s.lastResort); problem != "" {
 				if singleReply {
 					return fmt.Errorf("triage session: final answer: %s", problem)
 				}
@@ -377,7 +396,7 @@ func (s *session) continueToFinal(ctx context.Context, feedback string, singleRe
 			args = map[string]any{}
 		}
 		obs := Observation{
-			ID:   fmt.Sprintf("obs-%d", s.usage.ToolCalls+1),
+			ID:   fmt.Sprintf("%s-%d", nonEmpty(s.observationPrefix, "obs"), s.usage.ToolCalls+1),
 			Kind: kind,
 			Args: args,
 		}
@@ -465,8 +484,12 @@ func (s *session) repair(reason, content string) error {
 			// valid answer so the run abstains with the model's category
 			// instead of failing without one.
 			s.lastResort = true
-			s.messages = append(s.messages, Message{Role: "user", Content: lastResortInstruction(logReason)})
-			logf(s.cfg, "triage: last resort: asking for a category-only final answer")
+			instruction := lastResortInstruction(logReason)
+			if s.evidenceReview {
+				instruction = "Reply now with a final answer in the evidence review format. " + logReason
+			}
+			s.messages = append(s.messages, Message{Role: "user", Content: instruction})
+			logf(s.cfg, "triage: last resort: asking for a final answer")
 			return nil
 		}
 		snippet := truncateForPrompt(strings.Join(strings.Fields(content), " "), 160)
@@ -475,7 +498,11 @@ func (s *session) repair(reason, content string) error {
 	}
 	s.repairs++
 	logf(s.cfg, "triage: repair %d: %s", s.repairs, logReason)
-	s.messages = append(s.messages, Message{Role: "user", Content: repairInstruction(reason)})
+	instruction := repairInstruction(reason)
+	if s.evidenceReview {
+		instruction = "Correct the previous turn and reply with exactly one tool call or final answer in the evidence review format. " + logReason
+	}
+	s.messages = append(s.messages, Message{Role: "user", Content: instruction})
 	return nil
 }
 

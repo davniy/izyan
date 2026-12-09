@@ -14,6 +14,29 @@ import (
 	"time"
 )
 
+func TestNewLLMCompleterOpenCodeGoSession(t *testing.T) {
+	client := NewLLMCompleter(LLMConfig{
+		BaseURL: "https://opencode.ai/inference/go/openai/v1",
+		Model:   "test-model",
+	}).(*llmCompleter)
+	var sessionIDs []string
+	client.http.Transport = coreFactsRoundTripper(func(req *http.Request) (*http.Response, error) {
+		sessionIDs = append(sessionIDs, req.Header.Get("x-opencode-session"))
+		w := httptest.NewRecorder()
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"OK"}}]}`)
+		return w.Result(), nil
+	})
+	for _, id := range []string{"ses_first", "ses_first", "ses_review"} {
+		ctx := context.WithValue(context.Background(), llmSessionIDKey{}, id)
+		if _, err := client.Complete(ctx, "", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Join(sessionIDs, ","); got != "ses_first,ses_first,ses_review" {
+		t.Fatalf("session headers = %q", got)
+	}
+}
+
 func TestNewLLMCompleterUsageAndRetry(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

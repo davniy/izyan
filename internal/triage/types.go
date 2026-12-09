@@ -442,11 +442,15 @@ func claimFromInput(in claimInput) Claim {
 // control_on_path on report readback.
 func (f *finalAnswer) UnmarshalJSON(data []byte) error {
 	var wire struct {
-		Category      Category     `json:"category"`
-		Confidence    string       `json:"confidence"`
-		Summary       string       `json:"summary"`
-		Claims        []claimInput `json:"claims"`
-		OpenQuestions []string     `json:"open_questions"`
+		Category            Category               `json:"category"`
+		Assessment          semanticAssessment     `json:"assessment"`
+		DecisiveIssue       string                 `json:"decisive_issue"`
+		DeploymentCondition string                 `json:"deployment_condition"`
+		Configuration       *semanticConfiguration `json:"configuration"`
+		Confidence          string                 `json:"confidence"`
+		Summary             string                 `json:"summary"`
+		Claims              []claimInput           `json:"claims"`
+		OpenQuestions       []string               `json:"open_questions"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
@@ -456,11 +460,15 @@ func (f *finalAnswer) UnmarshalJSON(data []byte) error {
 		claims[i] = claimFromInput(in)
 	}
 	*f = finalAnswer{
-		Category:      wire.Category,
-		Confidence:    wire.Confidence,
-		Summary:       wire.Summary,
-		Claims:        claims,
-		OpenQuestions: wire.OpenQuestions,
+		Category:            wire.Category,
+		Assessment:          wire.Assessment,
+		DecisiveIssue:       wire.DecisiveIssue,
+		DeploymentCondition: wire.DeploymentCondition,
+		Configuration:       wire.Configuration,
+		Confidence:          wire.Confidence,
+		Summary:             wire.Summary,
+		Claims:              claims,
+		OpenQuestions:       wire.OpenQuestions,
 	}
 	return nil
 }
@@ -691,6 +699,9 @@ type Timing struct {
 
 // Decision is the output document of one triage run.
 type Decision struct {
+	// Semantic is an experimental recommendation, never an authoritative verdict.
+	Semantic *SemanticReview `json:"semantic,omitempty"`
+
 	SchemaVersion string   `json:"schema_version"`
 	Case          CaseInfo `json:"case"`
 	Verdict       Verdict  `json:"verdict"`
@@ -895,6 +906,9 @@ type Completer interface {
 
 // Config is one triage run.
 type Config struct {
+	// SemanticReviewer enables the opt-in experiment instead of deterministic admission.
+	SemanticReviewer *FallbackSpec
+
 	Case                Case
 	Completer           Completer
 	HTTP                *http.Client
@@ -1046,6 +1060,9 @@ type BenchCase struct {
 
 // BenchConfig is one benchmark run.
 type BenchConfig struct {
+	// SemanticReviewer enables scoring model-reviewed recommendations.
+	SemanticReviewer *FallbackSpec
+
 	TasksPath string
 	ReposDir  string
 	OutDir    string
@@ -1071,6 +1088,9 @@ type BenchConfig struct {
 
 // BenchSummary is the aggregate of one benchmark run.
 type BenchSummary struct {
+	// Evaluation identifies experimental scores, not official VEX decisions.
+	Evaluation string `json:"evaluation,omitempty"`
+
 	SchemaVersion        string  `json:"schema_version"`
 	Tasks                int     `json:"tasks"`
 	Exploitable          int     `json:"exploitable"`

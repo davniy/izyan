@@ -36,18 +36,22 @@ type benchTaskJSON struct {
 
 // benchCaseRow is one line of cases.jsonl.
 type benchCaseRow struct {
-	TaskID             string   `json:"task_id"`
-	GroundTruth        string   `json:"gt"`
-	Verdict            Verdict  `json:"verdict"`
-	Category           Category `json:"category"`
-	Accepted           bool     `json:"accepted"`
-	Basis              []string `json:"basis,omitempty"`
-	FallbackModels     string   `json:"fallback_models,omitempty"`
-	FallbackCategories string   `json:"fallback_categories,omitempty"`
-	FallbackAccepted   bool     `json:"fallback_accepted"`
-	ElapsedMS          int64    `json:"elapsed_ms"`
-	ToolCalls          int      `json:"tool_calls"`
-	Error              string   `json:"error"`
+	Evaluation string `json:"evaluation,omitempty"`
+
+	TaskID                string   `json:"task_id"`
+	GroundTruth           string   `json:"gt"`
+	Verdict               Verdict  `json:"verdict"`
+	Category              Category `json:"category"`
+	Accepted              bool     `json:"accepted"`
+	Basis                 []string `json:"basis,omitempty"`
+	FallbackModels        string   `json:"fallback_models,omitempty"`
+	FallbackCategories    string   `json:"fallback_categories,omitempty"`
+	FallbackAccepted      bool     `json:"fallback_accepted"`
+	ConfigurationScope    string   `json:"configuration_scope,omitempty"`
+	ConfigurationBoundary string   `json:"configuration_boundary,omitempty"`
+	ElapsedMS             int64    `json:"elapsed_ms"`
+	ToolCalls             int      `json:"tool_calls"`
+	Error                 string   `json:"error"`
 }
 
 // LoadBenchCases reads a VEX-Bench JSONL file and keeps the Go tasks. Tasks
@@ -306,7 +310,13 @@ func RunBench(ctx context.Context, cfg BenchConfig) (BenchSummary, error) {
 	close(jobs)
 	wg.Wait()
 
+	if cfg.SemanticReviewer != nil {
+		results = semanticBenchProjection(results)
+	}
 	summary := ScoreBench(selected, results)
+	if cfg.SemanticReviewer != nil {
+		summary.Evaluation = "semantic_recommendation"
+	}
 	summary.ElapsedMS = time.Since(start).Milliseconds()
 	if err := writeBenchOutputs(cfg.OutDir, selected, results, summary); err != nil {
 		return summary, err
@@ -385,7 +395,7 @@ func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*De
 		}
 		return d
 	}
-	if d := resumableBenchDecision(dir, c); d != nil {
+	if d := resumableBenchDecision(dir, c, cfg); d != nil {
 		return d
 	}
 	clearBenchArtifacts(dir)
@@ -406,6 +416,8 @@ func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*De
 		Fallbacks:       cfg.Fallbacks,
 		Govulncheck:     cfg.Govulncheck,
 		Log:             cfg.Log,
+
+		SemanticReviewer: cfg.SemanticReviewer,
 	}
 
 	d, err := runner(runCtx, runCfg)
@@ -466,8 +478,9 @@ var benchArtifacts = []string{decisionJSONName, decisionMDName, vexJSONName}
 // resumableBenchDecision returns the stored decision for one case only when
 // its report is complete and still describes this task: same schema, same
 // ordered identifier list, same commit (or an unpinned stored commit) and no
-// error. Anything else is stale and the case runs again.
-func resumableBenchDecision(dir string, c BenchCase) *Decision {
+// error. The mode must match. Semantic reports also need matching model names
+// and the current review protocol.
+func resumableBenchDecision(dir string, c BenchCase, cfg BenchConfig) *Decision {
 	for _, name := range benchArtifacts {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			return nil
@@ -506,6 +519,17 @@ func resumableBenchDecision(dir string, c BenchCase) *Decision {
 	}
 	if d.Error != "" {
 		return nil
+	}
+	if (d.Semantic != nil) != (cfg.SemanticReviewer != nil) {
+		return nil
+	}
+	if r := d.Semantic; r != nil {
+		if d.Model.Requested != strings.TrimSpace(cfg.Model) || r.ReviewerModel.Requested != strings.TrimSpace(cfg.SemanticReviewer.Model) {
+			return nil
+		}
+		if r.RecommendationVerdict == "" || r.ReviewProtocol != semanticReviewProtocol {
+			return nil
+		}
 	}
 	return &d
 }
@@ -552,12 +576,16 @@ func writeBenchOutputs(outDir string, cases []BenchCase, results map[string]*Dec
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	for _, c := range cases {
-		row := benchCaseRow{TaskID: c.TaskID, GroundTruth: c.GroundTruth}
+		row := benchCaseRow{TaskID: c.TaskID, GroundTruth: c.GroundTruth, Evaluation: summary.Evaluation}
 		if d := results[c.TaskID]; d != nil {
 			row.Verdict = d.Verdict
 			row.Category = d.Category
 			row.Accepted = d.Policy.Accepted
 			row.Basis = d.Policy.Basis
+			if d.Semantic != nil && d.Semantic.Configuration != nil {
+				row.ConfigurationScope = d.Semantic.Configuration.Scope
+				row.ConfigurationBoundary = d.Semantic.Configuration.Boundary
+			}
 			if len(d.Fallbacks) > 0 {
 				models := make([]string, len(d.Fallbacks))
 				categories := make([]string, len(d.Fallbacks))
@@ -588,6 +616,9 @@ func writeBenchOutputs(outDir string, cases []BenchCase, results map[string]*Dec
 func renderBenchMetrics(cases []BenchCase, results map[string]*Decision, s BenchSummary) string {
 	var b strings.Builder
 	b.WriteString("# VEX-Bench results\n\n")
+	if s.Evaluation == "semantic_recommendation" {
+		b.WriteString("Experimental scores of analyst recommendations. Accepted means the reviewer found the cited evidence sufficient.\n\n")
+	}
 	b.WriteString("| Metric | Value |\n|---|---|\n")
 	row := func(k, v string) {
 		fmt.Fprintf(&b, "| %s | %s |\n", k, v)
@@ -614,7 +645,7 @@ func renderBenchMetrics(cases []BenchCase, results map[string]*Decision, s Bench
 	b.WriteString("|---|---|---|---|---|---|---|---|\n")
 	for _, c := range cases {
 		var (
-			verdict   Verdict
+			verdict   string
 			category  Category
 			accepted  bool
 			elapsedMS int64
@@ -622,7 +653,10 @@ func renderBenchMetrics(cases []BenchCase, results map[string]*Decision, s Bench
 			errText   string
 		)
 		if d := results[c.TaskID]; d != nil {
-			verdict = d.Verdict
+			verdict = string(d.Verdict)
+			if d.Semantic != nil && d.Semantic.Configuration != nil {
+				verdict += " for " + d.Semantic.Configuration.scopeLabel()
+			}
 			category = d.Category
 			accepted = d.Policy.Accepted
 			elapsedMS = d.ElapsedMS
@@ -630,7 +664,7 @@ func renderBenchMetrics(cases []BenchCase, results map[string]*Decision, s Bench
 			errText = d.Error
 		}
 		fmt.Fprintf(&b, "| %s | %s | %s | %s | %t | %d | %d | %s |\n",
-			benchCell(c.TaskID), benchCell(c.GroundTruth), benchCell(string(verdict)),
+			benchCell(c.TaskID), benchCell(c.GroundTruth), benchCell(verdict),
 			benchCell(string(category)), accepted, elapsedMS, toolCalls, benchCell(errText))
 	}
 	return b.String()

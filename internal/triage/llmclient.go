@@ -3,6 +3,7 @@ package triage
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -123,6 +124,8 @@ type llmCompleter struct {
 	http *http.Client
 }
 
+type llmSessionIDKey struct{}
+
 // NewLLMCompleter returns a Completer backed by an OpenAI-compatible
 // /chat/completions endpoint.
 func NewLLMCompleter(cfg LLMConfig) Completer {
@@ -134,7 +137,7 @@ func NewLLMCompleter(cfg LLMConfig) Completer {
 	if cfg.MaxTokens <= 0 {
 		cfg.MaxTokens = llmDefaultMaxTokens
 	}
-	tr := &http.Transport{}
+	tr := &http.Transport{Proxy: http.ProxyFromEnvironment}
 	if cfg.InsecureTLS {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec -- explicit opt-in for internal endpoints
 	}
@@ -197,6 +200,9 @@ func (c *llmCompleter) Complete(ctx context.Context, system string, messages []M
 	if err != nil {
 		return Reply{}, fmt.Errorf("triage: encode llm request: %w", err)
 	}
+	if _, ok := ctx.Value(llmSessionIDKey{}).(string); !ok {
+		ctx = context.WithValue(ctx, llmSessionIDKey{}, "ses_"+rand.Text())
+	}
 	// Three attempts with growing delay: a shared gateway under load answers
 	// late or with 503 far more often than it answers wrongly.
 	reply, err = c.do(ctx, body)
@@ -226,6 +232,11 @@ func (c *llmCompleter) do(ctx context.Context, body []byte) (Reply, error) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if req.URL.Scheme == "https" && strings.EqualFold(req.URL.Hostname(), "opencode.ai") &&
+		req.URL.Path == "/inference/go/openai/v1/chat/completions" {
+		sessionID, _ := ctx.Value(llmSessionIDKey{}).(string)
+		req.Header.Set("x-opencode-session", sessionID)
+	}
 	if c.cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	}

@@ -38,18 +38,20 @@ type benchTaskJSON struct {
 type benchCaseRow struct {
 	Evaluation string `json:"evaluation,omitempty"`
 
-	TaskID             string   `json:"task_id"`
-	GroundTruth        string   `json:"gt"`
-	Verdict            Verdict  `json:"verdict"`
-	Category           Category `json:"category"`
-	Accepted           bool     `json:"accepted"`
-	Basis              []string `json:"basis,omitempty"`
-	FallbackModels     string   `json:"fallback_models,omitempty"`
-	FallbackCategories string   `json:"fallback_categories,omitempty"`
-	FallbackAccepted   bool     `json:"fallback_accepted"`
-	ElapsedMS          int64    `json:"elapsed_ms"`
-	ToolCalls          int      `json:"tool_calls"`
-	Error              string   `json:"error"`
+	TaskID                string   `json:"task_id"`
+	GroundTruth           string   `json:"gt"`
+	Verdict               Verdict  `json:"verdict"`
+	Category              Category `json:"category"`
+	Accepted              bool     `json:"accepted"`
+	Basis                 []string `json:"basis,omitempty"`
+	FallbackModels        string   `json:"fallback_models,omitempty"`
+	FallbackCategories    string   `json:"fallback_categories,omitempty"`
+	FallbackAccepted      bool     `json:"fallback_accepted"`
+	ConfigurationScope    string   `json:"configuration_scope,omitempty"`
+	ConfigurationBoundary string   `json:"configuration_boundary,omitempty"`
+	ElapsedMS             int64    `json:"elapsed_ms"`
+	ToolCalls             int      `json:"tool_calls"`
+	Error                 string   `json:"error"`
 }
 
 // LoadBenchCases reads a VEX-Bench JSONL file and keeps the Go tasks. Tasks
@@ -580,6 +582,10 @@ func writeBenchOutputs(outDir string, cases []BenchCase, results map[string]*Dec
 			row.Category = d.Category
 			row.Accepted = d.Policy.Accepted
 			row.Basis = d.Policy.Basis
+			if d.Semantic != nil && d.Semantic.Configuration != nil {
+				row.ConfigurationScope = d.Semantic.Configuration.Scope
+				row.ConfigurationBoundary = d.Semantic.Configuration.Boundary
+			}
 			if len(d.Fallbacks) > 0 {
 				models := make([]string, len(d.Fallbacks))
 				categories := make([]string, len(d.Fallbacks))
@@ -639,7 +645,7 @@ func renderBenchMetrics(cases []BenchCase, results map[string]*Decision, s Bench
 	b.WriteString("|---|---|---|---|---|---|---|---|\n")
 	for _, c := range cases {
 		var (
-			verdict   Verdict
+			verdict   string
 			category  Category
 			accepted  bool
 			elapsedMS int64
@@ -647,7 +653,10 @@ func renderBenchMetrics(cases []BenchCase, results map[string]*Decision, s Bench
 			errText   string
 		)
 		if d := results[c.TaskID]; d != nil {
-			verdict = d.Verdict
+			verdict = string(d.Verdict)
+			if d.Semantic != nil && d.Semantic.Configuration != nil {
+				verdict += " for " + d.Semantic.Configuration.scopeLabel()
+			}
 			category = d.Category
 			accepted = d.Policy.Accepted
 			elapsedMS = d.ElapsedMS
@@ -655,7 +664,7 @@ func renderBenchMetrics(cases []BenchCase, results map[string]*Decision, s Bench
 			errText = d.Error
 		}
 		fmt.Fprintf(&b, "| %s | %s | %s | %s | %t | %d | %d | %s |\n",
-			benchCell(c.TaskID), benchCell(c.GroundTruth), benchCell(string(verdict)),
+			benchCell(c.TaskID), benchCell(c.GroundTruth), benchCell(verdict),
 			benchCell(string(category)), accepted, elapsedMS, toolCalls, benchCell(errText))
 	}
 	return b.String()

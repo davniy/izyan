@@ -28,15 +28,17 @@ func TestSemanticConfigurationRecommendation(t *testing.T) {
 		condition   string
 		stale       bool
 		repair      bool
+		narrow      bool
 		want        Verdict
 	}{
-		{"verified defaults", CategoryRequiresConfiguration, "default_configuration", "default_configuration", "", false, false, VerdictNotAffected},
-		{"verified wiring", CategoryCodeNotReachable, "shipped_code", "shipped_code", "", false, false, VerdictNotAffected},
-		{"different scope", CategoryRequiresConfiguration, "default_configuration", "shipped_code", "", false, false, VerdictUnknown},
-		{"unmeasured setting", CategoryRequiresConfiguration, "default_configuration", "default_configuration", "a remote switch is disabled", false, false, VerdictUnknown},
-		{"stale evidence", CategoryRequiresConfiguration, "default_configuration", "default_configuration", "", true, false, VerdictUnknown},
-		{"perimeter remains unconfirmed", CategoryPerimeterProtected, "shipped_code", "shipped_code", "", false, false, VerdictUnknown},
-		{"reviewer clarifies scope", CategoryRequiresConfiguration, "default_configuration", "default_configuration", "", false, true, VerdictNotAffected},
+		{"verified defaults", CategoryRequiresConfiguration, "default_configuration", "default_configuration", "", false, false, false, VerdictNotAffected},
+		{"verified wiring", CategoryCodeNotReachable, "shipped_code", "shipped_code", "", false, false, false, VerdictNotAffected},
+		{"different scope", CategoryRequiresConfiguration, "default_configuration", "shipped_code", "", false, false, false, VerdictUnknown},
+		{"unmeasured setting", CategoryRequiresConfiguration, "default_configuration", "default_configuration", "a remote switch is disabled", false, false, false, VerdictUnknown},
+		{"stale evidence", CategoryRequiresConfiguration, "default_configuration", "default_configuration", "", true, false, false, VerdictUnknown},
+		{"perimeter remains unconfirmed", CategoryPerimeterProtected, "shipped_code", "shipped_code", "", false, false, false, VerdictUnknown},
+		{"reviewer clarifies scope", CategoryRequiresConfiguration, "default_configuration", "default_configuration", "", false, true, false, VerdictNotAffected},
+		{"reviewer narrows unscoped conclusion", CategoryCodeNotReachable, "default_configuration", "default_configuration", "", false, false, true, VerdictNotAffected},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			obs := Observation{ID: "profile-1", Kind: KindRead, Args: configArgs, Result: source, Hash: hash}
@@ -50,6 +52,11 @@ func TestSemanticConfigurationRecommendation(t *testing.T) {
 				Observations: []string{obs.ID},
 			}
 			reviewed := semanticConfiguration{Scope: tc.reviewScope, Observations: []string{obs.ID}}
+			proposed := &configuration
+			if tc.narrow {
+				proposed = nil
+				reviewed = configuration
+			}
 			reply := func(answer finalAnswer) Reply {
 				body, err := json.Marshal(map[string]finalAnswer{"final": answer})
 				if err != nil {
@@ -59,7 +66,7 @@ func TestSemanticConfigurationRecommendation(t *testing.T) {
 			}
 			proposal := &scriptedTriageCompleter{replies: []Reply{reply(finalAnswer{
 				Category: tc.category, Summary: "Review the source configuration.",
-				DeploymentCondition: tc.condition, Configuration: &configuration,
+				DeploymentCondition: tc.condition, Configuration: proposed,
 				Claims: []Claim{{Statement: "The product's own wiring.", Observations: []string{obs.ID}}},
 			})}}
 			confirmed := finalAnswer{

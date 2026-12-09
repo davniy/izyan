@@ -30,6 +30,11 @@ func (c *semanticConfiguration) matches(other *semanticConfiguration) bool {
 		(strings.TrimSpace(other.Boundary) == "" || strings.TrimSpace(c.Boundary) == strings.TrimSpace(other.Boundary))
 }
 
+func canNarrowSemanticRecommendation(proposal *finalAnswer) bool {
+	return proposal.Category == CategoryCodeNotReachable && proposal.Configuration == nil &&
+		strings.TrimSpace(proposal.DeploymentCondition) == ""
+}
+
 func sourceObservationProblem(o Observation) string {
 	if !semanticObservationSucceeded(o) || obsHashText(o.Result) != o.Hash {
 		return "an unavailable source observation"

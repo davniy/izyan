@@ -67,6 +67,8 @@ Use accept when the observations support the proposed conclusion. Cite and expla
 
 If the proposal includes configuration, review the entire stated profile. Verify the advisory prerequisite, source exclusion, alternate paths and boundary. On accept include "configuration":{"scope":"copy the proposal scope exactly","observations":["successful read, search or symbols observation IDs"]} in the final answer. This confirms all fields of the proposed profile. Mention overrides outside that scope in open_questions. Use deployment_condition only for an additional condition that would still have to be confirmed within the proposed profile. A keyword search alone is insufficient.
 
+When an unscoped code_not_reachable conclusion holds only within a source profile, accept only with a complete configuration object. Use scope default_configuration or shipped_code and provide prerequisite, exclusion, boundary and observations. If the measured source does not establish such a profile, use needs_evidence.
+
 Every claim must cite successful observations shown to you. Copy IDs exactly. Your own observations have the review-obs- prefix.`
 
 func semanticSession(ctx context.Context, cfg Config, env Env, g *ModuleGraph, seed []Observation, prior *sessionResult) (*sessionResult, error) {
@@ -313,6 +315,14 @@ func runSemanticReview(ctx context.Context, cfg Config, env Env, g *ModuleGraph,
 					logf(cfg, "triage: could not complete configuration review: %v", repairErr)
 				}
 			}
+		} else if profile == nil && canNarrowSemanticRecommendation(primary.Final) &&
+			review.Final.Assessment == assessmentAccept && review.Final.Configuration != nil {
+			if problem := checkSemanticConfiguration(ctx, env, review.Final, review.Observations); problem != "" {
+				feedback := fmt.Sprintf("Configuration review issue: %s. If the investigator's conclusion holds in a narrower source profile, return brief final JSON with a complete configuration object. Use scope default_configuration or shipped_code and provide prerequisite, exclusion, boundary and observations from these complete source IDs: %q. Put changes outside the profile in open_questions. If additional facts are needed within the scope, use needs_evidence and name the decisive issue.", problem, semanticSourceIDs(review.Observations))
+				if repairErr := review.ContinueFinalOnce(ctx, feedback); repairErr != nil {
+					logf(cfg, "triage: could not complete configuration review: %v", repairErr)
+				}
+			}
 		}
 		result.ReviewCitationIssue, reviewProblem = checkSemanticCitations(ctx, cfg, review, "reviewer")
 	}
@@ -353,8 +363,15 @@ func runSemanticReview(ctx context.Context, cfg Config, env Env, g *ModuleGraph,
 		}
 		result.Configuration = profile
 	} else if review.Final.Configuration != nil {
-		result.Reason = "the reviewer restricted the conclusion to a source configuration the investigator did not propose"
-		return
+		if !canNarrowSemanticRecommendation(primary.Final) {
+			result.Reason = "the reviewer restricted the conclusion to a source configuration the investigator did not propose"
+			return
+		}
+		if problem := checkSemanticConfiguration(ctx, env, review.Final, review.Observations); problem != "" {
+			result.Reason = "review configuration: " + problem
+			return
+		}
+		result.Configuration = review.Final.Configuration
 	} else if nextCheck := semanticDeploymentCheck(primary.Final, review.Final); nextCheck != "" {
 		result.Reason = "closing this case depends on the affected deployment and requires analyst confirmation"
 		result.NextCheck = nextCheck

@@ -48,6 +48,8 @@ func main() {
 		err = runEval(os.Args[2:])
 	case "remediate":
 		err = runRemediate(os.Args[2:])
+	case "opinions":
+		err = runOpinions(os.Args[2:], os.Stdout)
 	case "triage":
 		err = runTriage(os.Args[2:])
 	case "knowledge":
@@ -71,6 +73,7 @@ func usage() {
   izyan eval    --corpus <path> [--repo <path>] [--case <id|glob>] [-j <n>] [--clean] [options]  # corpus regression run
   izyan remediate --repo <path> --vuln <id> [--apply] [--run-tests]  # plan/apply fix + re-analyze
   izyan knowledge [--knowledge <path>]  # dump the effective ecosystem knowledge base
+  izyan opinions --a first.json --b second.json  # compare saved opinions for analyst review
   izyan triage  --cve <id> --repo <path> --out <dir> [--commit <sha>] [--model <id>] [--llm-env <file>]  # one ticket: exploitability decision
   izyan triage bench --tasks <vex_bench.jsonl> --repos-dir <dir> --out <dir> [--case <glob>] [--workers <n>]  # VEX-Bench run
   izyan triage diagnostic --input <dir> [--expected-verdict <verdict>] [--model <id>] [--review-model <id>] [--llm-env <file>]

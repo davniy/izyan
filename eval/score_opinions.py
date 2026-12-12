@@ -25,30 +25,67 @@ def prediction(row):
     return task, "FAILED" if "FAILED" in votes else "UNKNOWN"
 
 
-def score(tasks, cases):
+def outcomes(tasks, cases):
     labels = {}
     for task in tasks:
         key = task["task_id"]
         if key in labels or task["ground_truth"] not in ("exploitable", "not_exploitable"):
             raise ValueError(f"{key}: duplicate or invalid label")
         labels[key] = task["ground_truth"] == "exploitable"
-    seen = set()
-    counts = Counter(correct=0, false_positive=0, false_safe=0, abstain=0, failed=0)
+    results = {}
     for row in cases:
         key, answer = prediction(row)
-        if key in seen or key not in labels:
+        if key in results or key not in labels:
             raise ValueError(f"{key}: duplicate or unexpected result")
-        seen.add(key)
-        outcome = {
+        results[key] = {
             "EXPLOITABLE": "correct" if labels[key] else "false_positive",
             "NOT_AFFECTED": "false_safe" if labels[key] else "correct",
             "UNKNOWN": "abstain",
             "FAILED": "failed",
         }[answer]
-        counts[outcome] += 1
-    if not seen or seen != labels.keys():
+    if not results or results.keys() != labels.keys():
         raise ValueError("empty or incomplete result set")
-    return dict(tasks=len(seen), accuracy=counts["correct"] / len(seen), **counts)
+    return results
+
+
+def summarize(results):
+    counts = Counter(correct=0, false_positive=0, false_safe=0, abstain=0, failed=0)
+    counts.update(results.values())
+    return dict(tasks=len(results), accuracy=counts["correct"] / len(results), **counts)
+
+
+def score(tasks, cases):
+    return summarize(outcomes(tasks, cases))
+
+
+def score_repeats(tasks, reports):
+    tasks = list(tasks)
+    runs, history = {}, {}
+    reference = None
+    for report in reports:
+        run_id = report.get("run_id")
+        if not run_id or run_id in runs or not report.get("model"):
+            raise ValueError("expected individual runs with distinct IDs and a model")
+        rows = report["cases"]
+        results = outcomes(tasks, rows)
+        inputs = {r["task_id"]: (r["scope"], r.get("input_sha256")) for r in rows}
+        if any(not digest for _, digest in inputs.values()):
+            raise ValueError("missing input fingerprint")
+        identity = (report["model"], report.get("forecast", False), inputs)
+        if reference is not None and reference != identity:
+            raise ValueError("changed model, mode, scope or material between repeats")
+        reference = identity
+        runs[run_id] = summarize(results)
+        for key, result in results.items():
+            history.setdefault(key, set()).add(result)
+    if len(runs) < 2:
+        raise ValueError("at least two runs required")
+    return dict(
+        runs=runs,
+        stable_decisions=sum(len(s) == 1 and not s & {"failed", "abstain"} for s in history.values()),
+        always_correct=sum(s == {"correct"} for s in history.values()),
+        ever_false_safe=sum("false_safe" in s for s in history.values()),
+    )
 
 
 if __name__ == "__main__":
@@ -56,9 +93,15 @@ if __name__ == "__main__":
     parser.add_argument("tasks", type=Path, help="reference JSONL")
     parser.add_argument("report", type=Path, help="collected or paired JSON")
     parser.add_argument("--language", help="optional benchmark language filter")
+    parser.add_argument("--repeat", action="append", type=Path, default=[],
+                        help="additional individual run with the same model, mode and inputs")
     args = parser.parse_args()
-    rows = json.loads(args.report.read_text())["cases"]
+    report = json.loads(args.report.read_text())
     tasks = (json.loads(line) for line in args.tasks.read_text().splitlines() if line.strip())
     if args.language:
         tasks = (t for t in tasks if t["metadata"]["language"].lower() == args.language.lower())
-    print(json.dumps(score(tasks, rows), indent=2))
+    if args.repeat:
+        result = score_repeats(tasks, [report] + [json.loads(p.read_text()) for p in args.repeat])
+    else:
+        result = score(tasks, report["cases"])
+    print(json.dumps(result, indent=2))

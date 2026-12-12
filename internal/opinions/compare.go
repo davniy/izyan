@@ -7,8 +7,9 @@ import (
 )
 
 type Source struct {
-	RunID string `json:"run_id"`
-	Model string `json:"model"`
+	RunID    string `json:"run_id"`
+	Model    string `json:"model"`
+	Forecast bool   `json:"forecast,omitempty"`
 }
 
 type Run struct {
@@ -17,10 +18,12 @@ type Run struct {
 }
 
 type Opinion struct {
-	TaskID  string `json:"task_id"`
-	Scope   string `json:"scope"`
-	Verdict string `json:"verdict"`
-	Reason  string `json:"reason"`
+	TaskID      string `json:"task_id"`
+	Scope       string `json:"scope"`
+	Verdict     string `json:"verdict"`
+	Reason      string `json:"reason"`
+	InputSHA256 string `json:"input_sha256,omitempty"`
+	ElapsedMS   int64  `json:"elapsed_ms,omitempty"`
 }
 
 type Pair struct {
@@ -60,6 +63,9 @@ func (r Run) index() (map[string]Opinion, error) {
 }
 
 func Compare(a, b Run) (Report, error) {
+	if a.Forecast != b.Forecast {
+		return Report{}, fmt.Errorf("cannot compare forecasts with evidence assessments")
+	}
 	left, err := a.index()
 	if err != nil {
 		return Report{}, fmt.Errorf("a: %w", err)
@@ -93,7 +99,7 @@ func Compare(a, b Run) (Report, error) {
 
 func nextAction(a, b Opinion) string {
 	switch {
-	case a.Scope != b.Scope:
+	case a.Scope != b.Scope || a.InputSHA256 != b.InputSHA256:
 		return "check_scope"
 	case a.Verdict == "FAILED" || b.Verdict == "FAILED":
 		return "retry_failed"

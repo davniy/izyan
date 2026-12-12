@@ -1,16 +1,23 @@
 package main
 
 import (
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
+	"github.com/davniy/izyan/internal/llm"
 	"github.com/davniy/izyan/internal/opinions"
 )
 
 func runOpinions(args []string, out io.Writer) error {
+	if len(args) > 0 && args[0] == "collect" {
+		return collectOpinions(args[1:], out)
+	}
 	fs := flag.NewFlagSet("opinions", flag.ContinueOnError)
 	a := fs.String("a", "", "first saved run (JSON)")
 	b := fs.String("b", "", "second saved run (JSON)")
@@ -20,11 +27,12 @@ func runOpinions(args []string, out io.Writer) error {
 	if *a == "" || *b == "" || fs.NArg() != 0 {
 		return fmt.Errorf("usage: izyan opinions --a first.json --b second.json")
 	}
-	left, err := loadOpinions(*a)
+	var left, right opinions.Run
+	err := readOpinionJSON(*a, &left)
 	if err != nil {
 		return fmt.Errorf("a: %w", err)
 	}
-	right, err := loadOpinions(*b)
+	err = readOpinionJSON(*b, &right)
 	if err != nil {
 		return fmt.Errorf("b: %w", err)
 	}
@@ -37,20 +45,68 @@ func runOpinions(args []string, out io.Writer) error {
 	return enc.Encode(report)
 }
 
-func loadOpinions(path string) (opinions.Run, error) {
+func readOpinionJSON(path string, target any) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return opinions.Run{}, err
+		return err
 	}
 	defer f.Close()
 	dec := json.NewDecoder(f)
 	dec.DisallowUnknownFields()
-	var run opinions.Run
-	if err := dec.Decode(&run); err != nil {
-		return opinions.Run{}, err
+	if err := dec.Decode(target); err != nil {
+		return err
 	}
 	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
-		return opinions.Run{}, fmt.Errorf("expected exactly one JSON document")
+		return fmt.Errorf("expected exactly one JSON document")
 	}
-	return run, nil
+	return nil
+}
+
+func collectOpinions(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("opinions collect", flag.ContinueOnError)
+	forecast := fs.Bool("forecast", false, "predict analyst disposition for evaluation only")
+	archive := fs.String("archive", "", "new directory for raw replies")
+	input := fs.String("input", "", "JSON array of scope-bound records")
+	id := fs.String("run-id", "", "unique run identifier")
+	cfg := llm.ConfigFromEnv()
+	model := fs.String("model", cfg.AnalyzeModel, "model identifier")
+	workers := fs.Int("workers", 1, "maximum concurrent requests")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *input == "" || fs.NArg() != 0 || cfg.BaseURL == "" || !cfg.Enabled {
+		return fmt.Errorf("provide --input, LLM_ENABLED=1 and LLM_BASE_URL")
+	}
+	var packets []opinions.Packet
+	if err := readOpinionJSON(*input, &packets); err != nil {
+		return err
+	}
+	if *archive != "" {
+		if err := os.Mkdir(*archive, 0700); err != nil {
+			return err
+		}
+	}
+	cfg.AnalyzeModel = *model
+	client := llm.NewClient(cfg)
+	ask := func(ctx context.Context, system, body string) (string, string, error) {
+		raw, finish, err := client.Complete(ctx, llm.Analyze, system, body)
+		if err == nil && *archive != "" {
+			name := fmt.Sprintf("%x.txt", sha256.Sum256([]byte(body)))
+			err = os.WriteFile(filepath.Join(*archive, name), []byte(raw), 0600)
+		}
+		return raw, finish, err
+	}
+	run, err := opinions.Collect(context.Background(), opinions.Source{RunID: *id, Model: *model, Forecast: *forecast}, packets, *workers, ask)
+	if err != nil {
+		return err
+	}
+	if err = json.NewEncoder(out).Encode(run); err != nil {
+		return err
+	}
+	for _, o := range run.Cases {
+		if o.Verdict == "FAILED" {
+			return fmt.Errorf("run includes failed requests; see JSON output")
+		}
+	}
+	return nil
 }

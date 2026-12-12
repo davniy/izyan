@@ -33,7 +33,7 @@ func TestOpinionsActions(t *testing.T) {
 func TestOpinionsMatchTasksAndScope(t *testing.T) {
 	x, y := sample("a", "NOT_AFFECTED"), sample("b", "NOT_AFFECTED")
 	y.Cases[0].Scope = "revision-2"
-	z := Opinion{"another", "revision-1", "EXPLOITABLE", "example"}
+	z := Opinion{TaskID: "another", Scope: "revision-1", Verdict: "EXPLOITABLE", Reason: "example"}
 	x.Cases = append(x.Cases, z)
 	y.Cases = append([]Opinion{z}, y.Cases...)
 	r, err := Compare(x, y)
@@ -53,7 +53,9 @@ func TestOpinionsRejectIncompleteRuns(t *testing.T) {
 		func(b *Run) { b.Cases[0].Reason = "" },
 		func(b *Run) { b.Cases[0].TaskID = "other" },
 		func(b *Run) { b.Cases = append(b.Cases, b.Cases[0]) },
-		func(b *Run) { b.Cases = append(b.Cases, Opinion{"extra", "rev", "FAILED", "timeout"}) },
+		func(b *Run) {
+			b.Cases = append(b.Cases, Opinion{TaskID: "extra", Scope: "rev", Verdict: "FAILED", Reason: "timeout"})
+		},
 	} {
 		b := sample("two", "NOT_AFFECTED")
 		mutate(&b)

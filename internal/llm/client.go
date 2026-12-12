@@ -7,6 +7,7 @@ package llm
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -111,7 +112,7 @@ type Client struct {
 }
 
 func NewClient(cfg Config) *Client {
-	tr := &http.Transport{}
+	tr := &http.Transport{Proxy: http.ProxyFromEnvironment}
 	if cfg.InsecureTLS {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec -- explicit opt-in for internal endpoints
 	}
@@ -232,6 +233,9 @@ func (c *Client) Chat(ctx context.Context, role ModelRole, system string, messag
 		return ChatMessage{}, "", err
 	}
 	hreq.Header.Set("Content-Type", "application/json")
+	if hreq.URL.Scheme == "https" && strings.EqualFold(hreq.URL.Hostname(), "opencode.ai") && hreq.URL.Path == "/inference/go/openai/v1/chat/completions" {
+		hreq.Header.Set("x-opencode-session", "ses_"+rand.Text())
+	}
 	if c.cfg.APIKey != "" {
 		hreq.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	}

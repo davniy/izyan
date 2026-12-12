@@ -14,16 +14,77 @@ func TestSemanticPackageGraphReportsDirectImporters(t *testing.T) {
 	packages := []affected.Package{
 		{ImportPath: "example.com/app", Imports: []string{"example.com/wrapper"}},
 		{ImportPath: "example.com/wrapper", Imports: []string{"example.com/lib/parser"}},
-		{ImportPath: "example.com/lib/parser"},
+		{ImportPath: "example.com/lib/parser", GoFiles: []string{"parser_linux.go"}, IgnoredGoFiles: []string{"parser_windows.go"}},
 	}
-	result := renderSemanticPackageGraph(packages, []string{"example.com/lib/parser", "example.com/lib/other"})
+	paths := []string{"example.com/lib/parser", "example.com/lib/other", "example.com/lib"}
+	result := renderSemanticPackageGraph(packages, packageGraphProfile{Packages: paths, SelectedGoFiles: true, PackageInventory: true})
 	for _, want := range []string{
 		"example.com/lib/parser: in_graph=true direct_importers=example.com/wrapper",
 		"example.com/lib/other: in_graph=false",
+		"example.com/lib: in_graph=true direct_importers=example.com/wrapper",
+		`go_files=["parser_linux.go"] ignored_go_files=["parser_windows.go"]`,
+		`matched_packages=["example.com/lib/parser"] package_count=1 inventory_complete=true`,
+		`matched_packages=[] package_count=0 inventory_complete=true`,
 	} {
 		if !strings.Contains(result, want) {
 			t.Errorf("missing %q in %s", want, result)
 		}
+	}
+	if previous := renderSemanticPackageGraph(packages, packageGraphProfile{Packages: paths, Tests: true}); !strings.Contains(previous, "go list -deps -test ./...") || strings.Contains(previous, "go_files=") || strings.Contains(previous, "matched_packages=") {
+		t.Fatalf("old package graph changed: %s", previous)
+	}
+}
+
+func TestSemanticPackageGraphReplaysRootModule(t *testing.T) {
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "go.mod", "module example.com/product\n\ngo 1.22\n\nrequire example.com/vulnlib v0.0.0\nreplace example.com/vulnlib => ./nested\n")
+	writeLeanTriageFile(t, repo, "main.go", "package product\n")
+	writeLeanTriageFile(t, repo, "main_test.go", "package product\n\nimport _ \"example.com/vulnlib/lang\"\n")
+	writeLeanTriageFile(t, repo, "go.work", "go 1.22\n\nuse (\n.\n./nested\n)\n")
+	writeLeanTriageFile(t, repo, "nested/go.mod", "module example.com/vulnlib\n\ngo 1.22\n")
+	writeLeanTriageFile(t, repo, "nested/lang/lib.go", "package lang\n")
+	ctx := context.Background()
+	env := Env{Repo: repo, Advisory: releaseClosureAdvisory("Run")}
+	env.Advisory.Affected[0].ImportPaths = []string{"example.com/vulnlib/lang"}
+	graph := measureSemanticPackageGraph(ctx, env, Config{})
+	if graph.Error != "" || !strings.Contains(graph.Result, "example.com/vulnlib/lang: in_graph=false") {
+		t.Fatalf("test dependency entered the production measurement: %+v", graph)
+	}
+	graph.Args["tests"] = true
+	legacy, err := replayPackageGraph(ctx, env, graph.Args)
+	if err != nil || !strings.Contains(legacy, "example.com/vulnlib/lang: in_graph=true") {
+		t.Fatalf("test-inclusive replay = %q, err = %v", legacy, err)
+	}
+	graph.Args["tests"] = false
+	data, err := json.Marshal(graph)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved Observation
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	read := Observation{ID: "obs-1", Kind: KindRead, Args: map[string]any{"path": "main.go", "start": 1, "end": 1}}
+	read.Result, read.Hash, err = ExecuteObservation(ctx, env, read.Kind, read.Args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := &finalAnswer{Configuration: &semanticConfiguration{Scope: "shipped_code",
+		Prerequisite: "The dependency enters the build", Exclusion: "The root graph excludes the dependency", Boundary: "Root module only",
+		Observations: []string{read.ID, saved.ID}}}
+	obs := map[string]Observation{read.ID: read, saved.ID: saved}
+	if problem := replaySemanticConfiguration(ctx, env, answer, obs); problem != "" {
+		t.Fatal(problem)
+	}
+	answer.Configuration.Scope = "default_configuration"
+	if _, problem := semanticConfigurationMeasurements(answer, obs); problem == "" {
+		t.Fatal("build graph was accepted as evidence of configuration defaults")
+	}
+	answer.Configuration.Scope = "shipped_code"
+	writeLeanTriageFile(t, repo, "go.mod", "module example.com/product\n\ngo 1.22\n\nrequire example.com/vulnlib v1.0.0\nreplace example.com/vulnlib => ./nested\n")
+	writeLeanTriageFile(t, repo, "use.go", "package product\nimport _ \"example.com/vulnlib/lang\"\n")
+	if problem := replaySemanticConfiguration(ctx, env, answer, obs); !strings.Contains(problem, saved.ID) {
+		t.Fatalf("changed package graph was accepted: %q", problem)
 	}
 }
 
@@ -284,7 +345,7 @@ func TestSemanticVerificationResolvesDeploymentDependentProposal(t *testing.T) {
 		t.Fatal(err)
 	}
 	advisory := releaseClosureAdvisory("Run")
-	investigator := &scriptedTriageCompleter{replies: []Reply{
+	replies := []Reply{
 		{Content: `{"final":{"category":"requires_environment","summary":"This might depend on the deployment profile.","claims":[{"statement":"A default profile is present","observations":["profile-1"]}]}}`},
 		{Content: `{"tool":"search","args":{"subject":"Run","scope":"first_party"}}`},
 		{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"}}`},
@@ -292,7 +353,8 @@ func TestSemanticVerificationResolvesDeploymentDependentProposal(t *testing.T) {
 			{"id":"c1","statement":"Run occurs in first-party code","role":"supporting","check":"occurrence","subject":"Run","scope":"first_party","observations":["verify-obs-1"]},
 			{"id":"c2","statement":"The installed release is affected","role":"supporting","check":"module_version","subject":"example.com/vulnlib","want":"v1.0.0","observations":["verify-obs-2"]}
 		],"open_questions":["Confirm the deployment boundary."]}}`},
-	}}
+	}
+	investigator := &scriptedTriageCompleter{replies: replies}
 	reviewer := &scriptedTriageCompleter{}
 	cfg := Config{
 		Case: Case{CVE: advisory.ID, RepoPath: repo}, Completer: investigator,
@@ -316,6 +378,54 @@ func TestSemanticVerificationResolvesDeploymentDependentProposal(t *testing.T) {
 	}
 	if !basisContains(result.Verification.OpenQuestions, "Confirm the deployment boundary.") {
 		t.Fatal("the continuation lost an open deployment question")
+	}
+
+	t.Run("a reviewer found a decisive evidence gap", func(t *testing.T) {
+		cfg.Completer = &scriptedTriageCompleter{replies: append([]Reply{{Content: `{"final":{"category":"code_not_reachable","summary":"Review the shipped code.","claims":[{"statement":"The source shows the use site","observations":["profile-1"]}]}}`}}, replies[1:]...)}
+		cfg.SemanticReviewer = &FallbackSpec{Completer: &scriptedTriageCompleter{replies: []Reply{
+			{Content: `{"final":{"assessment":"needs_evidence","summary":"The shipped code still needs measurement.","decisive_issue":"Check the build that is distributed."}}`},
+		}}}
+		d := &Decision{Category: CategoryUncertain, Verdict: VerdictUnknown, Semantic: &SemanticReview{}}
+		runSemantic(ctx, cfg, Env{Repo: repo, Advisory: advisory, Graph: graph}, graph, seed, d)
+		if d.Semantic.RecommendationVerdict != VerdictUnknown || d.Semantic.Verification == nil || d.Semantic.Verification.Policy.Accepted {
+			t.Fatalf("uncertainty overrode the reviewer's evidence gap: %+v", d.Semantic)
+		}
+	})
+}
+
+func TestSemanticVerificationRepairsRejectedPositive(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	graph, err := LoadModuleGraph(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	advisory := releaseClosureAdvisory("Run")
+	const proof = `{"id":"use","statement":"Run is used in the product","role":"decisive","check":"occurrence","subject":"Run","scope":"first_party","observations":["verify-obs-1"]},
+{"id":"version","statement":"The installed version is affected","role":"decisive","check":"module_version","subject":"example.com/vulnlib","want":"v1.0.0","observations":["verify-obs-2"]}`
+	final := func(claims string) Reply {
+		return Reply{Content: `{"final":{"category":"vulnerable","summary":"Verified use of the affected dependency.","claims":[` + claims + `]}}`}
+	}
+	const extra = `,{"id":"extra","statement":"Another use was measured","role":"decisive","check":"occurrence","subject":"Run","scope":"first_party","observations":["missing"]}`
+	model := &scriptedTriageCompleter{replies: []Reply{
+		{Content: fallbackUncertainFinal},
+		{Content: `{"tool":"search","args":{"subject":"Run","scope":"first_party"}}`},
+		{Content: `{"tool":"modules","args":{"path":"example.com/vulnlib"}}`},
+		final(proof + extra), final(proof),
+	}}
+	cfg := Config{Case: Case{CVE: advisory.ID, RepoPath: repo}, Completer: model, MaxToolCalls: 2, MaxLLMCalls: 4,
+		SemanticReviewer: &FallbackSpec{Completer: &scriptedTriageCompleter{}}}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	d := &Decision{Category: CategoryUncertain, Verdict: VerdictUnknown, Semantic: &SemanticReview{}}
+	runSemantic(ctx, cfg, Env{Repo: repo, Graph: graph, Advisory: advisory}, graph, nil, d)
+	if d.Semantic.RecommendationVerdict != VerdictExploitable || len(model.calls) != 5 || d.Usage.LLMCalls != 5 {
+		t.Fatalf("repair was not verified and recorded: %+v, calls=%d", d.Semantic, len(model.calls))
+	}
+	if !strings.Contains(lastUserMessage(t, model.calls[4]), `"id":"extra"`) {
+		t.Fatal("the verifier did not identify the failed claim")
+	}
+	if !strings.Contains(lastUserMessage(t, model.calls[3]), forcedFinalCalls) {
+		t.Fatal("the initial answer could consume the correction slot")
 	}
 }
 

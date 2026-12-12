@@ -115,6 +115,24 @@ func TestNewLLMCompleterUsageAndRetry(t *testing.T) {
 	}
 }
 
+func TestNewLLMCompleterRetriesAttemptTimeout(t *testing.T) {
+	client := NewLLMCompleter(LLMConfig{BaseURL: "https://llm.example/v1", Model: "test-model"}).(*llmCompleter)
+	calls := 0
+	client.http.Transport = coreFactsRoundTripper(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		w := httptest.NewRecorder()
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"OK"}}]}`)
+		return w.Result(), nil
+	})
+	reply, err := client.Complete(context.Background(), "", nil)
+	if err != nil || reply.Content != "OK" || calls != 2 {
+		t.Fatalf("reply = %q, err = %v, calls = %d", reply.Content, err, calls)
+	}
+}
+
 func TestNewLLMCompleterNullContent(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

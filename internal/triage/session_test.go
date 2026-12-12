@@ -90,6 +90,30 @@ const sessionMinimalFinal = `{"final":{"category":"uncertain","confidence":"low"
 	`"claims":[{"id":"c1","statement":"nothing measured","role":"supporting","check":"other","subject":"none"}],` +
 	`"open_questions":[]}}`
 
+func TestSessionNormalizesNativeToolTurn(t *testing.T) {
+	repo := t.TempDir()
+	writeLeanTriageFile(t, repo, "source.go", "package fixture\n\nfunc Measured() {}\n")
+	fixture := `<｜DSML｜ calls>
+<｜DSML｜ invoke name="read">
+<｜DSML｜ parameter name="path" string="true">source.go</｜DSML｜ parameter>
+<｜DSML｜ parameter name="start" string="false">1</｜DSML｜ parameter>
+<｜DSML｜ parameter name="end" string="false">1</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="read">
+<｜DSML｜ parameter name="path" string="true">missing.go</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>`
+	stub := &scriptedTriageCompleter{replies: []Reply{{Content: fixture}, {Content: sessionMinimalFinal}}}
+	res, err := runSession(context.Background(), Config{Completer: stub}, Env{Repo: repo}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs := res.Observations["obs-1"]
+	if res.Repairs != 0 || res.Usage.ToolCalls != 1 || obs.Kind != KindRead || obs.Error != "" || !strings.Contains(obs.Result, "package fixture") || strings.Contains(obs.Result, "func Measured") {
+		t.Fatalf("repair count = %d, tool calls = %d, observation = %+v", res.Repairs, res.Usage.ToolCalls, obs)
+	}
+}
+
 func TestSessionScriptedToolThenFinal(t *testing.T) {
 	repo := leanTriageFixtureRepo(t)
 	g, err := LoadModuleGraph(repo)

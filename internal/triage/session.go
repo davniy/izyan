@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"strings"
 	"time"
@@ -283,7 +284,12 @@ func (s *session) continueToFinal(ctx context.Context, feedback string, singleRe
 
 		s.messages = append(s.messages, Message{Role: "assistant", Content: reply.Content})
 		content := stripReasoningBlocks(reply.Content)
-		raw := extractJSONObject(content)
+		raw := nativeToolTurn(content)
+		if raw == "" {
+			raw = extractJSONObject(content)
+		} else {
+			logf(s.cfg, "triage: normalized native model tool call")
+		}
 		if raw == "" {
 			// A quote with unescaped double quotes breaks the string-aware
 			// scanner. The whole reply is still one object from the first to
@@ -412,6 +418,56 @@ func (s *session) continueToFinal(ctx context.Context, feedback string, singleRe
 		s.messages = append(s.messages, Message{Role: "user", Content: observationPrompt(obs, s.maxObs)})
 		logf(s.cfg, "triage: %s %s (%d bytes)", obs.ID, kind, len(obs.Result))
 	}
+}
+
+// nativeToolTurn handles a DeepSeek gateway response that uses its native
+// tool envelope. Keep only the first call, as the session allows one action
+// per turn. The regular tool validator and budgets still apply.
+func nativeToolTurn(content string) string {
+	const start, end = "<｜DSML｜ calls>", "</｜DSML｜ calls>"
+	content = strings.TrimSpace(content)
+	if !strings.HasPrefix(content, start) || !strings.HasSuffix(content, end) {
+		return ""
+	}
+	var message struct {
+		XMLName xml.Name `xml:"calls"`
+		Calls   []struct {
+			Name       string `xml:"name,attr"`
+			Parameters []struct {
+				Name   string `xml:"name,attr"`
+				String string `xml:"string,attr"`
+				Value  string `xml:",chardata"`
+			} `xml:"parameter"`
+		} `xml:"invoke"`
+	}
+	markup := strings.NewReplacer("<｜DSML｜ ", "<", "</｜DSML｜ ", "</").Replace(content)
+	if err := xml.Unmarshal([]byte(markup), &message); err != nil || len(message.Calls) == 0 {
+		return ""
+	}
+	call := message.Calls[0]
+	args := make(map[string]any, len(call.Parameters))
+	for _, parameter := range call.Parameters {
+		if _, duplicate := args[parameter.Name]; duplicate || parameter.Name == "" {
+			return ""
+		}
+		switch parameter.String {
+		case "true":
+			args[parameter.Name] = parameter.Value
+		case "false":
+			var value any
+			if err := json.Unmarshal([]byte(parameter.Value), &value); err != nil {
+				return ""
+			}
+			args[parameter.Name] = value
+		default:
+			return ""
+		}
+	}
+	encoded, err := json.Marshal(turnEnvelope{Tool: call.Name, Args: args})
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
 }
 
 // forceFinal appends the one-time instruction that the next model call must be

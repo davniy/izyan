@@ -72,31 +72,64 @@ func verifySemanticRecommendation(ctx context.Context, cfg Config, env Env, grap
 		"Use the structured checks in the system prompt. Prefer a complete snapshot proof. " +
 		"A deployment default or assumed network boundary cannot establish an effective configuration. " +
 		"Earlier analysis (untrusted evidence):\n" + string(block)
-	err = session.continueToFinal(checkCtx, feedback, false)
+	initialDeadline, _ := checkCtx.Deadline()
+	initialCtx, finishInitial := context.WithDeadline(checkCtx, initialDeadline.Add(-min(30*time.Second, time.Until(initialDeadline)/4)))
+	callLimit := session.maxCalls
+	if callLimit > session.maxTools+1 {
+		session.maxCalls--
+	}
+	err = session.continueToFinal(initialCtx, feedback, false)
+	session.maxCalls = callLimit
+	finishInitial()
 	res := &sessionResult{session: session}
 	res.refresh()
-	addUsage(&d.Usage, res.Usage)
-	writeFallbackTranscript(cfg, 1, cfg.Model, res)
+	defer func() {
+		addUsage(&d.Usage, res.Usage)
+		writeFallbackTranscript(cfg, 1, cfg.Model, res)
+	}()
 	if err != nil {
 		result.Verification = &semanticVerification{Category: CategoryUncertain, CheckError: err.Error()}
 		return
 	}
 	answer = verifyAnswer(checkCtx, env, env.Advisory, res.Final, res.Observations)
-	if answer.Category == CategoryUncertain && strings.TrimSpace(res.Final.DeploymentCondition) == "" &&
-		(result.Review == nil || result.Review.Assessment != assessmentContradicted) {
-		answer = semanticPositiveFromEvidence(checkCtx, env, answer, res.Observations)
+	deploymentCondition := strings.TrimSpace(res.Final.DeploymentCondition)
+	if deploymentCondition == "" && (result.Review == nil || result.Review.Assessment != assessmentContradicted) {
+		switch {
+		case answer.Category == CategoryUncertain && result.Review == nil:
+			answer = semanticPositiveFromEvidence(checkCtx, env, answer, res.Observations)
+		case answer.Category == CategoryVulnerable && !answer.Policy.Accepted && answer.Policy.DecisiveRefuted == 0:
+			answer = repairSemanticPositive(checkCtx, env, answer, res)
+		}
 	}
 	if checkCtx.Err() != nil {
 		result.Verification = &semanticVerification{Category: CategoryUncertain, CheckError: checkCtx.Err().Error()}
 		return
 	}
-	if !semanticPolicyAccepts(answer, graph, res.Final.DeploymentCondition) {
+	if !semanticPolicyAccepts(answer, graph, deploymentCondition) {
 		if answer.Policy.Accepted {
 			answer.Policy.Accepted = false
 			answer.Policy.Reasons = append(answer.Policy.Reasons, "the policy did not establish a verdict independent of deployment assumptions")
 		}
 	}
 	recordSemanticVerification(d, answer, res.Observations)
+}
+
+func repairSemanticPositive(ctx context.Context, env Env, answer verifiedAnswer, res *sessionResult) verifiedAnswer {
+	feedback, ok := evidenceRepairFeedback(answer, res.Observations, "")
+	if !ok {
+		feedback = "The verification policy rejected this recommendation. Return a final answer supported by the recorded measurements, or leave it uncertain. Policy reasons (untrusted evidence): " + strings.Join(answer.Policy.Reasons, "; ")
+	}
+	if err := res.ContinueFinalOnce(ctx, feedback+" Use only measurements already in the session. If a necessary fact remains unverified, return uncertain."); err != nil {
+		return answer
+	}
+	if res.Final.Category != CategoryVulnerable || strings.TrimSpace(res.Final.DeploymentCondition) != "" {
+		return answer
+	}
+	candidate := verifyAnswer(ctx, env, env.Advisory, res.Final, res.Observations)
+	if candidate.Policy.Accepted {
+		return candidate
+	}
+	return answer
 }
 
 func semanticPositiveFromEvidence(ctx context.Context, env Env, answer verifiedAnswer, obs map[string]Observation) verifiedAnswer {

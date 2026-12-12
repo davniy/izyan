@@ -27,10 +27,11 @@ type benchTaskJSON struct {
 	GroundTruth         string `json:"ground_truth"`
 	GroundTruthCategory string `json:"ground_truth_category"`
 	Metadata            struct {
-		Language     string `json:"language"`
-		PRURL        string `json:"pr_url"`
-		GoVersion    string `json:"go_version"`
-		Distribution string `json:"distribution"`
+		Language      string          `json:"language"`
+		PRURL         string          `json:"pr_url"`
+		GoVersion     string          `json:"go_version"`
+		Distribution  string          `json:"distribution"`
+		BuildProfiles json.RawMessage `json:"build_profiles"`
 	} `json:"metadata"`
 }
 
@@ -112,6 +113,22 @@ func LoadBenchCases(tasksPath, reposDir string) ([]BenchCase, error) {
 		if len(ParseAdvisoryIdentifiers(cveID)) == 0 {
 			return nil, fmt.Errorf("bench tasks %s:%d: cve_id is empty", tasksPath, line)
 		}
+		var profiles []BuildProfile
+		if rec.Metadata.BuildProfiles != nil {
+			decoder := json.NewDecoder(bytes.NewReader(rec.Metadata.BuildProfiles))
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&profiles); err != nil {
+				return nil, fmt.Errorf("bench case %s build profiles: %w", taskID, err)
+			}
+			if len(profiles) == 0 || rec.Metadata.Distribution != "" {
+				return nil, fmt.Errorf("bench case %s requires a non-empty source build matrix without a distribution", taskID)
+			}
+			for i := range profiles {
+				profiles[i].Target = strings.TrimSpace(profiles[i].Target)
+				profiles[i].Tags = strings.TrimSpace(profiles[i].Tags)
+				profiles[i].ModuleDir = strings.TrimSpace(profiles[i].ModuleDir)
+			}
+		}
 		cases = append(cases, BenchCase{
 			TaskID:              taskID,
 			RepoURL:             rec.RepoURL,
@@ -124,6 +141,7 @@ func LoadBenchCases(tasksPath, reposDir string) ([]BenchCase, error) {
 			GoVersion:           strings.TrimSpace(rec.Metadata.GoVersion),
 			Distribution:        strings.TrimSpace(rec.Metadata.Distribution),
 			RepoPath:            filepath.Join(reposDir, owner, repo, rec.CommitSHA),
+			BuildProfiles:       profiles,
 		})
 	}
 	if err := sc.Err(); err != nil {
@@ -199,29 +217,30 @@ func ScoreBench(cases []BenchCase, decisions map[string]*Decision) BenchSummary 
 		}
 
 		d := decisions[c.TaskID]
-		failed := d == nil || d.Error != "" || d.Verdict == ""
+		result := projectBenchResult(c, d)
+		verdict := result.Verdict
 		switch {
-		case failed:
+		case result.Error != "":
 			sum.Failed++
-		case d.Verdict == VerdictUnknown:
+		case verdict == VerdictUnknown:
 			sum.Abstain++
 		default:
 			sum.Decided++
 			switch {
-			case exploitable && d.Verdict == VerdictExploitable:
+			case exploitable && verdict == VerdictExploitable:
 				sum.Correct++
 				exploitableCorrect++
-			case !exploitable && d.Verdict == VerdictNotAffected:
+			case !exploitable && verdict == VerdictNotAffected:
 				sum.Correct++
 				safeCorrect++
-			case exploitable && d.Verdict == VerdictNotAffected:
+			case exploitable && verdict == VerdictNotAffected:
 				sum.FalseSafe++
-			case !exploitable && d.Verdict == VerdictExploitable:
+			case !exploitable && verdict == VerdictExploitable:
 				sum.FalsePositive++
 			}
 		}
 
-		if d != nil && c.GroundTruthCategory != "" && d.Category == Category(c.GroundTruthCategory) {
+		if c.GroundTruthCategory != "" && result.Category == Category(c.GroundTruthCategory) {
 			sum.CategoryCorrect++
 		}
 	}
@@ -240,12 +259,70 @@ func ScoreBench(cases []BenchCase, decisions map[string]*Decision) BenchSummary 
 	return sum
 }
 
+// Keep metrics and both reports on the same scope. The original decision
+// retains any proposal that was rejected for this benchmark task.
+func projectBenchResult(c BenchCase, d *Decision) benchCaseRow {
+	row := benchCaseRow{TaskID: c.TaskID, GroundTruth: c.GroundTruth, Verdict: VerdictUnknown}
+	switch {
+	case d == nil:
+		row.Error = "no decision"
+	case d.Error != "":
+		row.Error = d.Error
+	case d.Verdict != VerdictUnknown && d.Verdict != VerdictExploitable && d.Verdict != VerdictNotAffected:
+		row.Error = "missing or invalid verdict"
+	default:
+		row.Verdict = benchmarkVerdict(c, d)
+		row.Accepted = row.Verdict != VerdictUnknown && d.Policy.Accepted
+		if row.Verdict != VerdictUnknown || (d.Case.BuildScope == nil && c.BuildProfiles == nil && d.SnapshotVerdict == "") {
+			row.Category = d.Category
+		}
+	}
+	return row
+}
+
+func benchmarkVerdict(c BenchCase, d *Decision) Verdict {
+	if d == nil || d.Case.BuildScope != nil {
+		return VerdictUnknown
+	}
+	if c.BuildProfiles == nil && d.SnapshotVerdict == "" {
+		return d.Verdict
+	}
+	if d.Error != "" || d.SnapshotVerdict != VerdictNotAffected || !d.Policy.Accepted ||
+		d.Case.Commit != c.CommitSHA || (d.Category != CategoryCodeNotReachable && d.Category != CategoryCodeNotPresent) ||
+		!slices.Equal(ParseAdvisoryIdentifiers(c.CVE), d.Case.Identifiers) ||
+		len(c.BuildProfiles) == 0 || len(c.BuildProfiles) != len(d.BuildProfiles) {
+		return VerdictUnknown
+	}
+	for i, profile := range c.BuildProfiles {
+		measured := d.BuildProfiles[i]
+		if measured.BuildProfile != profile || measured.Error != "" || measured.Verdict != VerdictNotAffected || !measured.Policy.Accepted || measured.Scope == nil {
+			return VerdictUnknown
+		}
+		if d.Category == CategoryCodeNotPresent && (measured.Category != CategoryCodeNotPresent || measured.Policy.Closed != "fixed_code") {
+			return VerdictUnknown
+		}
+		scope := measured.Scope
+		if scope.SnapshotSHA256 == "" || scope.GoVersion == "" || scope.CGOEnabled || scope.Target != profile.Target || scope.ModuleDir != profile.ModuleDir ||
+			scope.GOOS != profile.GOOS || scope.GOARCH != profile.GOARCH || scope.GOARM != profile.GOARM || scope.Tags != profile.Tags ||
+			scope.SnapshotSHA256 != d.BuildProfiles[0].Scope.SnapshotSHA256 || scope.GoVersion != d.BuildProfiles[0].Scope.GoVersion {
+			return VerdictUnknown
+		}
+		if c.GoVersion != "" && strings.TrimPrefix(scope.GoVersion, "go") != strings.TrimPrefix(c.GoVersion, "go") {
+			return VerdictUnknown
+		}
+	}
+	return d.SnapshotVerdict
+}
+
 // RunBench runs the selected VEX-Bench tasks through the runner and writes
 // metrics.json, metrics.md and cases.jsonl under cfg.OutDir. A case whose
 // complete report (decision.json, decision.md, vex.json) still matches the
 // task's schema, CVE and commit with no error is reused, so an interrupted run
 // resumes without calling the model again; stale reports are rerun.
 func RunBench(ctx context.Context, cfg BenchConfig) (BenchSummary, error) {
+	if cfg.Govulncheck.Target != "" || cfg.Govulncheck.BuildProfiles != nil {
+		return BenchSummary{}, fmt.Errorf("scoped build decisions require benchmark labels for the same build targets")
+	}
 	start := time.Now()
 
 	cases, err := LoadBenchCases(cfg.TasksPath, cfg.ReposDir)
@@ -316,6 +393,15 @@ func RunBench(ctx context.Context, cfg BenchConfig) (BenchSummary, error) {
 	summary := ScoreBench(selected, results)
 	if cfg.SemanticReviewer != nil {
 		summary.Evaluation = "semantic_recommendation"
+	}
+	for _, c := range selected {
+		if c.BuildProfiles != nil {
+			summary.Evaluation = "declared_snapshot_matrix"
+			if cfg.SemanticReviewer != nil {
+				summary.Evaluation = "declared_snapshot_matrix_and_semantic_recommendation"
+			}
+			break
+		}
 	}
 	summary.ElapsedMS = time.Since(start).Milliseconds()
 	if err := writeBenchOutputs(cfg.OutDir, selected, results, summary); err != nil {
@@ -419,6 +505,10 @@ func runBenchCase(ctx context.Context, runner func(context.Context, Config) (*De
 
 		SemanticReviewer: cfg.SemanticReviewer,
 	}
+	if c.BuildProfiles != nil {
+		runCfg.Govulncheck.BuildProfiles = c.BuildProfiles
+		runCfg.Govulncheck.Tags = ""
+	}
 
 	d, err := runner(runCtx, runCfg)
 	if err != nil {
@@ -481,6 +571,9 @@ var benchArtifacts = []string{decisionJSONName, decisionMDName, vexJSONName}
 // error. The mode must match. Semantic reports also need matching model names
 // and the current review protocol.
 func resumableBenchDecision(dir string, c BenchCase, cfg BenchConfig) *Decision {
+	if c.BuildProfiles != nil {
+		return nil
+	}
 	for _, name := range benchArtifacts {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			return nil
@@ -494,7 +587,7 @@ func resumableBenchDecision(dir string, c BenchCase, cfg BenchConfig) *Decision 
 	if err := json.Unmarshal(b, &d); err != nil {
 		return nil
 	}
-	if d.SchemaVersion != SchemaVersion {
+	if d.SchemaVersion != SchemaVersion || d.Case.BuildScope != nil || d.SnapshotVerdict != "" {
 		return nil
 	}
 	// The request is an ordered identifier list. A report written before
@@ -576,11 +669,9 @@ func writeBenchOutputs(outDir string, cases []BenchCase, results map[string]*Dec
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	for _, c := range cases {
-		row := benchCaseRow{TaskID: c.TaskID, GroundTruth: c.GroundTruth, Evaluation: summary.Evaluation}
+		row := projectBenchResult(c, results[c.TaskID])
+		row.Evaluation = summary.Evaluation
 		if d := results[c.TaskID]; d != nil {
-			row.Verdict = d.Verdict
-			row.Category = d.Category
-			row.Accepted = d.Policy.Accepted
 			row.Basis = d.Policy.Basis
 			if d.Semantic != nil && d.Semantic.Configuration != nil {
 				row.ConfigurationScope = d.Semantic.Configuration.Scope
@@ -599,9 +690,6 @@ func writeBenchOutputs(outDir string, cases []BenchCase, results map[string]*Dec
 			}
 			row.ElapsedMS = d.ElapsedMS
 			row.ToolCalls = d.Usage.ToolCalls
-			row.Error = d.Error
-		} else {
-			row.Error = "no decision"
 		}
 		if err := enc.Encode(row); err != nil {
 			return fmt.Errorf("encode cases.jsonl: %w", err)
@@ -616,8 +704,11 @@ func writeBenchOutputs(outDir string, cases []BenchCase, results map[string]*Dec
 func renderBenchMetrics(cases []BenchCase, results map[string]*Decision, s BenchSummary) string {
 	var b strings.Builder
 	b.WriteString("# VEX-Bench results\n\n")
-	if s.Evaluation == "semantic_recommendation" {
+	if strings.Contains(s.Evaluation, "semantic_recommendation") {
 		b.WriteString("Experimental scores of analyst recommendations. Accepted means the reviewer found the cited evidence sufficient.\n\n")
+	}
+	if strings.Contains(s.Evaluation, "declared_snapshot_matrix") {
+		b.WriteString("Tasks with build profiles use the verdict for their declared source snapshot matrix.\n\n")
 	}
 	b.WriteString("| Metric | Value |\n|---|---|\n")
 	row := func(k, v string) {
@@ -644,28 +735,18 @@ func renderBenchMetrics(cases []BenchCase, results map[string]*Decision, s Bench
 	b.WriteString("| Task | GT | Verdict | Category | Accepted | Elapsed ms | Tool calls | Error |\n")
 	b.WriteString("|---|---|---|---|---|---|---|---|\n")
 	for _, c := range cases {
-		var (
-			verdict   string
-			category  Category
-			accepted  bool
-			elapsedMS int64
-			toolCalls int
-			errText   string
-		)
+		row := projectBenchResult(c, results[c.TaskID])
+		verdict := string(row.Verdict)
 		if d := results[c.TaskID]; d != nil {
-			verdict = string(d.Verdict)
 			if d.Semantic != nil && d.Semantic.Configuration != nil {
 				verdict += " for " + d.Semantic.Configuration.scopeLabel()
 			}
-			category = d.Category
-			accepted = d.Policy.Accepted
-			elapsedMS = d.ElapsedMS
-			toolCalls = d.Usage.ToolCalls
-			errText = d.Error
+			row.ElapsedMS = d.ElapsedMS
+			row.ToolCalls = d.Usage.ToolCalls
 		}
 		fmt.Fprintf(&b, "| %s | %s | %s | %s | %t | %d | %d | %s |\n",
 			benchCell(c.TaskID), benchCell(c.GroundTruth), benchCell(verdict),
-			benchCell(string(category)), accepted, elapsedMS, toolCalls, benchCell(errText))
+			benchCell(string(row.Category)), row.Accepted, row.ElapsedMS, row.ToolCalls, benchCell(row.Error))
 	}
 	return b.String()
 }

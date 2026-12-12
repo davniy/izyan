@@ -25,6 +25,7 @@ const (
 	// metadata share one source name because both are supplied outside the
 	// snapshot.
 	goVersionSourceBinary   = "binary"
+	goVersionSourceBuild    = "build"
 	goVersionSourceTicket   = "ticket"
 	goVersionSourceMetadata = "metadata"
 	goVersionSourceGoMod    = "go.mod"
@@ -66,6 +67,7 @@ type toolchainFact struct {
 	// The release is exact like a ticket fact, but the status names the
 	// measurement instead of the declaration.
 	binary bool
+	build  bool
 	// ticketRejected marks a stated release below the enforced language
 	// minimum: the limitation names the inconsistency and the directives stay
 	// the only version evidence.
@@ -87,10 +89,7 @@ func measureToolchain(repo, ticket string) toolchainFact {
 // release and its source. The binary source makes the fact report the
 // distribution measurement instead of a declared ticket release.
 func measureToolchainSource(repo, release, source string) toolchainFact {
-	fact := newToolchainFact("", "", release)
-	if source == goVersionSourceBinary {
-		fact = newBinaryToolchainFact("", release)
-	}
+	fact := toolchainFactFromGraph(nil, release, source)
 	repo = strings.TrimSpace(repo)
 	if repo == "" {
 		return fact
@@ -107,10 +106,7 @@ func measureToolchainSource(repo, release, source string) toolchainFact {
 	if err != nil {
 		return fact
 	}
-	if source == goVersionSourceBinary {
-		return newBinaryToolchainFact(graph.GoVersion, release)
-	}
-	return newToolchainFact(graph.GoVersion, graph.Toolchain, release)
+	return toolchainFactFromGraph(graph, release, source)
 }
 
 // toolchainFactFromGraph builds the same fact from a module graph loaded for
@@ -125,7 +121,9 @@ func toolchainFactFromGraph(graph *ModuleGraph, release, source string) toolchai
 	if source == goVersionSourceBinary {
 		return newBinaryToolchainFact(minimum, release)
 	}
-	return newToolchainFact(minimum, directive, release)
+	fact := newToolchainFact(minimum, directive, release)
+	fact.build = source == goVersionSourceBuild && fact.ticket != ""
+	return fact
 }
 
 // envToolchainFact is the fact every runtime measurement of the snapshot
@@ -236,6 +234,9 @@ func toolchainFactText(fact toolchainFact) string {
 	switch {
 	case fact.binary:
 		fmt.Fprintf(&b, "toolchain minimum=%s toolchain=binary go=%s status=%s toolchain_status=%s",
+			fact.minimum, fact.ticket, fact.status, fact.toolchainStatus)
+	case fact.build:
+		fmt.Fprintf(&b, "toolchain minimum=%s toolchain=build go=%s status=%s toolchain_status=%s",
 			fact.minimum, fact.ticket, fact.status, fact.toolchainStatus)
 	case fact.ticket != "":
 		fmt.Fprintf(&b, "toolchain minimum=%s toolchain=ticket go=%s status=%s toolchain_status=%s",
@@ -598,6 +599,8 @@ func stdlibVersionNote(fact toolchainFact, status VersionStatus) string {
 	switch {
 	case fact.binary:
 		source = "toolchain=binary go=" + fact.ticket
+	case fact.build:
+		source = "toolchain=build go=" + fact.ticket
 	case fact.ticket != "":
 		source = "toolchain=ticket go=" + fact.ticket
 	}

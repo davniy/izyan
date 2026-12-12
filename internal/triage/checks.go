@@ -2373,6 +2373,8 @@ func checkStdlibTicketModuleVersion(env Env, c *Claim, want string, fact toolcha
 	source := "ticket states the release"
 	if fact.binary {
 		source = "distribution binary states the release"
+	} else if fact.build {
+		source = "measured build uses the release"
 	}
 	wantStatus := VersionStatus(strings.ToLower(want))
 	if wantStatus != VersionAffected && wantStatus != VersionNotAffected {
@@ -2408,9 +2410,12 @@ func checkStdlibTicketModuleVersion(env Env, c *Claim, want string, fact toolcha
 	c.entryOwners = append(c.entryOwners[:0], selected...)
 	reason := fmt.Sprintf("stdlib: %s", note)
 	if measured == VersionNotAffected {
-		if fact.binary {
+		switch {
+		case fact.binary:
 			reason += "; the release is the one the distribution binary states"
-		} else {
+		case fact.build:
+			reason += "; the release is the one measured in this build"
+		default:
 			reason += "; the release is the one the ticket states"
 		}
 	}

@@ -56,11 +56,12 @@ func (m Module) EffectiveDir() string {
 
 // Package mirrors `go list -json` subset.
 type Package struct {
-	ImportPath string `json:"ImportPath"`
-	Name       string `json:"Name"`
-	Standard   bool   `json:"Standard"`
-	DepOnly    bool   `json:"DepOnly"`
-	Dir        string `json:"Dir"`
+	ImportPath string   `json:"ImportPath"`
+	Name       string   `json:"Name"`
+	Standard   bool     `json:"Standard"`
+	DepOnly    bool     `json:"DepOnly"`
+	Dir        string   `json:"Dir"`
+	GoFiles    []string `json:"GoFiles"`
 	// IgnoredGoFiles are source files excluded by the current build
 	// constraints — they can import the affected package under another
 	// tag set, so package absence is a claim about this configuration only.
@@ -84,9 +85,10 @@ type GoTool interface {
 // target toolchain, not whatever happens to be in PATH. Version tags
 // audit records with the resolved toolchain version.
 type ExecGoTool struct {
-	Bin     string
-	Env     []string
-	Version string
+	Bin       string
+	Env       []string
+	Version   string
+	SkipTests bool
 }
 
 func (t ExecGoTool) bin() string {
@@ -121,7 +123,11 @@ func (t ExecGoTool) ListModules(ctx context.Context, dir string, _ domain.Produc
 }
 
 func (t ExecGoTool) ListPackages(ctx context.Context, dir string, build domain.ProductSnapshot) ([]byte, error) {
-	args := []string{"list", "-deps", "-test", "-json"}
+	args := []string{"list", "-deps"}
+	if !t.SkipTests {
+		args = append(args, "-test")
+	}
+	args = append(args, "-json")
 	if len(build.BuildTags) > 0 {
 		args = append(args, "-tags", strings.Join(build.BuildTags, ","))
 	}

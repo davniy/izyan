@@ -892,3 +892,36 @@ func readBenchRows(t *testing.T, path string) []benchCaseRow {
 	}
 	return rows
 }
+
+func TestBenchProjectionRejectsInvalidOrOutOfScopeResults(t *testing.T) {
+	c := BenchCase{TaskID: "case", GroundTruth: "not_exploitable", GroundTruthCategory: "code_not_present"}
+	d := &Decision{Verdict: VerdictNotAffected, Category: CategoryCodeNotPresent, Policy: PolicyResult{Accepted: true}}
+	d.Case.BuildScope = &BuildScope{}
+	cases := []BenchCase{c}
+	results := map[string]*Decision{c.TaskID: d}
+	sum := ScoreBench(cases, results)
+	if sum.Abstain != 1 || sum.CategoryCorrect != 0 {
+		t.Fatal(sum)
+	}
+	dir := t.TempDir()
+	if err := writeBenchOutputs(dir, cases, results, sum); err != nil {
+		t.Fatal(err)
+	}
+	row := readBenchRows(t, filepath.Join(dir, "cases.jsonl"))[0]
+	if row.Accepted || row.Verdict != VerdictUnknown || row.Category != "" {
+		t.Fatal(row)
+	}
+	if !strings.Contains(renderBenchMetrics(cases, results, sum), "| UNKNOWN |  | false |") {
+		t.Fatal("Markdown accepted out-of-scope decision")
+	}
+	d.Case.BuildScope = nil
+	d.Verdict = "invalid"
+	if got := ScoreBench(cases, results); got.Failed != 1 || got.Decided != 0 || got.CategoryCorrect != 0 {
+		t.Fatal(got)
+	}
+	d.Verdict = VerdictNotAffected
+	d.Error = "interrupted"
+	if got := ScoreBench(cases, results); got.Failed != 1 || got.CategoryCorrect != 0 {
+		t.Fatal(got)
+	}
+}

@@ -54,10 +54,11 @@ var (
 
 // Env is the snapshot and advisory context of one measurement.
 type Env struct {
-	Repo     string
-	CacheDir string
-	Sources  *ModuleSources
-	Advisory *Advisory
+	Repo         string
+	snapshotRoot string
+	CacheDir     string
+	Sources      *ModuleSources
+	Advisory     *Advisory
 	// GoVersion is the exact release the ticket states, the caller supplies,
 	// or the distribution's Go binary measures (bare 1.N.P), the measured
 	// product release for stdlib version facts. Empty when no single release
@@ -76,7 +77,10 @@ type Env struct {
 	Govulncheck GovulncheckConfig
 	// GovulncheckScan is the scan measured before the session. The two
 	// govulncheck checks read it; observations re-execute through the cache.
-	GovulncheckScan *GovulncheckScan
+	GovulncheckScan    *GovulncheckScan
+	buildAdvisoryAlias *buildAdvisoryAlias
+	buildPackagePaths  []string
+	buildStdlibPaths   []string
 	// Graph is the module graph loaded once before the session. The policy
 	// reads vendoring and module ownership from it; it is never reconstructed
 	// per policy call.
@@ -189,6 +193,8 @@ func executeGovulncheck(env Env) (string, error) {
 // cache, so a reference that disappears from the network still verifies.
 func ReplayObservation(ctx context.Context, env Env, o Observation) (string, error) {
 	switch o.Kind {
+	case kindPackageGraph:
+		return replayPackageGraph(ctx, env, o.Args)
 	case KindRead, KindSearch, KindSymbols, KindModules, KindFixCheck, KindReleaseCheck, KindGenerated, KindToolchain, KindGovulncheck, KindFetch:
 		focus := o.Focus
 		if focus == nil {

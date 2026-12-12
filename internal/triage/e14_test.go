@@ -2,6 +2,7 @@ package triage
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -309,6 +310,43 @@ func TestCompletionPassCompletesVulnerable(t *testing.T) {
 	}
 	if answer.Policy.ModelCategory != CategoryVulnerable {
 		t.Fatalf("model category = %q, want vulnerable", answer.Policy.ModelCategory)
+	}
+}
+
+func TestCompletionPassMeasuresDependencyCallSite(t *testing.T) {
+	for _, test := range []struct {
+		name, dependencyBody string
+		accepted             bool
+	}{
+		{"verified call site", "ServeAgent()", true},
+		{"declaration only", "", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repo := e14VendoredRepo(t)
+			writeLeanTriageFile(t, repo, "main.go", "package main\nimport \"example.com/vulnlib/agent\"\nfunc main(){ agent.Start() }\n")
+			writeLeanTriageFile(t, repo, "vendor/example.com/vulnlib/agent/agent.go", "package agent\nfunc ServeAgent() {}\nfunc Start() {\n"+test.dependencyBody+"\n}\n")
+			env, adv := e14VendoredEnvFor(t, repo)
+			env.Sources.Dirs = map[string]string{"example.com/vulnlib": filepath.Join(repo, "vendor", "example.com", "vulnlib")}
+			env.Sources.Versions = map[string]string{"example.com/vulnlib": "v1.1.0"}
+			ctx := context.Background()
+			args := map[string]any{"subject": "example.com/vulnlib/agent", "scope": string(ScopeFirstParty)}
+			result, hash, err := ExecuteObservation(ctx, env, KindSearch, args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			observations := map[string]Observation{"obs-1": {ID: "obs-1", Kind: KindSearch, Args: args, Result: result, Hash: hash}}
+			claims := VerifyClaims(ctx, env, []Claim{{ID: "o1", Role: RoleDecisive, Check: CheckOccurrence,
+				Subject: "example.com/vulnlib/agent", Scope: ScopeFirstParty, Observations: []string{"obs-1"}}}, observations)
+			claims = append(claims, Claim{ID: "g1", Role: RoleDecisive, Status: StatusVerified, Check: CheckGovulncheckReachable, Subject: adv.ID, Entry: 0})
+			answer := e14Answer(CategoryVulnerable, env, adv, claims)
+			if answer.Policy.Accepted {
+				t.Fatal("accepted the proposal before measuring the source call site")
+			}
+			applyCompletionPass(ctx, env, adv, observations, &answer)
+			if answer.Policy.Accepted != test.accepted {
+				t.Fatalf("accepted = %v, want %v: %+v", answer.Policy.Accepted, test.accepted, answer.Policy)
+			}
+		})
 	}
 }
 

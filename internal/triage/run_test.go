@@ -1257,6 +1257,44 @@ func TestEvidenceRepairFeedbackCarriesObligationsAndGeneratorLimit(t *testing.T)
 	})
 }
 
+func TestRunFallbackAfterPrimaryError(t *testing.T) {
+	repo := leanTriageFixtureRepo(t)
+	_, client := leanAdvisoryServer(t)
+	const primaryFailure = "primary response unavailable"
+	for _, tc := range []struct {
+		name    string
+		replies []Reply
+		want    Verdict
+	}{
+		{"verified", fallbackVulnerableReplies(), VerdictExploitable},
+		{"unresolved", []Reply{{Content: fallbackUncertainFinal}, {Content: fallbackUncertainFinal}}, VerdictUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := Run(context.Background(), Config{
+				Case:        Case{CVE: "CVE-2024-0001", RepoPath: repo, OutDir: t.TempDir()},
+				Completer:   &scriptedTriageCompleter{errs: []error{fmt.Errorf("%s", primaryFailure)}},
+				HTTP:        client,
+				CacheDir:    t.TempDir(),
+				Fallbacks:   []FallbackSpec{{Model: "second", Completer: &scriptedTriageCompleter{replies: tc.replies}}},
+				Govulncheck: GovulncheckConfig{Mode: GovulncheckModeOff},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.Verdict != tc.want || len(d.Fallbacks) != 1 {
+				t.Fatalf("verdict = %s, fallbacks = %d, want %s and one fallback", d.Verdict, len(d.Fallbacks), tc.want)
+			}
+			if tc.want == VerdictUnknown {
+				if !strings.Contains(d.Error, primaryFailure) {
+					t.Fatalf("decision error = %q, want primary failure", d.Error)
+				}
+			} else if d.Error != "" || !strings.Contains(d.Warning, primaryFailure) || !d.Policy.Accepted {
+				t.Fatalf("error = %q, warning = %q, accepted = %t", d.Error, d.Warning, d.Policy.Accepted)
+			}
+		})
+	}
+}
+
 func TestRunFallbackDecides(t *testing.T) {
 	repo := leanTriageFixtureRepo(t)
 	_, client := leanAdvisoryServer(t)

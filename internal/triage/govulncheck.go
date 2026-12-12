@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -162,6 +163,7 @@ type GovulncheckFinding struct {
 type GovulncheckOSV struct {
 	Aliases      []string `json:"aliases,omitempty"`
 	PackageLevel bool     `json:"package_level,omitempty"`
+	record       *govulncheckOSVJSON
 }
 
 // GovulncheckScan is the parsed result of one govulncheck run. The raw stream
@@ -175,6 +177,8 @@ type GovulncheckScan struct {
 	DBModified  string
 	GoVersion   string
 	ToolVersion string
+	ScanLevel   string
+	ScanMode    string
 	Patterns    string
 	Roots       []string
 	FailedRoots []string
@@ -257,6 +261,10 @@ func RunGovulncheck(ctx context.Context, env Env, cfg GovulncheckConfig, purpose
 		return nil
 	}
 	scan := &GovulncheckScan{Status: govulncheckStatusFailed}
+	if cfg.Target != "" && cfg.buildScope == nil {
+		scan.Reason = "build scan target needs a verified snapshot scope"
+		return scan
+	}
 	repo := strings.TrimSpace(env.Repo)
 	if repo == "" {
 		scan.Reason = "repository path is empty"
@@ -285,6 +293,20 @@ func RunGovulncheck(ctx context.Context, env Env, cfg GovulncheckConfig, purpose
 	// key and never turns a cache miss into a scan failure.
 	modified := govulncheckDBModified(ctx, cfg.DB)
 	key := govulncheckCacheKey(absRepo, cfg.Tags, cfg.DB, goVersion, toolVersion, modified)
+	if scope := cfg.buildScope; scope != nil {
+		if purpose != GovulncheckDeciding {
+			scan.Reason = "build scan requires a deciding measurement"
+			return scan
+		}
+		if goVersion == "" || toolVersion == "" {
+			scan.Reason = "build scan could not identify govulncheck and Go versions"
+			return scan
+		}
+		key = obsHashText(strings.Join([]string{key, scope.Target, scope.GOOS, scope.GOARCH, scope.SnapshotSHA256}, "\x00"))
+		if scope.GOARM != "" {
+			key = obsHashText(key + "\x00" + scope.GOARM)
+		}
+	}
 	// A best-effort caller joining an existing flight bounds only its own wait:
 	// the owner keeps its measurement, and this caller returns a local
 	// did-not-start timeout without taking a slot or touching the disk.
@@ -355,7 +377,7 @@ func measureGovulncheck(ctx context.Context, env Env, cfg GovulncheckConfig, pur
 	}
 	// The scan must leave the model its share of the case deadline: a scan
 	// that eats the whole budget leaves an accepted lexical answer unpublished.
-	if deadline, ok := ctx.Deadline(); ok {
+	if deadline, ok := ctx.Deadline(); ok && cfg.Target == "" {
 		share := time.Until(deadline) / govulncheckDeadlineShare
 		if share < timeout {
 			timeout = share
@@ -370,6 +392,9 @@ func measureGovulncheck(ctx context.Context, env Env, cfg GovulncheckConfig, pur
 	runEnv := govulncheckRunEnv(env, cfg, repo)
 
 	patterns := []string{"./..."}
+	if cfg.Target != "" {
+		patterns = []string{cfg.Target}
+	}
 	stdout, stderr, started, execErr := govulncheckExec(runCtx, bin, cfg, repo, patterns, runEnv)
 	if execErr != nil && !started {
 		// The scanner never began: a slot wait or a start failure is not a
@@ -399,6 +424,11 @@ func measureGovulncheck(ctx context.Context, env Env, cfg GovulncheckConfig, pur
 	var failedRoots []string
 	if execErr != nil {
 		fullReason := govulncheckFailureReason(stderr, execErr)
+		if cfg.Target != "" {
+			scan.Reason = fullReason
+			recordGovulncheckFailure(failedPath, scan, purpose, log)
+			return scan
+		}
 		roots := govulncheckEnumeratedRoots(ctx, repo)
 		if ctx.Err() != nil {
 			scan.Status = govulncheckStatusTimeout
@@ -465,6 +495,12 @@ func measureGovulncheck(ctx context.Context, env Env, cfg GovulncheckConfig, pur
 		stdout = merged
 		patterns = succeeded
 		failedRoots = failed
+	}
+	if scope := cfg.buildScope; scope != nil {
+		if err := scope.verifySnapshot(ctx, repo); err != nil {
+			scan.Reason = err.Error()
+			return scan
+		}
 	}
 	return publishGovulncheckResult(env, key, repo, stdout, patterns, failedRoots, toolVersion, goVersion, log)
 }
@@ -932,7 +968,21 @@ func govulncheckRunEnv(env Env, cfg GovulncheckConfig, repo string) []string {
 	if abs, err := filepath.Abs(gocache); err == nil {
 		gocache = abs
 	}
-	return govulncheckEnv(os.Environ(), repo, gocache, GovulncheckMemLimit(cfg))
+	runEnv := govulncheckEnv(os.Environ(), repo, gocache, GovulncheckMemLimit(cfg))
+	if scope := cfg.buildScope; scope != nil {
+		runEnv = setEnvValue(runEnv, "GOOS", scope.GOOS)
+		runEnv = setEnvValue(runEnv, "GOARCH", scope.GOARCH)
+		runEnv = setEnvValue(runEnv, "GOENV", "off")
+		runEnv = setEnvValue(runEnv, "GOWORK", "off")
+		for _, key := range []string{"GOAMD64", "GOARM", "GOARM64", "GO386", "GOMIPS", "GOMIPS64", "GOPPC64", "GORISCV64", "GOEXPERIMENT", "GOCACHEPROG", "LLM_API_KEY"} {
+			runEnv = setEnvValue(runEnv, key, "")
+		}
+		runEnv = setEnvValue(runEnv, "GOARM", scope.GOARM)
+		if !govulncheckVendored(repo) {
+			runEnv = setEnvValue(runEnv, "GOFLAGS", "-mod=readonly -buildvcs=false")
+		}
+	}
+	return runEnv
 }
 
 // govulncheckEnv is the build environment of one scan: a private GOCACHE (the
@@ -1230,6 +1280,8 @@ type govulncheckConfigJSON struct {
 	GoVersion      string `json:"go_version"`
 	DB             string `json:"db"`
 	DBLastModified string `json:"db_last_modified"`
+	ScanLevel      string `json:"scan_level"`
+	ScanMode       string `json:"scan_mode"`
 }
 
 type govulncheckSBOMJSON struct {
@@ -1242,14 +1294,12 @@ type govulncheckSBOMJSON struct {
 }
 
 type govulncheckOSVJSON struct {
-	ID      string   `json:"id"`
-	Aliases []string `json:"aliases"`
-	// Affected carries only what the renderer needs to tell a symbol-specific
-	// record from one that names no symbol. govulncheck emits the full OSV
-	// object; decoding the rest would duplicate the database.
-	Affected []struct {
-		EcosystemSpecific osvEcosystemSpecific `json:"ecosystem_specific"`
-	} `json:"affected"`
+	ID         string            `json:"id"`
+	Aliases    []string          `json:"aliases"`
+	Summary    string            `json:"summary"`
+	Withdrawn  string            `json:"withdrawn"`
+	Affected   []json.RawMessage `json:"affected"`
+	References []osvReference    `json:"references"`
 }
 
 type govulncheckFindingJSON struct {
@@ -1306,6 +1356,8 @@ func parseGovulncheckStream(data []byte, repo string) *GovulncheckScan {
 			scan.DBModified = strings.TrimSpace(line.Config.DBLastModified)
 			scan.ToolVersion = strings.TrimSpace(line.Config.ScannerVersion)
 			scan.GoVersion = strings.TrimSpace(line.Config.GoVersion)
+			scan.ScanLevel = strings.TrimSpace(line.Config.ScanLevel)
+			scan.ScanMode = strings.TrimSpace(line.Config.ScanMode)
 		case line.SBOM != nil:
 			if v := strings.TrimSpace(line.SBOM.GoVersion); v != "" && scan.GoVersion == "" {
 				scan.GoVersion = v
@@ -1330,7 +1382,16 @@ func parseGovulncheckStream(data []byte, repo string) *GovulncheckScan {
 			// database entry that names no symbol makes govulncheck count
 			// every function of the module as vulnerable.
 			packageLevel := true
-			for _, affected := range line.OSV.Affected {
+			for _, raw := range line.OSV.Affected {
+				var affected struct {
+					EcosystemSpecific osvEcosystemSpecific `json:"ecosystem_specific"`
+				}
+				if err := json.Unmarshal(raw, &affected); err != nil {
+					scan.malformed = true
+					scan.Status = govulncheckStatusFailed
+					scan.Reason = errGovulncheckMalformed.Error()
+					return scan
+				}
 				for _, imp := range affected.EcosystemSpecific.Imports {
 					for _, symbol := range imp.Symbols {
 						if strings.TrimSpace(symbol) != "" {
@@ -1342,6 +1403,7 @@ func parseGovulncheckStream(data []byte, repo string) *GovulncheckScan {
 			scan.OSV[id] = GovulncheckOSV{
 				Aliases:      cleanGovulncheckAliases(line.OSV.Aliases),
 				PackageLevel: packageLevel,
+				record:       line.OSV,
 			}
 		case line.Finding != nil:
 			id := strings.TrimSpace(line.Finding.OSV)
@@ -1896,6 +1958,21 @@ func checkGovulncheckFinding(ctx context.Context, env Env, c *Claim) (VerifyStat
 			if govulncheckGeneratorOnly(ctx, env, env.Advisory) {
 				return StatusUnverified, govulncheckGeneratorReason
 			}
+			if a := env.buildAdvisoryAlias; a != nil && a.Package != "" && len(env.buildPackagePaths) > 0 &&
+				!slices.Contains(env.buildPackagePaths, a.Package) && !slices.ContainsFunc(AdvisoryOSVIDs(env.Advisory), func(id string) bool {
+				return len(govulncheckAdvisoryFindings(scan, id, true)) > 0
+			}) {
+				var covered []int
+				for entry, p := range advisoryEntries(env.Advisory) {
+					paths := entryCoveragePaths(p)
+					if len(paths) == 1 && paths[0] == a.Package {
+						covered = append(covered, entry)
+					}
+				}
+				if len(covered) > 0 && stampGraphEntries(env, c, covered) {
+					return StatusVerified, fmt.Sprintf("the build profile package inventory does not contain %s", a.Package)
+				}
+			}
 			if covered, module, pkg, ok := govulncheckAbsentEntries(env); ok {
 				if !stampGraphEntries(env, c, covered) {
 					return StatusUnverified, entryVerificationReason(env)
@@ -2056,21 +2133,27 @@ func entryCoveragePaths(p AffectedPackage) []string {
 }
 
 // entryCoveredByGovulncheckFinding reports whether one finding measured the
-// whole entry: its own record supplied the finding, and every path the entry
-// names lies inside the measured module or package. A package-level finding
+// whole entry. Every path the entry names lies inside the measured module or
+// package of the entry's own record or its verified alias. A package-level finding
 // covers an entry only when every listed path is that exact package; a
 // module-level finding must have measured every package and import path the
 // entry names, so an entry spanning a nested selected module is not cleared by
 // a finding for the parent alone.
 func entryCoveredByGovulncheckFinding(env Env, entry int, scanID, module, pkg string) bool {
-	if strings.TrimSpace(scanID) == "" ||
-		entryOwnGovulncheckRecord(env.Advisory, entry) != strings.TrimSpace(scanID) {
+	scanID = strings.TrimSpace(scanID)
+	owner := entryOwnGovulncheckRecord(env.Advisory, entry)
+	alias := env.buildAdvisoryAlias
+	if scanID == "" {
 		return false
 	}
 	p, ok := advisoryEntryAt(env.Advisory, entry)
 	if !ok || strings.TrimSpace(p.Package) == "" {
 		// An import-only entry has no package identity to compare with the
 		// scan; the inventory-only branch leaves it unresolved too.
+		return false
+	}
+	if owner != scanID && (alias == nil || alias.GoRecord != scanID ||
+		(alias.GitHubRecord != owner && !(alias.Folded && p.Source == "" && len(advisoryEntries(env.Advisory)) == 1))) {
 		return false
 	}
 	if pkg != "" {
@@ -2127,10 +2210,9 @@ func govulncheckScanOwner(scan *GovulncheckScan, path string) string {
 }
 
 // stampGovulncheckFinding records the measured coverage of one finding. A
-// finding covers an entry only when the finding's own record supplied that
-// entry and the finding measured every package/import path the entry names.
-// Aliases locate findings but never extend coverage; the covered entries are
-// listed explicitly and a claim with no owner is not blanket coverage.
+// finding covers an entry when its record supplied the entry or the build
+// scan verified equivalent coverage with the Go CNA. Every listed package
+// or import path must still be measured by the finding.
 func stampGovulncheckFinding(env Env, c *Claim, finding GovulncheckFinding, scanID string) bool {
 	module := govulncheckTraceModule(finding.Trace)
 	pkg := govulncheckTracePackage(finding.Trace)

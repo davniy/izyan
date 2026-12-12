@@ -98,6 +98,12 @@ func writeTranscriptFile(dir, name string, messages []Message) error {
 
 // actionFor renders the one-line human action for a decision.
 func actionFor(d *Decision) string {
+	if d.SnapshotVerdict == VerdictNotAffected {
+		return "Use the recommendation for the snapshot and the declared build profiles. Confirm the scope before applying it to a release."
+	}
+	if scope := d.Case.BuildScope; scope != nil && d.BuildVerdict == VerdictNotAffected {
+		return fmt.Sprintf("Use this result for %q on %s/%s. Verify other build targets separately.", scope.Target, scope.GOOS, scope.GOARCH)
+	}
 	if r := d.Semantic; r != nil {
 		switch r.RecommendationVerdict {
 		case VerdictExploitable:
@@ -148,7 +154,13 @@ func decisionMarkdown(d *Decision) string {
 	if category == "" {
 		category = CategoryUncertain
 	}
-	if d.Semantic == nil {
+	if d.SnapshotVerdict != "" {
+		fmt.Fprintf(&b, "# %s — snapshot recommendation %s (%s)\n\nVEX status is `under_investigation`.\n\n", cve, d.SnapshotVerdict, category)
+	} else if d.Arguments != nil {
+		fmt.Fprintf(&b, "# %s — analyst evidence for a build argument\n\nVEX status is `under_investigation`.\n\n", cve)
+	} else if d.Case.BuildScope != nil {
+		fmt.Fprintf(&b, "# %s — build recommendation %s (%s)\n\nVEX status is `under_investigation`.\n\n", cve, d.BuildVerdict, category)
+	} else if d.Semantic == nil {
 		fmt.Fprintf(&b, "# %s — %s (%s)\n\n", cve, verdict, category)
 	} else if d.Semantic.RecommendationVerdict == VerdictUnknown {
 		fmt.Fprintf(&b, "# %s — needs analyst review\n\nOfficial verdict: %s\n\n", cve, verdict)
@@ -165,6 +177,51 @@ func decisionMarkdown(d *Decision) string {
 			fmt.Fprintf(&b, " at `%s`", d.Case.Commit)
 		}
 		b.WriteString("\n\n")
+	}
+	if scope := d.Case.BuildScope; scope != nil {
+		fmt.Fprintf(&b, "Build target `%s` on `%s/%s`, CGO disabled, tags `%s`, Go `%s`.\n\nSnapshot SHA-256 `%s`.\n\n",
+			markdownInline(scope.Target), scope.GOOS, scope.GOARCH, markdownInline(scope.Tags), scope.GoVersion, scope.SnapshotSHA256)
+		if a := scope.AdvisoryAlias; a != nil {
+			fmt.Fprintf(&b, "The advisory scope for `%s` matches `%s` for the scanned package and version range. The Go CNA confirms the affected routines. [CVE record](%s) · [Shared fix](%s)\n\n",
+				markdownInline(a.GitHubRecord), markdownInline(a.GoRecord), a.CNASource, a.Fix)
+		}
+	}
+	if a := d.Arguments; a != nil {
+		fmt.Fprintf(&b, "## Argument requirement\n\nThe requested shape `%s` at argument %d of `%s.%s` is **%s** in the measured calls.\n\n",
+			markdownInline(a.Check.Shape), *a.Check.Index, markdownInline(a.Check.Package), markdownInline(a.Check.Symbol), a.Outcome)
+		fmt.Fprintf(&b, "The build graph contains %d packages. Type analysis covered %d packages, %d direct calls, and %d possible indirect references. The measurement covers compiler-selected Go sources. Reflective and runtime-only calls are outside the evidence. Individual types and locations are in `decision.json`.\n\n",
+			a.Packages, a.Typed, len(a.Calls), len(a.Indirect))
+	}
+	if len(d.BuildProfiles) > 0 {
+		b.WriteString("## Declared build profiles\n\n")
+		for i, p := range d.BuildProfiles {
+			platform := p.GOOS + "/" + p.GOARCH
+			if p.GOARM != "" {
+				platform += "/v" + p.GOARM
+			}
+			fmt.Fprintf(&b, "%d. `%s` on `%s` with tags `%s` — **%s**\n", i+1, markdownInline(p.Target), platform, markdownInline(p.Tags), p.Verdict)
+			if p.ModuleDir != "" {
+				fmt.Fprintf(&b, "   Module directory `%s`.\n", markdownInline(p.ModuleDir))
+			}
+			if p.Scope != nil {
+				fmt.Fprintf(&b, "   Go `%s`, CGO disabled. Snapshot SHA-256 `%s`.\n", p.Scope.GoVersion, p.Scope.SnapshotSHA256)
+			}
+			if p.Category == CategoryCodeNotPresent {
+				b.WriteString("   The standard library release and the fixed dependency source were verified for this build.\n")
+			}
+			for _, claim := range p.Claims {
+				if claim.Status == StatusVerified && claim.Check == CheckGovulncheckUnreachable {
+					fmt.Fprintf(&b, "   %s\n", markdownInline(claim.Reason))
+					break
+				}
+			}
+			for _, reason := range append(append([]string{}, p.Policy.Reasons...), p.Error) {
+				if reason != "" {
+					fmt.Fprintf(&b, "   %s\n", markdownInline(reason))
+				}
+			}
+		}
+		b.WriteString("\n")
 	}
 	if d.Error != "" {
 		fmt.Fprintf(&b, "**Error:** %s\n\n", markdownInline(d.Error))
@@ -383,7 +440,11 @@ func vexDocumentFor(d *Decision) vexDocument {
 		Vulnerability: vexVulnerability{Name: cve},
 		Products:      []vexProduct{{ID: product}},
 	}
-	switch d.Verdict {
+	verdict := d.Verdict
+	if d.Case.BuildScope != nil || d.SnapshotVerdict != "" {
+		verdict = VerdictUnknown
+	}
+	switch verdict {
 	case VerdictExploitable:
 		st.Status = "affected"
 		st.ActionStatement = actionFor(d)
@@ -393,7 +454,13 @@ func vexDocumentFor(d *Decision) vexDocument {
 		st.ImpactStatement = vexImpact(d)
 	default:
 		st.Status = "under_investigation"
-		st.ImpactStatement = vexImpact(d)
+		if scope := d.Case.BuildScope; scope != nil {
+			st.ImpactStatement = fmt.Sprintf("Source scan covers only build target %q on %s/%s.", scope.Target, scope.GOOS, scope.GOARCH)
+		} else if d.SnapshotVerdict != "" {
+			st.ImpactStatement = "The verdict applies to the declared source build matrix."
+		} else {
+			st.ImpactStatement = vexImpact(d)
+		}
 	}
 	return vexDocument{
 		Context:   "https://openvex.dev/ns/v0.2.0",

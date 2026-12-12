@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -143,8 +144,11 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	// any answer exists; the error path and the final decision both publish it.
 	var distributionQuestions []string
 
-	fail := func(err error) (*Decision, error) {
-		d.Error = err.Error()
+	finish := func(err error) (*Decision, error) {
+		if err != nil {
+			d.Error = err.Error()
+			logf(cfg, "triage: %s: %v", cve, err)
+		}
 		for _, question := range distributionQuestions {
 			d.OpenQuestions = appendOpenQuestion(d.OpenQuestions, question)
 		}
@@ -156,26 +160,25 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 				logf(cfg, "triage: report: %v", reportErr)
 			}
 		}
-		logf(cfg, "triage: %s: %v", cve, err)
 		return d, reportErr
 	}
 
 	if len(requested) == 0 {
-		return fail(fmt.Errorf("triage: CVE is required"))
+		return finish(fmt.Errorf("triage: CVE is required"))
 	}
 	if repoPath == "" {
-		return fail(fmt.Errorf("triage: repository path is required"))
+		return finish(fmt.Errorf("triage: repository path is required"))
 	}
 	st, err := os.Stat(repoPath)
 	if err != nil {
-		return fail(fmt.Errorf("triage: repository path %s: %w", repoPath, err))
+		return finish(fmt.Errorf("triage: repository path %s: %w", repoPath, err))
 	}
 	if !st.IsDir() {
-		return fail(fmt.Errorf("triage: repository path %s is not a directory", repoPath))
+		return finish(fmt.Errorf("triage: repository path %s is not a directory", repoPath))
 	}
 	root, err := filepath.EvalSymlinks(repoPath)
 	if err != nil {
-		return fail(fmt.Errorf("triage: resolve repository path %s: %w", repoPath, err))
+		return finish(fmt.Errorf("triage: resolve repository path %s: %w", repoPath, err))
 	}
 	// Every measurement and prompt path uses the resolved root, so a symlinked
 	// snapshot is walked as its target; the decision keeps the caller's path.
@@ -186,16 +189,37 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 
 	adv, err := LoadAdvisory(runCtx, cfg.HTTP, cfg.Case.CVE, cfg.CacheDir)
 	if err != nil {
-		return fail(fmt.Errorf("triage: load advisory: %w", err))
+		return finish(fmt.Errorf("triage: load advisory: %w", err))
 	}
 	d.Advisory = adv
 
 	g, err := LoadModuleGraph(root)
-	if err != nil {
-		return fail(fmt.Errorf("triage: load module graph: %w", err))
+	if err != nil && cfg.Govulncheck.BuildProfiles == nil {
+		return finish(fmt.Errorf("triage: load module graph: %w", err))
 	}
-	d.Case.MainModule = g.MainPath
-	d.Case.Vendored = g.Vendored
+	if g != nil {
+		d.Case.MainModule = g.MainPath
+		d.Case.Vendored = g.Vendored
+	}
+	if cfg.ArgumentCheck != nil || cfg.Govulncheck.Target != "" || cfg.Govulncheck.BuildProfiles != nil {
+		env := Env{Repo: root, CacheDir: cfg.CacheDir, Advisory: adv, Graph: g}
+		if cfg.ArgumentCheck != nil {
+			if err := runBuildArguments(runCtx, cfg, env, d); err != nil {
+				return finish(err)
+			}
+		} else if cfg.Govulncheck.BuildProfiles != nil {
+			if err := runBuildMatrix(runCtx, cfg, env, d); err != nil {
+				return finish(err)
+			}
+		} else if err := runBuildScan(runCtx, cfg, env, d); err != nil {
+			return finish(err)
+		}
+		d.ElapsedMS = time.Since(started).Milliseconds()
+		if cfg.Case.OutDir != "" {
+			return d, WriteReport(cfg.Case.OutDir, d)
+		}
+		return d, nil
+	}
 	// The shipped surface is measured from the root module's main packages.
 	// A measurement error is incomplete, never fatal: an incomplete closure
 	// leaves first_party unrestricted. It is measured before the distribution
@@ -220,7 +244,7 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 	if path := strings.TrimSpace(cfg.Case.Distribution); path != "" {
 		scan, scanErr := scanDistribution(path)
 		if scanErr != nil {
-			return fail(fmt.Errorf("triage: distribution: %w", scanErr))
+			return finish(fmt.Errorf("triage: distribution: %w", scanErr))
 		}
 		resolved := resolveDistributionGoVersion(scan, g.MainPath, d.Case.Commit, g.GoVersion, &shipped)
 		d.Case.Binaries = resolved.Records
@@ -327,7 +351,16 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 			d.Model.ReasoningEffort = firstNonEmpty(res.Model.ReasoningEffort, d.Model.ReasoningEffort)
 		}
 		writeTranscript(cfg, res)
-		return fail(err)
+		if len(cfg.Fallbacks) > 0 && runCtx.Err() == nil {
+			fallbackStarted := time.Now()
+			runFallbackInvestigators(runCtx, cfg, env, adv, g, pre, d)
+			d.Timing.FallbackMS = time.Since(fallbackStarted).Milliseconds()
+			if d.Verdict != VerdictUnknown {
+				d.Warning = appendDecisionError(d.Warning, err.Error())
+				return finish(nil)
+			}
+		}
+		return finish(err)
 	}
 	if warn != "" {
 		d.Warning = appendDecisionError(d.Warning, warn)
@@ -382,21 +415,12 @@ func Run(ctx context.Context, cfg Config) (*Decision, error) {
 		runFallbackInvestigators(runCtx, cfg, env, adv, g, pre, d)
 		d.Timing.FallbackMS = time.Since(fallbackStarted).Milliseconds()
 	}
-	for _, question := range distributionQuestions {
-		d.OpenQuestions = appendOpenQuestion(d.OpenQuestions, question)
-	}
 	logf(cfg, "triage: %s verdict=%s category=%s accepted=%t claims=%d scan=%dms model=%dms fallback=%dms",
 		cve, d.Verdict, d.Category, d.Policy.Accepted, len(d.Claims),
 		d.Timing.ScanMS, d.Timing.ModelMS, d.Timing.FallbackMS)
 
-	d.ElapsedMS = time.Since(started).Milliseconds()
 	writeTranscript(cfg, res)
-	if cfg.Case.OutDir != "" {
-		if err := WriteReport(cfg.Case.OutDir, d); err != nil {
-			return d, err
-		}
-	}
-	return d, nil
+	return finish(nil)
 }
 
 // investigate runs one model session and the post-session path every
@@ -894,6 +918,8 @@ func closureClaimStatement(c Claim) string {
 		return fmt.Sprintf("%s is not declared in %s", subject, c.Scope)
 	case CheckSymbolNotLive:
 		return fmt.Sprintf("%s has no call site in %s", subject, c.Scope)
+	case CheckSymbolLive:
+		return fmt.Sprintf("%s has a call site in %s", subject, c.Scope)
 	case CheckFixedCodePresent:
 		return fmt.Sprintf("the installed %s packages are byte-identical to the fixed release", subject)
 	}
@@ -1403,6 +1429,19 @@ func applyFixedCodeClosure(ctx context.Context, env Env, adv *Advisory, obs map[
 		}
 		present++
 		if strings.TrimSpace(p.Package) == stdlibPackage {
+			if env.GoVersionSource == goVersionSourceBuild && len(p.ImportPaths) > 0 && !slices.ContainsFunc(p.ImportPaths, func(path string) bool {
+				return !slices.Contains(env.buildStdlibPaths, path)
+			}) {
+				var verified bool
+				evidence, verified = synthesizeClosureFact(ctx, env, obs, evidence, entry, true, Claim{
+					Check: CheckModuleVersion, Subject: stdlibPackage, Want: string(VersionNotAffected), Entry: entry,
+				})
+				if !verified {
+					closureGap(answer, name, entryGapLabel(adv, entry)+": measured build toolchain is not proven fixed")
+					return
+				}
+				continue
+			}
 			evidence = synthesizeReleaseEntryFacts(ctx, env, obs, evidence, adv, requirements, entry)
 			if ctx.Err() != nil {
 				return
@@ -1683,6 +1722,7 @@ func applyCompletionPass(ctx context.Context, env Env, adv *Advisory, obs map[st
 		targetEntries = append(targetEntries, entry)
 	}
 	sort.Ints(targetEntries)
+	measureLiveSymbols := answer.Category == CategoryVulnerable && len(verifiedReachableClaims(answer.Claims)) > 0
 	for _, entry := range targetEntries {
 		p, ok := advisoryEntryAt(adv, entry)
 		if !ok {
@@ -1694,8 +1734,19 @@ func applyCompletionPass(ctx context.Context, env Env, adv *Advisory, obs map[st
 			}
 			continue
 		}
-		for _, candidate := range completionVersionCandidates(adv, env.Graph, entry) {
+		versions := completionVersionCandidates(adv, env.Graph, entry)
+		for _, candidate := range versions {
 			attempt(candidate, true, "")
+		}
+		if measureLiveSymbols && slices.ContainsFunc(answer.Claims, func(c Claim) bool {
+			return c.Status == StatusVerified && c.Check == CheckOccurrence && c.Scope == ScopeFirstParty &&
+				isImportSubject(c, adv) && claimCoversEntry(c, entry, adv, env.Graph)
+		}) {
+			for _, module := range versions {
+				for _, symbol := range p.Symbols {
+					attempt(Claim{Check: CheckSymbolLive, Subject: symbol, Scope: Scope(moduleScopePrefix + module.Subject), Entry: entry}, true, "")
+				}
+			}
 		}
 	}
 
@@ -2399,7 +2450,7 @@ func releaseObservation(c Claim) (ObservationKind, map[string]any, bool) {
 		return KindReleaseCheck, map[string]any{"module": subject}, true
 	case CheckSymbolAbsent:
 		return KindSymbols, map[string]any{"subject": subject, "scope": string(c.Scope)}, true
-	case CheckSymbolNotLive:
+	case CheckSymbolLive, CheckSymbolNotLive:
 		// The verifier searches the symbol's name and decides the call sites
 		// itself; the citation is the conventional call-site search.
 		return KindSearch, map[string]any{"subject": lastSegment(subject, ".") + "(", "scope": string(c.Scope)}, true

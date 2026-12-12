@@ -310,7 +310,7 @@ func probeGovulncheckVersions(ctx context.Context, bin, dir, db string) (tool, g
 		args = append(args, "-db", db)
 	}
 	var out bytes.Buffer
-	cmd, err := startGovulncheckProcess(vctx, bin, dir, args, os.Environ(), &out, io.Discard)
+	cmd, err := startGovulncheckProcess(vctx, bin, dir, args, setEnvValue(os.Environ(), "LLM_API_KEY", ""), &out, io.Discard)
 	if err != nil {
 		return "", ""
 	}

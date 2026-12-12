@@ -272,13 +272,24 @@ func normalizeAdvisoryID(adv *Advisory, id string) {
 
 func fetchOSVDocument(ctx context.Context, hc *http.Client, id string) (*osvDocument, error) {
 	endpoint := "https://api.osv.dev/v1/vulns/" + url.PathEscape(id)
+	var doc osvDocument
+	if err := fetchAdvisoryJSON(ctx, hc, endpoint, &doc); err != nil {
+		return nil, err
+	}
+	if doc.ID == "" {
+		doc.ID = id
+	}
+	return &doc, nil
+}
+
+func fetchAdvisoryJSON(ctx context.Context, hc *http.Client, endpoint string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, fmt.Errorf("osv: build request for %s: %w", id, err)
+		return fmt.Errorf("advisory: build request for %s: %w", endpoint, err)
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("osv: GET %s: %w", endpoint, err)
+		return fmt.Errorf("advisory: GET %s: %w", endpoint, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -286,23 +297,19 @@ func fetchOSVDocument(ctx context.Context, hc *http.Client, id string) (*osvDocu
 		if status == "" {
 			status = fmt.Sprintf("%d", resp.StatusCode)
 		}
-		return nil, &osvHTTPError{URL: endpoint, StatusCode: resp.StatusCode, Status: status}
+		return &osvHTTPError{URL: endpoint, StatusCode: resp.StatusCode, Status: status}
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, advisoryMaxBody+1))
 	if err != nil {
-		return nil, fmt.Errorf("osv: read %s: %w", endpoint, err)
+		return fmt.Errorf("advisory: read %s: %w", endpoint, err)
 	}
 	if len(b) > advisoryMaxBody {
-		return nil, fmt.Errorf("osv: response for %s exceeds %d bytes", id, advisoryMaxBody)
+		return fmt.Errorf("advisory: response for %s exceeds %d bytes", endpoint, advisoryMaxBody)
 	}
-	var doc osvDocument
-	if err := json.Unmarshal(b, &doc); err != nil {
-		return nil, fmt.Errorf("osv: decode %s: %w", id, err)
+	if err := json.Unmarshal(b, out); err != nil {
+		return fmt.Errorf("advisory: decode %s: %w", endpoint, err)
 	}
-	if doc.ID == "" {
-		doc.ID = id
-	}
-	return &doc, nil
+	return nil
 }
 
 func aliasCandidates(doc *osvDocument) []string {

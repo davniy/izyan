@@ -310,15 +310,12 @@ own claims; when some close and another stays open the reason is exactly
 `<category> closes entry <i> (<package>) but not entry <j> (<package>)`. An
 entry the product does not contain needs no claims: it counts as closed with
 the form label `module_not_in_build`, and the release requirements skip it
-instead of leaving it uncovered. A shared CVE id, a shared symbol name or a
-package-level govulncheck finding is never coverage of another entry. A graph
-negative covers only what the scan measured: the finding's own OSV record must
-be the entry's exact `Source` (or
-the advisory's primary record) — aliases locate findings but never grant
-coverage — and every package/import path the entry names must lie in the
-measured module or package; a package-level finding does not cover an entry on
-one of its listed paths while another remains unmeasured. A module-level
-finding owns only its own record's entries in that module. The
+instead of leaving it uncovered. A shared CVE id or symbol name alone supplies
+no coverage. A graph negative normally requires the finding's own OSV record
+to be the entry's exact `Source` or the advisory's primary record. The single
+build scan can use a Go OSV finding for a GitHub entry whose equivalent scope
+it verifies with the Go CNA. Every package and import path in each entry must
+still lie in the measured module or package. The
 outside-build-graph rule owns an entry only when every package and import path
 it names is absent from the scanned inventory (a stdlib entry or an entry with
 no package is never inferred absent). Form (a) of `code_not_reachable` covers
@@ -1018,7 +1015,10 @@ answer on rancher CVE-2025-58181 to the earlier rule that discarded it.
 
 When the result is still `UNKNOWN` and fallback models are configured, every
 second investigator runs the same session from scratch under the same policy
-and in parallel. The result stays `UNKNOWN` when none of them is accepted. When
+and in parallel. A primary session failure also allows this step within the
+case deadline. A verified fallback verdict preserves the primary failure as a
+warning. An unresolved fallback preserves the primary failure in `error`.
+The result stays `UNKNOWN` when none of the investigators is accepted. When
 exactly one distinct verdict is accepted — even from investigators with
 different negative categories — the first accepted answer in configuration
 order is published, as before; the report keeps every investigator's outcome,
@@ -1146,7 +1146,83 @@ call graph runs; an unknown value is a flag error. `--govulncheck-bin`,
 and `--govulncheck-max-concurrent` (0 = derived, -1 = unbounded) configure
 the call-graph measurement.
 
+For a single build, run `izyan triage` with `--govulncheck-target ./cmd/app`
+and the build's `--govulncheck-tags`. This path calls govulncheck directly
+without an LLM. Keep the report and cache outside the snapshot. The profile
+uses Linux, the scanner host's Go architecture and disabled CGO. The report
+records the root package, tags, measured Go version and source fingerprint.
+A build recommendation requires the scanner to complete on that exact root
+and the existing policy to verify evidence for every affected entry. A failed
+root leaves the result open. The JSON report records the recommendation in
+`build_verdict`. The product VEX status is `under_investigation`.
+
+For a CVE with one Go OSV and one GitHub affected entry, the build scan can
+apply a finding from the Go record to both entries. The Go CNA must confirm
+the exact package, affected range and routines of the Go record in the scan.
+The GitHub record must name the same package and range and reference the Go
+record and the same fix. If a record is unavailable or scope differs, each
+entry still requires its own evidence. The report cites the CNA and fix.
+When normalization has folded both entries under the same module, the scan
+rechecks the original records. The Go record must cover the entire merged
+entry and the GitHub summary must identify the exact affected import path.
+
+Use `izyan triage --govulncheck-matrix profiles.json` to record one snapshot
+recommendation for a declared set of builds. The file is a JSON list of
+profiles, for example
+
+```json
+[
+  {"target": "./cmd/app", "goos": "linux", "goarch": "amd64", "tags": "production"},
+  {"target": "./cmd/app", "goos": "linux", "goarch": "arm", "goarm": "7", "tags": "production"}
+]
+```
+
+Use `module_dir` to select a nested Go module relative to the snapshot.
+Targets are relative to that module. A profile may use `./...` to cover the
+whole module. The scanner must then report every root package returned by
+`go list` for the same profile. All profiles share the snapshot fingerprint,
+including profiles that measure different modules.
+
+The scoped policy uses the measured module inventory to identify transitive
+modules missing from `go.mod`. For a whole-module profile, a complete package
+inventory can verify absence of an exact affected import. This requires
+verified canonical advisory coverage for that import and no advisory finding.
+
+Use the Go toolchain on `PATH` that matches the snapshot. All profiles use
+disabled CGO. ARM profiles require `goarm` of `5`, `6`, or `7`. Every profile
+gets its own source scan and cache key. The report records `snapshot_verdict`
+as `NOT_AFFECTED` when all profiles verify negative coverage with the same
+snapshot fingerprint and Go version. A reachable, inconclusive or failed
+profile keeps the aggregate `UNKNOWN`. The report lists each result. The
+caller supplies the build inventory. Profile scans run serially by default
+and share the case timeout. Use `--govulncheck-max-concurrent` to run multiple
+profiles at once. Product VEX stays `under_investigation`.
+
+For an analyst-supplied argument prerequisite, use `--argument-check file.json`
+with a single `--govulncheck-target`. The request identifies an exact advisory
+package and symbol, a zero-based `argument_index`, and the `slice_of_struct`
+shape. Type analysis reuses the supported Go build environment. The report
+records direct call argument types and possible indirect references. The result
+describes the measured calls. Dynamic dispatch through reflection and other
+build profiles require their own evidence. The product VEX remains under
+investigation.
+
+A single vendored target can use `--download-modules` for a mixed standard
+library and dependency advisory. Triage measures the local Go release and checks
+that `go list` reports the exact affected standard-library packages. Each
+dependency entry still requires the complete fixed-code comparison. A complete
+proof can decide the measured build before the call-graph scan. Cases with an
+incomplete proof continue to the usual scan.
+
 ## Bench
+
+An optional `metadata.build_profiles` list declares the snapshot scope of a
+task using the same profile format as `--govulncheck-matrix`. The benchmark
+scores a snapshot verdict only when the commit, advisory identifiers and
+every profile match the task and the measurements verify the declared scope.
+`metadata.go_version` can pin the expected Go version for that matrix. The
+summary identifies runs with declared matrices. Product VEX keeps its own
+status.
 
 `bench` runs each task through `Run` (no ground truth in the input), then scores:
 binary accuracy, decided rate, safe clear rate, exploitability recall,

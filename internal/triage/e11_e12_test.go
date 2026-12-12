@@ -971,3 +971,26 @@ func TestFixedCodeClosureK8sSynthesizesFixcheck(t *testing.T) {
 		t.Fatalf("synthesized claims: fixed=%t version=%t; want both measured", fixedSeen, versionSeen)
 	}
 }
+
+func TestFixedCodeClosureRequiresMeasuredStdlibPackage(t *testing.T) {
+	env := k8sFixEnv(t, "1.19.4")
+	writeLeanTriageFile(t, env.Repo, "main.go", "package main\n\nfunc ListenAndServe() {}\nfunc main() {}\n")
+	for _, tc := range []struct {
+		name, release, source, pkg string
+		accepted                   bool
+	}{
+		{"measured package", "1.19.4", goVersionSourceBuild, "net/http", true},
+		{"other package", "1.19.4", goVersionSourceBuild, "net/url", false},
+		{"declared version", "1.19.4", goVersionSourceMetadata, "net/http", false},
+		{"affected release", "1.19.3", goVersionSourceBuild, "net/http", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env.GoVersion, env.GoVersionSource, env.buildStdlibPaths = tc.release, tc.source, []string{tc.pkg}
+			answer := e12AbsentAnswer(k8sFixClaims())
+			applyFixedCodeClosure(context.Background(), env, env.Advisory, map[string]Observation{}, &answer)
+			if answer.Policy.Accepted != tc.accepted {
+				t.Fatalf("closure = %+v, want accepted=%t", answer.Policy, tc.accepted)
+			}
+		})
+	}
+}

@@ -650,7 +650,8 @@ type Case struct {
 
 // CaseInfo is the case as recorded in the decision document.
 type CaseInfo struct {
-	CVE string `json:"cve"`
+	BuildScope *BuildScope `json:"build_scope,omitempty"`
+	CVE        string      `json:"cve"`
 	// Identifiers is the requested advisory identifier list in input order.
 	// CVE keeps the first identifier so older single-id readers and VEX
 	// fields never see a list.
@@ -687,6 +688,23 @@ type CaseInfo struct {
 	ProductShape string `json:"product_shape,omitempty"`
 }
 
+type BuildScope struct {
+	Target         string              `json:"target"`
+	ModuleDir      string              `json:"module_dir,omitempty"`
+	Package        string              `json:"package"`
+	GOOS           string              `json:"goos"`
+	GOARCH         string              `json:"goarch"`
+	GOARM          string              `json:"goarm,omitempty"`
+	CGOEnabled     bool                `json:"cgo_enabled"`
+	Tags           string              `json:"tags,omitempty"`
+	GoVersion      string              `json:"go_version,omitempty"`
+	SnapshotSHA256 string              `json:"snapshot_sha256"`
+	AdvisoryAlias  *buildAdvisoryAlias `json:"advisory_alias,omitempty"`
+	Packages       []string            `json:"packages,omitempty"`
+	StdlibPackages []string            `json:"stdlib_packages,omitempty"`
+	snapshotRoot   string
+}
+
 // Timing splits the case time between its phases; a phase that did not run
 // is zero. Scan covers the pre-measured observations including govulncheck
 // (always mode) or the one lazy scan; Model the primary session with its
@@ -699,6 +717,11 @@ type Timing struct {
 
 // Decision is the output document of one triage run.
 type Decision struct {
+	// BuildVerdict applies only to Case.BuildScope.
+	BuildVerdict    Verdict              `json:"build_verdict,omitempty"`
+	SnapshotVerdict Verdict              `json:"snapshot_verdict,omitempty"`
+	BuildProfiles   []BuildProfileResult `json:"build_profiles,omitempty"`
+	Arguments       *ArgumentEvidence    `json:"argument_evidence,omitempty"`
 	// Semantic is an experimental recommendation, never an authoritative verdict.
 	Semantic *SemanticReview `json:"semantic,omitempty"`
 
@@ -908,6 +931,7 @@ type Completer interface {
 type Config struct {
 	// SemanticReviewer enables the opt-in experiment instead of deterministic admission.
 	SemanticReviewer *FallbackSpec
+	ArgumentCheck    *ArgumentCheck
 
 	Case                Case
 	Completer           Completer
@@ -991,7 +1015,11 @@ type GovulncheckConfig struct {
 	DB string
 	// Tags are -tags build tags for the scan (for example a tag that swaps
 	// a cgo dependency for a pure-Go one).
-	Tags string
+	Tags          string
+	Target        string
+	BuildProfiles []BuildProfile
+	buildProfile  *BuildProfile
+	buildScope    *BuildScope
 	// Timeout bounds one scan; the full-pattern attempt and the per-root
 	// fallback each get this budget. Zero means five minutes.
 	Timeout time.Duration
@@ -1054,8 +1082,9 @@ type BenchCase struct {
 	// Distribution is the task's metadata.distribution, passed verbatim to
 	// Case.Distribution. It is a path, never a URL or a glob; empty means the
 	// task supplied no distribution.
-	Distribution string `json:"-"`
-	RepoPath     string `json:"-"`
+	Distribution  string         `json:"-"`
+	RepoPath      string         `json:"-"`
+	BuildProfiles []BuildProfile `json:"-"`
 }
 
 // BenchConfig is one benchmark run.

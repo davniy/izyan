@@ -144,3 +144,60 @@ func TestOpinionsRetryIncomplete(t *testing.T) {
 		}
 	}
 }
+
+func TestOpinionsDocumentsReview(t *testing.T) {
+	dir := t.TempDir()
+	input, result := filepath.Join(dir, "docs"), filepath.Join(dir, "run")
+	docs := `[{"task_id":"one","scope":"r1","source":"notice","text":"record"},{"task_id":"one","scope":"r1","source":"inventory","text":"list"}]`
+	write := func(path, value string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"{\"verdict\":\"UNKNOWN\",\"reason\":\"no data\",\"sources\":[\"notice\"],\"missing_information\":\"profile\"}"}}]}`)
+	}))
+	defer srv.Close()
+	t.Setenv("LLM_ENABLED", "1")
+	t.Setenv("LLM_API_KEY", "test")
+	t.Setenv("LLM_BASE_URL", srv.URL)
+	args := []string{"collect", "--documents", input, "--run-id", "run", "--model", "demo", "--forecast"}
+	var out bytes.Buffer
+	write(input, strings.Replace(docs, `"text":"list"`, `"ground_truth":"spoiler"`, 1))
+	if runOpinions(args, &out) == nil || calls != 0 {
+		t.Fatal("label accepted")
+	}
+	write(input, docs)
+	if runOpinions(append(args, "--input", input), &out) == nil || calls != 0 {
+		t.Fatal("ambiguous input")
+	}
+	if err := runOpinions(args, &out); err != nil {
+		t.Fatal(err, out.String())
+	}
+	original := out.String()
+	t.Setenv("LLM_ENABLED", "0")
+	review := []string{"review", "--documents", input, "--run", result}
+	write(result, original)
+	out.Reset()
+	if err := runOpinions(review, &out); err != nil || !strings.Contains(out.String(), "profile") || !strings.Contains(out.String(), "notice") || calls != 1 {
+		t.Fatal(err, out.String())
+	}
+	for _, bad := range []string{
+		strings.Replace(original, `["notice"]`, `["another"]`, 1),
+		strings.Replace(original, `"forecast":true`, `"forecast":false`, 1),
+	} {
+		write(result, bad)
+		out.Reset()
+		if runOpinions(review, &out) == nil || out.Len() > 0 {
+			t.Fatal("invalid review accepted")
+		}
+	}
+	write(result, original)
+	write(input, strings.Replace(docs, "list", "revised", 1))
+	if runOpinions(review, &out) == nil || out.Len() > 0 {
+		t.Fatal("changed input accepted")
+	}
+}

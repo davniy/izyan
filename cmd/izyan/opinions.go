@@ -18,6 +18,9 @@ func runOpinions(args []string, out io.Writer) error {
 	if len(args) > 0 && args[0] == "collect" {
 		return collectOpinions(args[1:], out)
 	}
+	if len(args) > 0 && args[0] == "review" {
+		return reviewOpinions(args[1:], out)
+	}
 	fs := flag.NewFlagSet("opinions", flag.ContinueOnError)
 	a := fs.String("a", "", "first saved run (JSON)")
 	b := fs.String("b", "", "second saved run (JSON)")
@@ -67,6 +70,7 @@ func collectOpinions(args []string, out io.Writer) error {
 	retryIncomplete := fs.Bool("retry-incomplete", false, "retry once on a token limit or malformed JSON")
 	forecast := fs.Bool("forecast", false, "predict analyst disposition for evaluation only")
 	archive := fs.String("archive", "", "new directory for raw replies")
+	documents := fs.String("documents", "", "JSON array of documents grouped by task and scope")
 	input := fs.String("input", "", "JSON array of scope-bound records")
 	id := fs.String("run-id", "", "unique run identifier")
 	cfg := llm.ConfigFromEnv()
@@ -75,11 +79,21 @@ func collectOpinions(args []string, out io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *input == "" || fs.NArg() != 0 || cfg.BaseURL == "" || !cfg.Enabled {
-		return fmt.Errorf("provide --input, LLM_ENABLED=1 and LLM_BASE_URL")
+	if (*input == "") == (*documents == "") || fs.NArg() != 0 || cfg.BaseURL == "" || !cfg.Enabled {
+		return fmt.Errorf("provide exactly one of --input or --documents, LLM_ENABLED=1 and LLM_BASE_URL")
 	}
 	var packets []opinions.Packet
-	if err := readOpinionJSON(*input, &packets); err != nil {
+	if *documents != "" {
+		var rows []opinions.Document
+		if err := readOpinionJSON(*documents, &rows); err != nil {
+			return err
+		}
+		var err error
+		packets, err = opinions.Assemble(rows)
+		if err != nil {
+			return err
+		}
+	} else if err := readOpinionJSON(*input, &packets); err != nil {
 		return err
 	}
 	if *archive != "" {
@@ -134,4 +148,30 @@ func collectOpinions(args []string, out io.Writer) error {
 		}
 	}
 	return nil
+}
+
+func reviewOpinions(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("opinions review", flag.ContinueOnError)
+	run := fs.String("run", "", "saved forecast JSON")
+	documents := fs.String("documents", "", "original documents JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *run == "" || *documents == "" || fs.NArg() != 0 {
+		return fmt.Errorf("usage: izyan opinions review --run run.json --documents documents.json")
+	}
+	var r opinions.Run
+	if err := readOpinionJSON(*run, &r); err != nil {
+		return err
+	}
+	var docs []opinions.Document
+	if err := readOpinionJSON(*documents, &docs); err != nil {
+		return err
+	}
+	report, err := opinions.Review(r, docs)
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(out, report)
+	return err
 }

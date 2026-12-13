@@ -4,18 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
 
 func TestCollectSeparatesSessions(t *testing.T) {
-	packets := []Packet{{"one", "first", "record 1"}, {"two", "second", "record 2"}}
+	packets := []Packet{{TaskID: "one", Scope: "first", Material: "record 1"}, {TaskID: "two", Scope: "second", Material: "record 2"}}
 	var calls atomic.Int32
 	ask := func(_ context.Context, instruction, body string) (string, string, error) {
 		calls.Add(1)
 		var p Packet
-		if json.Unmarshal([]byte(body), &p) != nil || (p != packets[0] && p != packets[1]) || strings.Contains(instruction+body, "other-session") {
+		if json.Unmarshal([]byte(body), &p) != nil || (!reflect.DeepEqual(p, packets[0]) && !reflect.DeepEqual(p, packets[1])) || strings.Contains(instruction+body, "other-session") {
 			t.Error("unexpected input")
 		}
 		return `{"verdict":"UNKNOWN","reason":"other-session"}`, "stop", nil
@@ -57,7 +58,7 @@ func TestCollectIncompleteReplies(t *testing.T) {
 		{`{"verdict":"not valid","reason":"why"}`, "stop", nil},
 		{`{"verdict":"NOT_AFFECTED","reason":"one"}{}`, "stop", nil},
 	} {
-		got := collectOne(t.Context(), Packet{"one", "s", "material"}, assessment, func(context.Context, string, string) (string, string, error) { return tc.raw, tc.finish, tc.err })
+		got := collectOne(t.Context(), Packet{TaskID: "one", Scope: "s", Material: "material"}, assessment, func(context.Context, string, string) (string, string, error) { return tc.raw, tc.finish, tc.err })
 		if got.FinishReason != tc.finish || got.Verdict != "FAILED" || got.Reason == "" || strings.Contains(got.Reason, "private") {
 			t.Fatal(got)
 		}
@@ -73,7 +74,7 @@ func TestCollectRetryCause(t *testing.T) {
 		{"broken", "stop", "invalid_json"},
 		{"partial", "length", "length"},
 	} {
-		got := collectOne(t.Context(), Packet{"task", "s", "record"}, assessment, func(context.Context, string, string) (string, string, error) {
+		got := collectOne(t.Context(), Packet{TaskID: "task", Scope: "s", Material: "record"}, assessment, func(context.Context, string, string) (string, string, error) {
 			return tc.raw, tc.finish, nil
 		})
 		if got.RetryCause() != tc.want {
@@ -87,7 +88,7 @@ func TestCollectRetryCause(t *testing.T) {
 }
 
 func TestForecastStaysSeparate(t *testing.T) {
-	r, err := Collect(t.Context(), Source{RunID: "first", Model: "demo", Forecast: true}, []Packet{{"one", "first", "record 1"}}, 1, func(_ context.Context, s, b string) (string, string, error) {
+	r, err := Collect(t.Context(), Source{RunID: "first", Model: "demo", Forecast: true}, []Packet{{TaskID: "one", Scope: "first", Material: "record 1"}}, 1, func(_ context.Context, s, b string) (string, string, error) {
 		if !strings.Contains(s, forecast) || strings.Contains(s, assessment) {
 			t.Error("wrong protocol")
 		}

@@ -48,7 +48,7 @@
 
 | Файл | Статус | Назначение |
 |---|---|---|
-| [`dev/roadmaps/independent-opinions-roadmap.md`](dev/roadmaps/independent-opinions-roadmap.md) | в работе | Независимые заключения, исходные замеры и протокол сравнения, B40 |
+| [`dev/roadmaps/independent-opinions-roadmap.md`](dev/roadmaps/independent-opinions-roadmap.md) | в работе | Триаж тикетов B40, [целевая архитектура](dev/specs/ticket-triage-architecture.md), [план внедрения](dev/plans/ticket-triage-plan.md) и исходные замеры |
 | [`dev/roadmaps/llm-cve-analysis-roadmap.md`](dev/roadmaps/llm-cve-analysis-roadmap.md) | в работе | Поэтапная поставка research/dossier, validated proof capabilities и критичности (задачи 1–6 выполнены, 7–16 в плане); B31–B33 |
 | [`dev/roadmaps/ingress-closure-roadmap.md`](dev/roadmaps/ingress-closure-roadmap.md) | в работе | Ingress closure: полный inventory входов в reachable dep cone; falsifier `constant-or-generated-input`; B26 |
 | [`dev/roadmaps/corpus-expansion-roadmap.md`](dev/roadmaps/corpus-expansion-roadmap.md) | бэклог | Расширение доказательной базы: generated-manifest продукты, baseline vs govulncheck; B13 |

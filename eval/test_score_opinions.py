@@ -1,6 +1,6 @@
 import unittest
 
-from score_opinions import score, score_repeats
+from score_opinions import score, score_repeats, three_forecasts
 
 
 class Scores(unittest.TestCase):
@@ -25,11 +25,38 @@ class Scores(unittest.TestCase):
             with self.assertRaises(ValueError):
                 score(labels, bad)
 
+    def test_three_forecasts(self):
+        for other, expected in [
+            ("EXPLOITABLE", "EXPLOITABLE"), ("FAILED", "FAILED"),
+            ("NOT_AFFECTED", "NOT_AFFECTED"), ("UNKNOWN", "NOT_AFFECTED"),
+        ]:
+            votes = ["NOT_AFFECTED", "NOT_AFFECTED", other]
+            self.assertEqual(three_forecasts(votes), expected)
+            self.assertEqual(three_forecasts(votes[::-1]), expected)
+        self.assertEqual(three_forecasts(["UNKNOWN"] * 2 + ["NOT_AFFECTED"]), "UNKNOWN")
+        self.assertEqual(three_forecasts(["FAILED", "EXPLOITABLE", "UNKNOWN"]), "EXPLOITABLE")
+        with self.assertRaises(ValueError):
+            three_forecasts(["UNKNOWN"])
+
+    def test_forecast_score_keeps_individual_errors(self):
+        labels = self.labels + [{"task_id": "u", "ground_truth": "not_exploitable"}]
+        a = dict(self.a, input_sha256="a" * 64)
+        b = dict(a, task_id="u", input_sha256="b" * 64)
+        reports = [dict(run_id=name, model="model", forecast=True, cases=[a, b])
+                   for name in ("a", "b", "c")]
+        reports[2]["cases"] = [dict(b, verdict="UNKNOWN"), dict(a, verdict="EXPLOITABLE")]
+        self.assertNotIn("three_forecast_score", score_repeats(labels, reports[:2]))
+        result = score_repeats(labels, reports)
+        self.assertEqual(result["ever_false_safe"], 1)
+        self.assertEqual(result["three_forecast_score"]["correct"], 2)
+        self.assertEqual(result["three_forecast_score"]["false_safe"], 0)
+
     def test_repeat_identity(self):
         row = dict(self.a, input_sha256="a" * 64)
         run = dict(run_id="one", model="model", cases=[row])
         other = dict(run, run_id="two")
         for changed in [run, dict(other, model="other"), dict(other, forecast=True),
+                        dict(other, public_tickets=True),
                         dict(other, max_tokens=16384), dict(other, timeout_sec=210),
                         dict(other, retry_length=True), dict(other, retry_incomplete=True),
                         dict(other, brief=True), dict(other, reasoning_effort="low"),

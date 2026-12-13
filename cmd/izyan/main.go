@@ -73,6 +73,7 @@ func usage() {
   izyan eval    --corpus <path> [--repo <path>] [--case <id|glob>] [-j <n>] [--clean] [options]  # corpus regression run
   izyan remediate --repo <path> --vuln <id> [--apply] [--run-tests]  # plan/apply fix + re-analyze
   izyan knowledge [--knowledge <path>]  # dump the effective ecosystem knowledge base
+  izyan opinions tickets --input tickets.jsonl --out dir [--language go] [--model id] [--workers n] [--prepare-only]  # public notices and pinned README
   izyan opinions collect (--input packets.json | --documents documents.json) --run-id name --model id [--workers n] [--forecast] [--retry-incomplete]
   izyan opinions review --run run.json --documents documents.json  # offline analyst review
   izyan opinions --a first.json --b second.json  # compare saved opinions for analyst review

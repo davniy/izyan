@@ -58,11 +58,26 @@ def score(tasks, cases):
     return summarize(outcomes(tasks, cases))
 
 
+def three_forecasts(votes):
+    """Retrospective benchmark only. No reference labels enter the vote."""
+    if len(votes) != 3:
+        raise ValueError("expected three forecasts")
+    if "EXPLOITABLE" in votes:
+        return "EXPLOITABLE"
+    if "FAILED" in votes:
+        return "FAILED"
+    if votes.count("NOT_AFFECTED") >= 2:
+        return "NOT_AFFECTED"
+    return "UNKNOWN"
+
+
 def score_repeats(tasks, reports):
     tasks = list(tasks)
-    runs, history = {}, {}
+    runs, history, votes = {}, {}, {}
     reference = None
+    forecasts = True
     for report in reports:
+        forecasts = forecasts and report.get("forecast", False)
         run_id = report.get("run_id")
         if not run_id or run_id in runs or not report.get("model"):
             raise ValueError("expected individual runs with distinct IDs and a model")
@@ -74,22 +89,30 @@ def score_repeats(tasks, reports):
         identity = (
             report["model"], report.get("forecast", False), report.get("brief", False),
             report.get("max_tokens"), report.get("timeout_sec"), report.get("reasoning_effort"),
-            report.get("retry_length", False), report.get("retry_incomplete", False), inputs,
+            report.get("retry_length", False), report.get("retry_incomplete", False),
+            report.get("public_tickets", False), inputs,
         )
         if reference is not None and reference != identity:
             raise ValueError("changed model, mode, budget, scope or material between repeats")
         reference = identity
         runs[run_id] = summarize(results)
+        for row in rows:
+            votes.setdefault(row["task_id"], []).append(row["verdict"])
         for key, result in results.items():
             history.setdefault(key, set()).add(result)
     if len(runs) < 2:
         raise ValueError("at least two runs required")
-    return dict(
+    summary = dict(
         runs=runs,
         stable_decisions=sum(len(s) == 1 and not s & {"failed", "abstain"} for s in history.values()),
         always_correct=sum(s == {"correct"} for s in history.values()),
         ever_false_safe=sum("false_safe" in s for s in history.values()),
     )
+
+    if len(runs) == 3 and forecasts:
+        combined = [{"task_id": k, "verdict": three_forecasts(v)} for k, v in votes.items()]
+        summary["three_forecast_score"] = score(tasks, combined)
+    return summary
 
 
 if __name__ == "__main__":

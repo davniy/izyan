@@ -15,6 +15,9 @@ import (
 )
 
 func runOpinions(args []string, out io.Writer) error {
+	if len(args) > 0 && args[0] == "tickets" {
+		return ticketOpinions(args[1:], out, nil)
+	}
 	if len(args) > 0 && args[0] == "collect" {
 		return collectOpinions(args[1:], out)
 	}
@@ -96,50 +99,62 @@ func collectOpinions(args []string, out io.Writer) error {
 	} else if err := readOpinionJSON(*input, &packets); err != nil {
 		return err
 	}
-	if *archive != "" {
-		if err := os.Mkdir(*archive, 0700); err != nil {
-			return err
-		}
-	}
-	cfg.AnalyzeModel = *model
-	client := llm.NewClient(cfg)
-	ask := func(ctx context.Context, system, body string) (string, string, error) {
-		raw, finish, err := client.Complete(ctx, llm.Analyze, system, body)
-		if err == nil && *archive != "" {
-			name := fmt.Sprintf("%x.txt", sha256.Sum256([]byte(body)))
-			err = os.WriteFile(filepath.Join(*archive, name), []byte(raw), 0600)
-		}
-		return raw, finish, err
-	}
 	source := opinions.Source{
 		RunID: *id, Model: *model, Forecast: *forecast,
 		RetryIncomplete: *retryIncomplete, MaxTokens: cfg.MaxTokens, TimeoutSec: cfg.TimeoutSec,
 	}
-	run, err := opinions.Collect(context.Background(), source, packets, *workers, ask)
+	run, err := requestOpinions(cfg, source, packets, *workers, *archive)
 	if err != nil {
 		return err
 	}
-	if *retryIncomplete {
+	return writeOpinions(out, run)
+}
+
+func requestOpinions(cfg llm.Config, source opinions.Source, packets []opinions.Packet, workers int, archive string) (opinions.Run, error) {
+	if archive != "" {
+		if err := os.Mkdir(archive, 0700); err != nil {
+			return opinions.Run{}, err
+		}
+	}
+	cfg.AnalyzeModel = source.Model
+	client := llm.NewClient(cfg)
+	ask := func(ctx context.Context, system, body string) (string, string, error) {
+		raw, finish, err := client.Complete(ctx, llm.Analyze, system, body)
+		if err == nil && archive != "" {
+			name := fmt.Sprintf("%x.txt", sha256.Sum256([]byte(body)))
+			err = os.WriteFile(filepath.Join(archive, name), []byte(raw), 0600)
+		}
+		return raw, finish, err
+	}
+	run, err := opinions.Collect(context.Background(), source, packets, workers, ask)
+	if err != nil {
+		return opinions.Run{}, err
+	}
+	if source.RetryIncomplete {
 		for i, first := range run.Cases {
 			if first.RetryCause() == "" {
 				continue
 			}
-			if *archive != "" {
-				file := filepath.Join(*archive, first.InputSHA256)
+			if archive != "" {
+				file := filepath.Join(archive, first.InputSHA256)
 				if err := os.Rename(file+".txt", file+".first.txt"); err != nil {
-					return err
+					return opinions.Run{}, err
 				}
 			}
 			retry, err := opinions.Collect(context.Background(), source, packets[i:i+1], 1, ask)
 			if err != nil {
-				return err
+				return opinions.Run{}, err
 			}
 			run.Cases[i] = retry.Cases[0]
 			run.Cases[i].RetryReason = first.RetryCause()
 			run.Cases[i].ElapsedMS += first.ElapsedMS
 		}
 	}
-	if err = json.NewEncoder(out).Encode(run); err != nil {
+	return run, nil
+}
+
+func writeOpinions(out io.Writer, run opinions.Run) error {
+	if err := json.NewEncoder(out).Encode(run); err != nil {
 		return err
 	}
 	for _, o := range run.Cases {

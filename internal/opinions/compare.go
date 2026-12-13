@@ -7,6 +7,7 @@ import (
 )
 
 type Source struct {
+	PublicTickets   bool   `json:"public_tickets,omitempty"`
 	RetryIncomplete bool   `json:"retry_incomplete,omitempty"`
 	MaxTokens       int    `json:"max_tokens,omitempty"`
 	TimeoutSec      int    `json:"timeout_sec,omitempty"`

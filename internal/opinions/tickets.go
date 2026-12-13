@@ -67,16 +67,17 @@ func TrackerDocuments(r io.Reader) ([]Task, []Document, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	docs := []Document{{task.ID, task.scope(), "ticket", string(data)}}
+	origin := &Origin{"tracker", "reported"}
+	docs := []Document{{origin, task.ID, task.scope(), "ticket", string(data)}}
 	for _, part := range []struct{ name, value string }{{"summary", ticket.Summary}, {"description", ticket.Description}} {
 		if strings.TrimSpace(part.value) != "" {
-			docs = append(docs, Document{task.ID, task.scope(), part.name, part.value})
+			docs = append(docs, Document{origin, task.ID, task.scope(), part.name, knownOutcome.ReplaceAllString(part.value, "[masked]")})
 		}
 	}
 	return []Task{task}, docs, nil
 }
 
-func readTickets(r io.Reader, language, id string) ([]Task, error) {
+func ReadPublicTickets(r io.Reader, language, id string) ([]Task, error) {
 	var tickets []Task
 	seen := map[string]bool{}
 	scanner := bufio.NewScanner(r)
@@ -103,10 +104,6 @@ func readTickets(r io.Reader, language, id string) ([]Task, error) {
 		return nil, fmt.Errorf("no matching tickets")
 	}
 	return tickets, nil
-}
-
-func (t Task) urls() (string, string) {
-	return "https://cveawg.mitre.org/api/cve/" + t.CVE, "https://raw.githubusercontent.com/" + strings.TrimPrefix(t.Repo, "https://github.com/") + "/" + t.Revision + "/README.md"
 }
 
 type reportedProduct struct {
@@ -163,10 +160,9 @@ func noticeText(raw []byte, id string) (string, string, error) {
 
 type publication struct {
 	Receipt
-	text      string
-	metadata  string
-	id        string
-	alternate string
+	text     string
+	metadata string
+	id       string
 }
 
 func (p *publication) fetch(ctx context.Context, client *http.Client) error {
@@ -174,17 +170,9 @@ func (p *publication) fetch(ctx context.Context, client *http.Client) error {
 	if err != nil {
 		return err
 	}
-	if req.URL.Host == "api.github.com" {
-		req.Header.Set("Accept", "application/vnd.github.raw+json")
-	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
-	}
-	if resp.StatusCode == http.StatusNotFound && p.alternate != "" {
-		resp.Body.Close()
-		p.URL, p.alternate = p.alternate, ""
-		return p.fetch(ctx, client)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -198,13 +186,11 @@ func (p *publication) fetch(ctx context.Context, client *http.Client) error {
 	if len(raw) > limit || !utf8.Valid(raw) || len(strings.TrimSpace(string(raw))) == 0 {
 		return fmt.Errorf("empty, oversized or non-UTF-8 document")
 	}
-	text := string(raw)
-	if p.id != "" {
-		text, p.metadata, err = noticeText(raw, p.id)
-		if err != nil {
-			return err
-		}
+	text, meta, err := noticeText(raw, p.id)
+	if err != nil {
+		return err
 	}
+	p.metadata = meta
 	const preview = 32 << 10
 	if len(text) > preview {
 		text = strings.ToValidUTF8(text[:preview], "") + "\n[Document truncated]"
@@ -222,28 +208,34 @@ func (p *publication) fetch(ctx context.Context, client *http.Client) error {
 	return nil
 }
 
-func PublicDocuments(ctx context.Context, r io.Reader, language, id string, workers int, transport http.RoundTripper) ([]Task, []Document, []Receipt, error) {
-	tickets, err := readTickets(r, language, id)
-	if err != nil {
-		return nil, nil, nil, err
+func TicketDocuments(tickets []Task) []Document {
+	docs := make([]Document, 0, len(tickets))
+	for _, t := range tickets {
+		docs = append(docs, Document{&Origin{"input", "reported"}, t.ID, t.scope(), "ticket", t.scope()})
 	}
+	return docs
+}
+
+type PublicNotices struct {
+	Workers   int
+	Transport http.RoundTripper
+	Receipts  []Receipt
+}
+
+func (src *PublicNotices) Facts(tickets []Task) ([]Document, error) {
+	transport, workers := src.Transport, src.Workers
+	ctx := context.Background()
 	if workers < 1 {
-		return nil, nil, nil, fmt.Errorf("positive worker count required")
+		return nil, fmt.Errorf("positive worker count required")
 	}
 	client := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	cache := map[string]*publication{}
 	var jobs []*publication
 	for _, t := range tickets {
-		notice, readme := t.urls()
-		alternate := "https://api.github.com/repos/" + strings.TrimPrefix(t.Repo, "https://github.com/") + "/readme?ref=" + t.Revision
-		for _, p := range []*publication{
-			{Receipt: Receipt{URL: notice}, id: t.CVE},
-			{Receipt: Receipt{URL: readme}, alternate: alternate},
-		} {
-			if cache[p.URL] == nil {
-				cache[p.URL] = p
-				jobs = append(jobs, p)
-			}
+		if cache[t.CVE] == nil {
+			p := &publication{Receipt: Receipt{URL: "https://cveawg.mitre.org/api/cve/" + t.CVE}, id: t.CVE}
+			cache[t.CVE] = p
+			jobs = append(jobs, p)
 		}
 	}
 	var wg sync.WaitGroup
@@ -262,23 +254,16 @@ func PublicDocuments(ctx context.Context, r io.Reader, language, id string, work
 	}
 	close(queue)
 	wg.Wait()
-	var receipts []Receipt
+	src.Receipts = nil
 	for _, p := range jobs {
-		receipts = append(receipts, p.Receipt)
+		src.Receipts = append(src.Receipts, p.Receipt)
 	}
 	var docs []Document
 	for _, t := range tickets {
-		scope := t.scope()
-		notice, readme := t.urls()
-		docs = append(docs, Document{t.ID, scope, "ticket", scope})
-		for _, src := range []struct{ name, url string }{{"notice", notice}, {"readme", readme}} {
-			if p := cache[src.url]; p.Error == "" {
-				docs = append(docs, Document{t.ID, scope, src.name, p.text})
-				if p.metadata != "" {
-					docs = append(docs, Document{t.ID, scope, "notice_metadata", p.metadata})
-				}
-			}
+		p := cache[t.CVE]
+		if p.Error == "" {
+			docs = append(docs, noticeDocuments(t, "cve", p.text, p.metadata)...)
 		}
 	}
-	return tickets, docs, receipts, ctx.Err()
+	return docs, nil
 }

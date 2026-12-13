@@ -2,7 +2,6 @@ package main
 
 import (
 	"cmp"
-	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -29,6 +28,8 @@ func ticketOpinions(args []string, out io.Writer, transport http.RoundTripper) e
 	prepare := fs.Bool("prepare-only", false, "emit ready packets without a model call")
 	model := fs.String("model", cfg.AnalyzeModel, "model identifier")
 	include := fs.Bool("include-delivery", false, "include matched inventory and verified artifact digest in model input")
+	factsPath := fs.String("facts", "", "scope-bound build, deployment and measurement JSONL")
+	advisories := fs.String("advisories", "", "local CVE or OSV JSON by ID, no public requests")
 	var supply supplyFlags
 	supply.register(fs)
 	if err := fs.Parse(args); err != nil {
@@ -73,52 +74,57 @@ func ticketOpinions(args []string, out io.Writer, transport http.RoundTripper) e
 	start := time.Now()
 	var tasks []opinions.Task
 	var docs []opinions.Document
-	var receipts []opinions.Receipt
+	public := &opinions.PublicNotices{Workers: *workers, Transport: transport}
+	var providers []opinions.FactProvider
 	var err error
 	if *ticket != "" {
 		tasks, docs, err = opinions.TrackerDocuments(f)
 	} else {
-		tasks, docs, receipts, err = opinions.PublicDocuments(context.Background(), f, *language, *id, *workers, transport)
+		tasks, err = opinions.ReadPublicTickets(f, *language, *id)
+		docs = opinions.TicketDocuments(tasks)
 	}
 	if err != nil {
 		return err
 	}
-	if *dir != "" && receipts != nil {
-		if err = dest.save("sources.json", receipts); err != nil {
-			return err
-		}
+	if *factsPath != "" {
+		providers = append(providers, opinions.RecordedFacts{Path: *factsPath, Filter: *id != "" || *language != ""})
 	}
 	if withSupply {
 		coverage, err := supply.coverage(tasks)
 		if err != nil {
 			return err
 		}
-		facts, err := coverage.Documents(nil)
+		local, err := coverage.Facts(tasks)
 		if err != nil {
 			return err
-		}
-		for _, s := range coverage.Tickets {
-			if s.Artifact != nil {
-				facts = append(facts, opinions.Document{TaskID: s.ID, Scope: s.Scope, Source: "distribution", Text: "SHA-256 " + s.Artifact.Hash})
-			}
 		}
 		if *dir != "" {
 			if err = dest.save("coverage.json", coverage); err != nil {
 				return err
 			}
-			if err = dest.save("supply.json", facts); err != nil {
+			if err = dest.save("supply.json", local); err != nil {
 				return err
 			}
 		}
 		if *include {
-			docs = append(docs, facts...)
+			providers = append(providers, opinions.SuppliedFacts(local))
 		}
 	}
-	packets, err := opinions.Assemble(docs)
+	if *advisories != "" {
+		providers = append(providers, opinions.AdvisoryDirectory(*advisories))
+	} else if *input != "" {
+		providers = append(providers, public)
+	}
+	docs, packets, err := opinions.PrepareFacts(tasks, docs, providers...)
 	if err != nil {
 		return err
 	}
 	if *dir != "" {
+		if len(public.Receipts) > 0 {
+			if err = dest.save("sources.json", public.Receipts); err != nil {
+				return err
+			}
+		}
 		if err = dest.save("documents.json", docs); err != nil {
 			return err
 		}
@@ -127,7 +133,7 @@ func ticketOpinions(args []string, out io.Writer, transport http.RoundTripper) e
 		}
 	}
 	missing := 0
-	for _, s := range receipts {
+	for _, s := range public.Receipts {
 		if s.Error != "" {
 			missing++
 		}

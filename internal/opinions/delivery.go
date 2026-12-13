@@ -357,7 +357,7 @@ func (audit Coverage) Documents(base []Document) ([]Document, error) {
 			if err != nil {
 				return nil, err
 			}
-			result = append(result, Document{s.ID, s.Scope, "delivery", string(data)})
+			result = append(result, Document{&Origin{"cyclonedx", "artifact_digest_matched"}, s.ID, s.Scope, "delivery", string(data)})
 		}
 	}
 	return result, nil

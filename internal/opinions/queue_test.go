@@ -60,12 +60,12 @@ func TestDeliveryBindings(t *testing.T) {
 		if s.Inventory == nil || s.Artifact == nil || s.Artifact.Hash != hash || len(c.Requests) != 0 {
 			t.Fatal(s)
 		}
-		base := Document{task.ID, task.scope(), "ticket", "public"}
+		base := Document{nil, task.ID, task.scope(), "ticket", "public"}
 		docs, err := c.Documents([]Document{base})
 		if err != nil || len(docs) != 2 || strings.Contains(docs[1].Text, "private") || !strings.Contains(docs[1].Text, "local-module") {
 			t.Fatal(err, docs)
 		}
-		for _, bad := range [][]Document{{}, {base, base}, docs, {{task.ID, "elsewhere", "ticket", "text"}}} {
+		for _, bad := range [][]Document{{}, {base, base}, docs, {{nil, task.ID, "elsewhere", "ticket", "text"}}} {
 			if _, err = c.Documents(bad); err == nil {
 				t.Fatal("merged invalid documents")
 			}

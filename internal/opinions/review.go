@@ -48,9 +48,6 @@ func Review(r Run, docs []Document) (string, error) {
 				continue
 			}
 			fmt.Fprintf(&out, "\n%s · %s\n  %s\n", line(o.TaskID), line(o.Scope), line(o.Reason))
-			if r.PublicTickets && o.SourceSHA256["readme"] == "" {
-				fmt.Fprintln(&out, "  README этой ревизии недоступен.")
-			}
 			if o.Missing != "" {
 				fmt.Fprintf(&out, "  Не хватает данных — %s\n", line(o.Missing))
 			}

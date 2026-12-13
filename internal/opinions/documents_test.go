@@ -7,7 +7,7 @@ import (
 )
 
 func TestDocumentForecast(t *testing.T) {
-	rows := []Document{{"one", "a", "notice", "record"}, {"two", "b", "notice", "other"}, {"one", "a", "inventory", "list"}}
+	rows := []Document{{nil, "one", "a", "notice", "record"}, {nil, "two", "b", "notice", "other"}, {nil, "one", "a", "inventory", "list"}}
 	src := Source{Model: "demo", RunID: "first", Forecast: true}
 	ask := func(_ context.Context, instruction, body string) (string, string, error) {
 		if !strings.Contains(instruction, citedReply) || !strings.Contains(instruction, forecast) || strings.Contains(body, "other") == strings.Contains(body, "list") {
@@ -42,8 +42,8 @@ func TestDocumentForecast(t *testing.T) {
 }
 
 func TestDocumentBoundaries(t *testing.T) {
-	base := Document{"one", "a", "notice", "text"}
-	for _, extra := range []Document{base, {"one", "b", "inventory", "text"}, {"two", "a", " ", "text"}, {"one", "a", "extra", " "}} {
+	base := Document{nil, "one", "a", "notice", "text"}
+	for _, extra := range []Document{base, {nil, "one", "b", "inventory", "text"}, {nil, "two", "a", " ", "text"}, {nil, "one", "a", "extra", " "}} {
 		packets, err := Assemble([]Document{base, extra})
 		if err == nil {
 			_, err = Collect(t.Context(), Source{Model: "demo", RunID: "run"}, packets, 1, func(context.Context, string, string) (string, string, error) {

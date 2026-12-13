@@ -32,23 +32,16 @@ func TestOpinionsTicketWorkflow(t *testing.T) {
 		if r.Header.Get("Authorization") != "" {
 			t.Error("model auth sent to public endpoint")
 		}
-		body := "Public documentation."
-		switch r.URL.Host {
-		case "cveawg.mitre.org":
-			body = noticeExample
-		case "raw.githubusercontent.com":
-			if !strings.HasSuffix(r.URL.Path, "/0123456789012345678901234567890123456789/README.md") {
-				t.Error("unpinned document")
-			}
-		default:
+		if r.URL.Host != "cveawg.mitre.org" {
 			t.Error("unexpected host")
 		}
+		body := noticeExample
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		raw, _ := io.ReadAll(r.Body)
-		if !bytes.Contains(raw, []byte("describe limitations separately")) || bytes.Contains(raw, []byte("secret-")) || !bytes.Contains(raw, []byte("Public documentation.")) || !bytes.Contains(raw, []byte("Public description.")) {
+		if !bytes.Contains(raw, []byte("describe limitations separately")) || bytes.Contains(raw, []byte("secret-")) || bytes.Contains(raw, []byte("readme")) || !bytes.Contains(raw, []byte("Public description.")) {
 			t.Error("wrong public inputs")
 		}
 		io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"{\"verdict\":\"UNKNOWN\",\"reason\":\"gap\",\"sources\":[\"notice\"]}"}}]}`)
@@ -69,7 +62,7 @@ func TestOpinionsTicketWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	var run opinions.Run
-	if err := json.Unmarshal(out.Bytes(), &run); err != nil || len(run.Cases) != 2 || !run.PublicTickets || !run.Forecast || run.Cases[1].TaskID != "two" || docs.Load() != 2 || calls.Load() != 2 {
+	if err := json.Unmarshal(out.Bytes(), &run); err != nil || len(run.Cases) != 2 || !run.PublicTickets || !run.Forecast || run.Cases[1].TaskID != "two" || docs.Load() != 1 || calls.Load() != 2 {
 		t.Fatal(err, run, docs.Load(), calls.Load())
 	}
 	for _, name := range []string{"sources.json", "documents.json", "run.json", "packets.json"} {
@@ -83,7 +76,7 @@ func TestOpinionsTicketWorkflow(t *testing.T) {
 			t.Fatal("unexpected report", name)
 		}
 	}
-	if ticketOpinions(args, &out, client) == nil || docs.Load() != 2 {
+	if ticketOpinions(args, &out, client) == nil || docs.Load() != 1 {
 		t.Fatal("overwritten results")
 	}
 }
@@ -95,17 +88,18 @@ func TestOpinionsTicketBoundaries(t *testing.T) {
 		return &http.Response{StatusCode: 302, Header: http.Header{"Location": {"https://example.invalid/"}}, Body: io.NopCloser(strings.NewReader(""))}, nil
 	})
 	for _, extra := range []string{publicExample, strings.Replace(strings.Replace(publicExample, "one", "two", 1), "example/demo", "example/..", 1), `{"task_id":"two"}`, "invalid"} {
-		if _, _, _, err := opinions.PublicDocuments(t.Context(), strings.NewReader(publicExample+"\n"+extra), "", "", 1, client); err == nil || calls > 0 {
+		if _, err := opinions.ReadPublicTickets(strings.NewReader(publicExample+"\n"+extra), "", ""); err == nil || calls > 0 {
 			t.Fatal("accepted invalid batch")
 		}
 	}
-	_, rows, receipts, err := opinions.PublicDocuments(t.Context(), strings.NewReader(publicExample), "", "", 1, client)
-	if err != nil || len(rows) != 1 || len(receipts) != 2 || calls != 2 || receipts[0].Error == "" {
-		t.Fatal(err, calls)
-	}
-	packets, err := opinions.Assemble(rows)
+	tasks, err := opinions.ReadPublicTickets(strings.NewReader(publicExample), "", "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	provider := &opinions.PublicNotices{Workers: 1, Transport: client}
+	rows, packets, err := opinions.PrepareFacts(tasks, opinions.TicketDocuments(tasks), provider)
+	if err != nil || len(rows) != 1 || len(provider.Receipts) != 1 || calls != 1 || provider.Receipts[0].Error == "" {
+		t.Fatal(err, calls)
 	}
 	run, err := opinions.Collect(t.Context(), opinions.Source{RunID: "a", Model: "demo", PublicTickets: true, Forecast: true}, packets, 1, func(context.Context, string, string) (string, string, error) {
 		t.Fatal("sent missing notice")
@@ -120,26 +114,28 @@ func TestOpinionsTicketBoundaries(t *testing.T) {
 }
 
 func TestOpinionsTicketPublications(t *testing.T) {
-	client := publicTransport(func(r *http.Request) (*http.Response, error) {
-		code, body := 200, ""
-		switch r.URL.Host {
-		case "cveawg.mitre.org":
-			body = strings.Replace(noticeExample, "0000", "1111", 1)
-		case "raw.githubusercontent.com":
-			code = 404
-		case "api.github.com":
-			if r.URL.Query().Get("ref") != "0123456789012345678901234567890123456789" || r.Header.Get("Accept") != "application/vnd.github.raw+json" {
-				t.Error("wrong README fallback")
+	tasks, err := opinions.ReadPublicTickets(strings.NewReader(publicExample), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{strings.Replace(noticeExample, "0000", "1111", 1), strings.Replace(noticeExample, "Public description.", strings.Repeat("x", 33000), 1)} {
+		provider := &opinions.PublicNotices{Workers: 1, Transport: publicTransport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host != "cveawg.mitre.org" {
+				t.Error("unexpected external request")
 			}
-			body = strings.Repeat("x", 33000)
-		default:
-			t.Error("unexpected host")
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		rows, err := provider.Facts(tasks)
+		if err != nil || len(provider.Receipts) != 1 {
+			t.Fatal(err)
 		}
-		return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body))}, nil
-	})
-	_, rows, receipts, err := opinions.PublicDocuments(t.Context(), strings.NewReader(publicExample), "", "", 2, client)
-	if err != nil || len(rows) != 2 || rows[1].Source != "readme" || !receipts[1].Truncated || !strings.HasSuffix(rows[1].Text, "[Document truncated]") || receipts[0].Error == "" {
-		t.Fatal(err, receipts)
+		if len(body) > 33000 {
+			if len(rows) != 1 || !provider.Receipts[0].Truncated || !strings.HasSuffix(rows[0].Text, "[Document truncated]") {
+				t.Fatal("missing truncation marker")
+			}
+		} else if len(rows) != 0 || provider.Receipts[0].Error == "" {
+			t.Fatal("foreign notice")
+		}
 	}
 }
 
@@ -269,5 +265,45 @@ func TestTrackerForecastWithoutOutputDirectory(t *testing.T) {
 	var run opinions.Run
 	if err := json.Unmarshal(out.Bytes(), &run); err != nil || len(run.Cases) != 1 || run.Cases[0].Missing != "gap" || run.PublicTickets || run.Cases[0].TaskID != "one" {
 		t.Fatal(err, run)
+	}
+}
+
+func TestTicketLocalAdvisoryAndRecordedFacts(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "tickets")
+	facts := filepath.Join(dir, "facts")
+	task := strings.Replace(publicExample, "secret-label", "not_exploitable", 1)
+	scope := "https://github.com/example/demo@0123456789012345678901234567890123456789 CVE-2000-0000"
+	for path, body := range map[string]string{
+		input:                                    task,
+		facts:                                    fmt.Sprintf(`{"task_id":"one","scope":%q,"build":{"platform":"demo"}}`, scope),
+		filepath.Join(dir, "CVE-2000-0000.json"): noticeExample,
+	} {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	noNetwork := publicTransport(func(r *http.Request) (*http.Response, error) {
+		t.Error("unexpected public request")
+		return nil, fmt.Errorf("offline")
+	})
+	var out bytes.Buffer
+	args := []string{"--input", input, "--facts", facts, "--advisories", dir, "--prepare-only"}
+	if err := ticketOpinions(args, &out, noNetwork); err != nil {
+		t.Fatal(err)
+	}
+	var cards []opinions.Packet
+	if err := json.Unmarshal(out.Bytes(), &cards); err != nil || len(cards) != 1 {
+		t.Fatal(err)
+	}
+	p := cards[0]
+	if len(p.Documents) != 3 || p.Origins["notice"].Provider != "cve" || p.Origins["build"].Basis != "recorded" || strings.Contains(out.String(), "secret-") || strings.Contains(out.String(), "not_exploitable") {
+		t.Fatal(p)
+	}
+	if err := os.WriteFile(facts, []byte(`{"task_id":"one","scope":"different","build":{"module":"app"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ticketOpinions(append(args[:4], "--prepare-only"), io.Discard, noNetwork); err == nil {
+		t.Fatal("mismatched scope accepted")
 	}
 }

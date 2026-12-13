@@ -58,9 +58,7 @@ func (r Run) index() (map[string]Opinion, error) {
 		if strings.TrimSpace(o.TaskID) == "" || strings.TrimSpace(o.Scope) == "" || strings.TrimSpace(o.Reason) == "" {
 			return nil, fmt.Errorf("case %d requires task_id, scope and reason", i+1)
 		}
-		switch o.Verdict {
-		case "EXPLOITABLE", "NOT_AFFECTED", "UNKNOWN", "FAILED":
-		default:
+		if !validVerdict(o.Verdict) {
 			return nil, fmt.Errorf("%q: invalid verdict %q", o.TaskID, o.Verdict)
 		}
 		if _, ok := byID[o.TaskID]; ok {

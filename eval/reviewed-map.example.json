@@ -1,5 +1,5 @@
 {
- "comment": "Example mapping config for eval/gen_reviewed_corpus.py. The real config is private and lives outside the repo (point REVIEWED_MAP at it). All values below are synthetic.",
+ "comment": "Example mapping config for cmd/gen-reviewed-corpus. The real config is private and lives outside the repo (point REVIEWED_MAP at it). All values below are synthetic.",
  "product_version_field": "summary",
  "product_version_regex": "([\\d]+\\.[\\d.]+(?:-[a-zA-Z0-9.]+)?)\\s*$",
  "skip_packages": ["non-go-package-name"],

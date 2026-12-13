@@ -103,29 +103,45 @@ VEX требуется отдельное решение.
 
 ### Очередь для аналитика по архивным отчётам
 
-`review_queue.py` (Python 3.11+) собирает локальный отчёт из очереди
+`izyan opinions queue` собирает локальный отчёт из очереди
 VEX-Bench и сохранённых заключений. Одна строка соответствует одному
-тикету. Нужна выгрузка с путями
+тикету. Для `--archive` нужна выгрузка с путями
 `archive/<task_id>/cases/<task_id>/decision.json`. Если у архива есть
 `manifest.json`, его `tasks_sha256` должен совпасть с отпечатком всего
 файла задач до фильтрации. У каждого заключения проверяются полная
 ревизия и номер уведомления. Отсутствие отчёта сохраняется в очереди.
-Скрипт не получает исходные проекты и не создаёт первичные заключения.
+Команда работает с уже имеющимися материалами. Можно обойтись без
+`decision.json`. Выберите один источник — `--archive`, `--documents`
+или `--packets`. Для двух последних проверяется область каждого тикета.
+Готовая рекомендация без исходного заключения отмечена `independent`.
+Пример локальной сборки без обращений к модели
+
+```sh
+izyan opinions queue --input tasks.jsonl --documents run-1/documents.json \
+  --run run-1/run.json --out from-documents
+izyan opinions queue --input tasks.jsonl --packets run-1/packets.json \
+  --run run-1/run.json --decisions decisions.json --out reviewed
+```
+
+Сохранённые документы и карточки передаются как есть. Если в них уже
+есть локальные сведения, перед `--collect` проверьте, разрешена ли их
+передача модели. Для воспроизведения `opinions tickets` используйте
+сохранённый `--run`. Новый `queue --collect` использует общий режим
+прогноза для подготовленных материалов.
 
 **Повторная оценка.** Команда берёт описание из `advisory.summary` или
 `advisory.details` и тексты `claims[].statement`. В текстах утверждений
 маскируются явные обозначения прежнего вердикта. В запрос не включаются
 отдельные поля вердикта, проверки, эталона и ссылки на последующие правки.
 Текст может отражать выводы прежнего исследователя. Маскирование не
-является очисткой секретов. При `--collect` указанный исполняемый файл
-`izyan` передаст карточки настроенному шлюзу модели. Используйте этот
+является очисткой секретов. При `--collect` команда передаст карточки настроенному шлюзу модели. Используйте этот
 режим только для материалов, которые разрешено передавать на данный шлюз.
 Настройки подключения читаются из `LLM_BASE_URL` и `LLM_API_KEY`.
 
 ```sh
 LLM_ENABLED=1 LLM_TIMEOUT_SEC=210 LLM_MAX_TOKENS=16384 \
-  python3 eval/review_queue.py tasks.jsonl --archive archive \
-  --collect izyan --model deepseek-v4.1-flash --workers 3 --out first
+  izyan opinions queue --input tasks.jsonl --archive archive \
+  --collect --model deepseek-v4.1-flash --workers 3 --out first
 ```
 
 **Локальный разбор.** Откройте `first/review.html`. Фильтры позволяют
@@ -137,7 +153,7 @@ LLM_ENABLED=1 LLM_TIMEOUT_SEC=210 LLM_MAX_TOKENS=16384 \
 `--decisions` необязателен. Любому запуску нужен новый каталог вывода.
 
 ```sh
-python3 eval/review_queue.py tasks.jsonl --archive archive \
+izyan opinions queue --input tasks.jsonl --archive archive \
   --run first/run.json --decisions decisions.json --out reviewed
 ```
 
@@ -155,7 +171,10 @@ python3 eval/review_queue.py tasks.jsonl --archive archive \
 изменение, передачу на проверку и решение без рекомендации. Метрики
 по эталону находятся отдельно в `benchmark.json`. Для каждого языка
 `missing` показывает число отсутствующих записей, `observed` описывает
-только имеющиеся ответы. Результат с пропусками не характеризует весь набор.
+только имеющиеся ответы. После импорта решений поле `human` оценивает
+их отдельно от `proposal`. Передача на проверку (`review`) идёт в `abstain`,
+тикет без решения — в `missing`. Без размеченных ответов точность не
+рассчитывается. Результат с пропусками не характеризует весь набор.
 
 **Дополнительные факты.** При необходимости к команде можно добавить
 `--builds builds.jsonl --sbom-dir boms --artifacts distributions`.
@@ -169,15 +188,13 @@ SHA-256 без запуска и распаковки. При однозначн
 
 ### Оценка сохранённых ответов VEX-Bench
 
-`score_vex_archive.py` читает результаты локально. Нужен модуль
-`evaluate` из исходного VEX-Bench и зависимости его оценщика.
-Проверено на ревизии `80cddeac3132826bfd47227ad59b2e6618a681bd`.
-Скрипт не вызывает модель, не читает исследуемые проекты и не меняет решений.
+`izyan opinions score` читает результаты локально. Вычисления выполнены
+на Go. Контрольные результаты сверены с метриками VEX-Bench на ревизии `80cddeac3132826bfd47227ad59b2e6618a681bd`.
+Команда не вызывает модель, не читает исследуемые проекты и не меняет решений.
 
 ```sh
-export PYTHONPATH="$VEX_BENCH/src"
-python3 eval/score_vex_archive.py tasks.jsonl --language go --parsed parsed.jsonl
-python3 eval/score_vex_archive.py tasks.jsonl --language go --archive run
+izyan opinions score --input tasks.jsonl --language go --parsed parsed.jsonl
+izyan opinions score --input tasks.jsonl --language go --archive run
 ```
 
 Первый режим принимает штатный `parsed.jsonl`. Строки группируются
@@ -187,9 +204,9 @@ python3 eval/score_vex_archive.py tasks.jsonl --language go --archive run
 `tasks_sha256` всего файла задач. Массив `cases` должен соответствовать
 выбранному набору. Нужны `task_id`, `category` и `verdict`, при ошибке
 достаточно `task_id` и непустого `error`. Для прогнозов без категории
-используйте `score_opinions.py`.
+используйте `--run`.
 
-- `benchmark_binary` содержит матрицу бинарных исходов из штатного
+- `benchmark_binary` содержит матрицу бинарных исходов по правилам
   `compute_metrics`. Преобразование `to_binary` относит `uncertain`
   к отрицательному классу. Строки со сбоем учитываются отдельно.
 - `exact_category` считает точные совпадения с эталонной категорией.
@@ -244,13 +261,17 @@ CVE Program и имя публичного репозитория и ревиз�
 идентификатором запуска. В `sources.json` сохраняются адреса документов,
 SHA-256 использованных текстов и ошибки получения. В `documents.json`
 сохраняются входные записи. После прогноза добавляются `raw/` с ответами,
-`run.json` с результатами и `review.txt` с обзором для аналитика. JSON
+`run.json` с результатами, `review.txt` с обзором, `packets.json`,
+`queue.json` и интерактивный `review.html`. При передаче `--builds`,
+`--sbom-dir` или `--artifacts` данные поставки добавляются локально.
+В `benchmark.json` этого режима записывается только покрытие, поскольку
+`opinions tickets` игнорирует эталон. Для оценки используйте `score`. JSON
 дублируется в stdout. Сбои обработки дают ненулевой код после записи
 результатов. Для повторной локальной сборки обзора и оценки по эталону
 
 ```sh
 izyan opinions review --documents run-1/documents.json --run run-1/run.json
-python3 eval/score_opinions.py tasks.jsonl run-1/run.json --language go
+izyan opinions score --input tasks.jsonl --run run-1/run.json --language go
 ```
 
 Публичное описание продукта не удостоверяет состав конкретной поставки.
@@ -260,14 +281,14 @@ python3 eval/score_opinions.py tasks.jsonl run-1/run.json --language go
 
 ### Привязка состава поставки
 
-`eval/delivery.py` локально связывает сохранённые карточки с экспортом
-реестра сборок и CycloneDX JSON. Скрипт работает без сети и модели.
+`izyan opinions delivery` локально связывает сохранённые карточки с экспортом
+реестра сборок и CycloneDX JSON. Команда работает без сети и модели.
 Для проверки покрытия достаточно самой очереди. Без сведений о сборках
 каждая задача остаётся в отчёте с причиной пропуска.
 
 ```sh
-python3 eval/delivery.py tasks.jsonl --out coverage
-python3 eval/delivery.py tasks.jsonl --language go --builds builds.jsonl \
+izyan opinions delivery --input tasks.jsonl --out coverage
+izyan opinions delivery --input tasks.jsonl --language go --builds builds.jsonl \
   --sbom-dir boms --documents run-1/documents.json --out enriched
 ```
 
@@ -405,11 +426,11 @@ izyan opinions --a first.json --b second.json > comparison.json
 необязателен и фильтрует эталоны по `metadata.language`.
 
 ```sh
-python3 eval/score_opinions.py tasks.jsonl first.json --language go
-python3 eval/score_opinions.py tasks.jsonl comparison.json --language go
+izyan opinions score --input tasks.jsonl --run first.json --language go
+izyan opinions score --input tasks.jsonl --run comparison.json --language go
 ```
 
-Скрипт требует полного совпадения наборов задач. Для оценки пары приоритет
+Команда требует полного совпадения наборов задач. Для оценки пары приоритет
 получает любой положительный сигнал. Два отрицательных дают отрицательную
 рекомендацию. Из оставшихся пар сбой считается ошибкой, остальные остаются
 открытыми. Сравнение разных входов не оценивается. Любой ошибочный
@@ -461,7 +482,7 @@ LLM_ENABLED=1 LLM_ANALYZE_MODEL=deepseek-v4.1-flash \
 Укажите дополнительный файл флагом `--repeat` для каждого повтора.
 
 ```sh
-python3 eval/score_opinions.py tasks.jsonl first.json --language go \
+izyan opinions score --input tasks.jsonl --run first.json --language go \
   --repeat second.json --repeat third.json
 ```
 
@@ -617,9 +638,11 @@ PATH=$HOME/go/bin:$PATH VA_PRODUCT_REPO=<product-repo> izyan eval --corpus eval/
 Внешний референс-набор: решения по реальным тикетам триажа, уже разобранные человеком с обоснованием. Сырой экспорт — приватные трекер-данные и **не коммитится**; корпус генерируется локально:
 
 ```bash
-REVIEWED_MAP=<map.json> REVIEWED_RAW=<export.json> python3 eval/gen_reviewed_corpus.py
+REVIEWED_MAP=map.json REVIEWED_RAW=export.json go run ./cmd/gen-reviewed-corpus
 izyan eval --corpus eval/corpus-reviewed.json --case rev-<id>
 ```
+
+Для работы только с сохранёнными OSV-документами добавьте `--offline`. По умолчанию генератор запрашивает отсутствующие публичные идентификаторы у OSV.
 
 Всё, что идентифицирует источник — коды полей экспорта, имена компонентов, пути к репозиториям, таблица соответствия версий продуктов и ref'ов — находится в локальном конфиге маппинга и в сгенерированном корпусе; ни то, ни другое в репозиторий не входит. Схема задокументирована в [`eval/reviewed-map.example.json`](reviewed-map.example.json).
 

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -25,6 +24,8 @@ func ticketOpinions(args []string, out io.Writer, transport http.RoundTripper) e
 	workers := fs.Int("workers", 1, "maximum concurrent requests")
 	prepare := fs.Bool("prepare-only", false, "only retrieve public documents")
 	model := fs.String("model", cfg.AnalyzeModel, "model identifier")
+	var supply supplyFlags
+	supply.register(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -42,15 +43,10 @@ func ticketOpinions(args []string, out io.Writer, transport http.RoundTripper) e
 	if err := os.Mkdir(*dir, 0700); err != nil {
 		return err
 	}
-	write := func(name string, v any) error {
-		raw, err := json.Marshal(v)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(filepath.Join(*dir, name), raw, 0600)
-	}
+	dest := reviewDir(*dir)
+	write := dest.save
 	start := time.Now()
-	docs, receipts, err := opinions.PublicDocuments(context.Background(), f, *language, *workers, transport)
+	tasks, docs, receipts, err := opinions.PublicDocuments(context.Background(), f, *language, *workers, transport)
 	if err != nil {
 		return err
 	}
@@ -74,6 +70,17 @@ func ticketOpinions(args []string, out io.Writer, transport http.RoundTripper) e
 	if *prepare {
 		return nil
 	}
+	coverage, err := supply.coverage(tasks)
+	if err != nil {
+		return err
+	}
+	rows, packets, err := opinions.PrepareQueue(tasks, coverage, "", packets)
+	if err != nil {
+		return err
+	}
+	if err = write("packets.json", packets); err != nil {
+		return err
+	}
 	source := opinions.Source{RunID: filepath.Base(filepath.Clean(*dir)), Model: *model, Forecast: true, RetryIncomplete: true, PublicTickets: true, MaxTokens: cfg.MaxTokens, TimeoutSec: cfg.TimeoutSec}
 	run, err := requestOpinions(cfg, source, packets, *workers, filepath.Join(*dir, "raw"))
 	if err != nil {
@@ -87,6 +94,9 @@ func ticketOpinions(args []string, out io.Writer, transport http.RoundTripper) e
 		return err
 	}
 	if err = os.WriteFile(filepath.Join(*dir, "review.txt"), []byte(review), 0600); err != nil {
+		return err
+	}
+	if _, err = dest.report(tasks, rows, packets, run, nil); err != nil {
 		return err
 	}
 	return writeOpinions(out, run)

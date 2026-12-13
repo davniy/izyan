@@ -70,7 +70,7 @@ func TestOpinionsTicketWorkflow(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &run); err != nil || len(run.Cases) != 2 || !run.PublicTickets || !run.Forecast || run.Cases[1].TaskID != "two" || docs.Load() != 2 || calls.Load() != 2 {
 		t.Fatal(err, run, docs.Load(), calls.Load())
 	}
-	for _, name := range []string{"sources.json", "documents.json", "review.txt", "run.json"} {
+	for _, name := range []string{"sources.json", "documents.json", "review.txt", "run.json", "queue.json", "review.html", "packets.json"} {
 		b, err := os.ReadFile(filepath.Join(result, name))
 		if err != nil || len(b) == 0 || bytes.Contains(b, []byte("secret-")) {
 			t.Fatal(name, err)
@@ -88,11 +88,11 @@ func TestOpinionsTicketBoundaries(t *testing.T) {
 		return &http.Response{StatusCode: 302, Header: http.Header{"Location": {"https://example.invalid/"}}, Body: io.NopCloser(strings.NewReader(""))}, nil
 	})
 	for _, extra := range []string{publicExample, strings.Replace(strings.Replace(publicExample, "one", "two", 1), "example/demo", "example/..", 1), `{"task_id":"two"}`, "invalid"} {
-		if _, _, err := opinions.PublicDocuments(t.Context(), strings.NewReader(publicExample+"\n"+extra), "", 1, client); err == nil || calls > 0 {
+		if _, _, _, err := opinions.PublicDocuments(t.Context(), strings.NewReader(publicExample+"\n"+extra), "", 1, client); err == nil || calls > 0 {
 			t.Fatal("accepted invalid batch")
 		}
 	}
-	rows, receipts, err := opinions.PublicDocuments(t.Context(), strings.NewReader(publicExample), "", 1, client)
+	_, rows, receipts, err := opinions.PublicDocuments(t.Context(), strings.NewReader(publicExample), "", 1, client)
 	if err != nil || len(rows) != 1 || len(receipts) != 2 || calls != 2 || receipts[0].Error == "" {
 		t.Fatal(err, calls)
 	}
@@ -130,7 +130,7 @@ func TestOpinionsTicketPublications(t *testing.T) {
 		}
 		return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
-	rows, receipts, err := opinions.PublicDocuments(t.Context(), strings.NewReader(publicExample), "", 2, client)
+	_, rows, receipts, err := opinions.PublicDocuments(t.Context(), strings.NewReader(publicExample), "", 2, client)
 	if err != nil || len(rows) != 2 || rows[1].Source != "readme" || !receipts[1].Truncated || !strings.HasSuffix(rows[1].Text, "[Document truncated]") || receipts[0].Error == "" {
 		t.Fatal(err, receipts)
 	}

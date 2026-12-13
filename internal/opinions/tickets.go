@@ -15,16 +15,6 @@ import (
 	"unicode/utf8"
 )
 
-type ticket struct {
-	ID       string `json:"task_id"`
-	Product  string `json:"repo_url"`
-	Revision string `json:"commit_sha"`
-	Notice   string `json:"cve_id"`
-	Metadata struct {
-		Language string `json:"language"`
-	} `json:"metadata"`
-}
-
 type Receipt struct {
 	URL       string `json:"url"`
 	SHA256    string `json:"sha256,omitempty"`
@@ -36,23 +26,24 @@ var publicRepo = regexp.MustCompile(`^https://github\.com/[A-Za-z0-9][A-Za-z0-9-
 var fullRevision = regexp.MustCompile(`^[a-f0-9]{40}$`)
 var noticeID = regexp.MustCompile(`^CVE-[0-9]{4}-[0-9]{4,}$`)
 
-func readTickets(r io.Reader, language string) ([]ticket, error) {
-	var tickets []ticket
+func readTickets(r io.Reader, language string) ([]Task, error) {
+	var tickets []Task
 	seen := map[string]bool{}
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(nil, 1<<20)
 	for n := 1; scanner.Scan(); n++ {
-		var t ticket
+		var t Task
 		if err := json.Unmarshal(scanner.Bytes(), &t); err != nil {
 			return nil, fmt.Errorf("ticket line %d: %w", n, err)
 		}
 		if language != "" && !strings.EqualFold(language, t.Metadata.Language) {
 			continue
 		}
-		if strings.TrimSpace(t.ID) == "" || seen[t.ID] || !publicRepo.MatchString(t.Product) || !fullRevision.MatchString(t.Revision) || !noticeID.MatchString(t.Notice) {
+		if strings.TrimSpace(t.ID) == "" || seen[t.ID] || !publicRepo.MatchString(t.Repo) || !fullRevision.MatchString(t.Revision) || !noticeID.MatchString(t.CVE) {
 			return nil, fmt.Errorf("ticket line %d: require unique task_id, public GitHub repo_url, full commit_sha and cve_id", n)
 		}
 		seen[t.ID] = true
+		t.Truth, t.Category = "", ""
 		tickets = append(tickets, t)
 	}
 	if err := scanner.Err(); err != nil {
@@ -64,8 +55,8 @@ func readTickets(r io.Reader, language string) ([]ticket, error) {
 	return tickets, nil
 }
 
-func (t ticket) urls() (string, string) {
-	return "https://cveawg.mitre.org/api/cve/" + t.Notice, "https://raw.githubusercontent.com/" + strings.TrimPrefix(t.Product, "https://github.com/") + "/" + t.Revision + "/README.md"
+func (t Task) urls() (string, string) {
+	return "https://cveawg.mitre.org/api/cve/" + t.CVE, "https://raw.githubusercontent.com/" + strings.TrimPrefix(t.Repo, "https://github.com/") + "/" + t.Revision + "/README.md"
 }
 
 func noticeText(raw []byte, id string) (string, error) {
@@ -144,22 +135,22 @@ func (p *publication) fetch(ctx context.Context, client *http.Client) error {
 	return nil
 }
 
-func PublicDocuments(ctx context.Context, r io.Reader, language string, workers int, transport http.RoundTripper) ([]Document, []Receipt, error) {
+func PublicDocuments(ctx context.Context, r io.Reader, language string, workers int, transport http.RoundTripper) ([]Task, []Document, []Receipt, error) {
 	tickets, err := readTickets(r, language)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if workers < 1 {
-		return nil, nil, fmt.Errorf("positive worker count required")
+		return nil, nil, nil, fmt.Errorf("positive worker count required")
 	}
 	client := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	cache := map[string]*publication{}
 	var jobs []*publication
 	for _, t := range tickets {
 		notice, readme := t.urls()
-		alternate := "https://api.github.com/repos/" + strings.TrimPrefix(t.Product, "https://github.com/") + "/readme?ref=" + t.Revision
+		alternate := "https://api.github.com/repos/" + strings.TrimPrefix(t.Repo, "https://github.com/") + "/readme?ref=" + t.Revision
 		for _, p := range []*publication{
-			{Receipt: Receipt{URL: notice}, id: t.Notice},
+			{Receipt: Receipt{URL: notice}, id: t.CVE},
 			{Receipt: Receipt{URL: readme}, alternate: alternate},
 		} {
 			if cache[p.URL] == nil {
@@ -190,7 +181,7 @@ func PublicDocuments(ctx context.Context, r io.Reader, language string, workers 
 	}
 	var docs []Document
 	for _, t := range tickets {
-		scope := t.Product + "@" + t.Revision + " " + t.Notice
+		scope := t.scope()
 		notice, readme := t.urls()
 		docs = append(docs, Document{t.ID, scope, "ticket", scope})
 		for _, src := range []struct{ name, url string }{{"notice", notice}, {"readme", readme}} {
@@ -199,5 +190,5 @@ func PublicDocuments(ctx context.Context, r io.Reader, language string, workers 
 			}
 		}
 	}
-	return docs, receipts, ctx.Err()
+	return tickets, docs, receipts, ctx.Err()
 }

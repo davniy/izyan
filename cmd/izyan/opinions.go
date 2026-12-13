@@ -15,6 +15,14 @@ import (
 )
 
 func runOpinions(args []string, out io.Writer) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "score":
+			return scoreOpinions(args[1:], out)
+		case "delivery", "queue":
+			return prepareOpinions(args[0], args[1:], out)
+		}
+	}
 	if len(args) > 0 && args[0] == "tickets" {
 		return ticketOpinions(args[1:], out, nil)
 	}

@@ -51,7 +51,7 @@ details{border-block:1px solid #e6eaee;margin:15px 0}pre{white-space:pre-wrap;ov
 <script>
 const $=id=>document.getElementById(id)
 const {summary:s,tickets}=JSON.parse($('data').textContent)
-const states={changed:'Расхождение',new:'Новый ответ',open:'Открыт',same:'Совпадение',no_forecast:'Нет прогноза',no_material:'Нет материалов',no_report:'Нет отчёта'}
+const states={changed:'Расхождение',independent:'Без исходного решения',new:'Новый ответ',open:'Открыт',same:'Совпадение',no_forecast:'Нет прогноза',no_material:'Нет материалов',no_report:'Нет отчёта'}
 const labels={EXPLOITABLE:'Приоритет',NOT_AFFECTED:'К снятию',UNKNOWN:'Неясно',FAILED:'Сбой',priority:'Приоритет',dismiss:'Предложить снятие',review:'На проверку',...states}
 const supply={missing_build:'Нет привязки к сборке',conflicting_build:'Конфликт сборок',ambiguous_build:'Несколько сборок',missing_bom:'Нет SBOM',empty_bom:'Пустой SBOM',ambiguous_bom:'Несколько SBOM',matched:'SBOM привязан'}
 const add=(parent,tag,text='',cls='')=>{let e=document.createElement(tag);e.className=cls;e.textContent=text;parent.append(e);return e}
@@ -96,8 +96,10 @@ function panel(t){
  add(e,'p',t.original_summary||'Архивного заключения нет.')
  add(e,'h3','Рекомендация модели');badge(e,t.proposal)
  add(e,'p',t.reason||'Рекомендация отсутствует.')
+ if(t.missing_information)add(e,'p','Не хватает данных. '+t.missing_information,'muted')
+ if(t.sources?.length)add(e,'p','Использованные документы · '+t.sources.join(', '),'muted')
  const detail=add(e,'details');add(detail,'summary','Материалы и поставка')
- if(t.input_sha256)add(detail,'p','В карточке модели — описание уведомления и утверждения из архива ('+(t.statements||0)+'). Данные поставки показаны отдельно и в модель не отправлялись.','muted')
+ if(t.input_sha256&&t.original)add(detail,'p','В карточке модели — описание уведомления и утверждения из архива ('+(t.statements||0)+'). Данные поставки показаны отдельно и в модель не отправлялись.','muted')
  add(detail,'p',supply[t.supply.status])
  if(t.artifact)add(detail,'p','Дистрибутив · '+t.artifact.name+' · '+t.artifact.bytes+' байт. Проверено совпадение SHA-256.')
  else add(detail,'p','Дистрибутив не привязан.')

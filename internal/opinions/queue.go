@@ -2,7 +2,6 @@ package opinions
 
 import (
 	"bytes"
-	_ "embed"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -11,9 +10,6 @@ import (
 	"regexp"
 	"strings"
 )
-
-//go:embed review_queue.html
-var queueHTML string
 
 type Decision struct {
 	Action string `json:"action"`
@@ -66,14 +62,6 @@ type Summary struct {
 type Queue struct {
 	Summary Summary     `json:"summary"`
 	Rows    []ReviewRow `json:"tickets"`
-}
-
-func (q Queue) HTML() ([]byte, error) {
-	raw, err := json.Marshal(q)
-	if err != nil {
-		return nil, err
-	}
-	return bytes.Replace([]byte(queueHTML), []byte("__QUEUE__"), raw, 1), nil
 }
 
 func compact(value any) ([]byte, error) {

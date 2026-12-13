@@ -123,7 +123,7 @@ func TestArchiveReview(t *testing.T) {
 	if err != nil || b["go"].Proposal.Missing != 1 || b["go"].Proposal.Observed.Correct != 1 {
 		t.Fatal(err, b)
 	}
-	page, err := q.HTML()
+	page, err := json.Marshal(q)
 	if err != nil || bytes.Contains(page, []byte("prior </script>")) || bytes.Contains(page, []byte("ground_truth")) {
 		t.Fatal("unsafe review")
 	}

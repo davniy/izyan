@@ -2,8 +2,8 @@ package opinions
 
 import (
 	"bufio"
+	"cmp"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,20 +13,70 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/davniy/izyan/internal/tracker"
 )
 
 type Receipt struct {
-	URL       string `json:"url"`
-	SHA256    string `json:"sha256,omitempty"`
-	Truncated bool   `json:"truncated,omitempty"`
-	Error     string `json:"error,omitempty"`
+	URL            string `json:"url"`
+	SHA256         string `json:"sha256,omitempty"`
+	MetadataSHA256 string `json:"metadata_sha256,omitempty"`
+	Truncated      bool   `json:"truncated,omitempty"`
+	Error          string `json:"error,omitempty"`
 }
 
 var publicRepo = regexp.MustCompile(`^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$`)
 var fullRevision = regexp.MustCompile(`^[a-f0-9]{40}$`)
 var noticeID = regexp.MustCompile(`^CVE-[0-9]{4}-[0-9]{4,}$`)
 
-func readTickets(r io.Reader, language string) ([]Task, error) {
+func TrackerDocuments(r io.Reader) ([]Task, []Document, error) {
+	var record struct {
+		tracker.Ticket
+		Commit   string `json:"commit_sha"`
+		Artifact string `json:"artifact_sha256"`
+	}
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(&record); err != nil {
+		return nil, nil, err
+	}
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		return nil, nil, fmt.Errorf("expected a single tracker ticket")
+	}
+	ticket := record.Ticket
+	product := cmp.Or(strings.TrimSpace(ticket.Product), strings.TrimSpace(ticket.Component))
+	if strings.TrimSpace(ticket.ID) == "" || strings.TrimSpace(ticket.Vulnerability) == "" || product == "" {
+		return nil, nil, fmt.Errorf("ticket requires id, vulnerability and product or component")
+	}
+	if record.Commit != "" && !fullRevision.MatchString(record.Commit) {
+		return nil, nil, fmt.Errorf("invalid commit_sha")
+	}
+	if record.Artifact != "" {
+		if _, err := digest(record.Artifact); err != nil {
+			return nil, nil, err
+		}
+	}
+	task := Task{ID: ticket.ID, CVE: ticket.Vulnerability, Repo: ticket.Repo, Revision: record.Commit}
+	task.Metadata.Artifact = record.Artifact
+	task.localScope = product
+	if ref := cmp.Or(record.Commit, strings.TrimSpace(ticket.Release)); ref != "" {
+		task.localScope += "@" + ref
+	}
+	task.localScope += " " + ticket.Vulnerability
+	facts := tracker.Ticket{Product: ticket.Product, Component: ticket.Component, Release: ticket.Release, Module: ticket.Module, Package: ticket.Package, Version: ticket.Version, Vulnerability: ticket.Vulnerability}
+	data, err := json.Marshal(facts)
+	if err != nil {
+		return nil, nil, err
+	}
+	docs := []Document{{task.ID, task.scope(), "ticket", string(data)}}
+	for _, part := range []struct{ name, value string }{{"summary", ticket.Summary}, {"description", ticket.Description}} {
+		if strings.TrimSpace(part.value) != "" {
+			docs = append(docs, Document{task.ID, task.scope(), part.name, part.value})
+		}
+	}
+	return []Task{task}, docs, nil
+}
+
+func readTickets(r io.Reader, language, id string) ([]Task, error) {
 	var tickets []Task
 	seen := map[string]bool{}
 	scanner := bufio.NewScanner(r)
@@ -36,7 +86,7 @@ func readTickets(r io.Reader, language string) ([]Task, error) {
 		if err := json.Unmarshal(scanner.Bytes(), &t); err != nil {
 			return nil, fmt.Errorf("ticket line %d: %w", n, err)
 		}
-		if language != "" && !strings.EqualFold(language, t.Metadata.Language) {
+		if id != "" && t.ID != id || language != "" && !strings.EqualFold(language, t.Metadata.Language) {
 			continue
 		}
 		if strings.TrimSpace(t.ID) == "" || seen[t.ID] || !publicRepo.MatchString(t.Repo) || !fullRevision.MatchString(t.Revision) || !noticeID.MatchString(t.CVE) {
@@ -59,7 +109,13 @@ func (t Task) urls() (string, string) {
 	return "https://cveawg.mitre.org/api/cve/" + t.CVE, "https://raw.githubusercontent.com/" + strings.TrimPrefix(t.Repo, "https://github.com/") + "/" + t.Revision + "/README.md"
 }
 
-func noticeText(raw []byte, id string) (string, error) {
+type reportedProduct struct {
+	Vendor  string `json:"vendor,omitempty"`
+	Product string `json:"product,omitempty"`
+	Package string `json:"packageName,omitempty"`
+}
+
+func noticeText(raw []byte, id string) (string, string, error) {
 	var record struct {
 		Metadata struct {
 			ID    string `json:"cveId"`
@@ -68,23 +124,47 @@ func noticeText(raw []byte, id string) (string, error) {
 		Containers struct {
 			CNA struct {
 				Descriptions []struct{ Lang, Value string }
+				Title        string
+				Affected     []reportedProduct
 			}
 		}
 	}
 	if json.Unmarshal(raw, &record) != nil || record.Metadata.ID != id || record.Metadata.State != "PUBLISHED" {
-		return "", fmt.Errorf("missing or mismatched published notice")
+		return "", "", fmt.Errorf("missing or mismatched published notice")
 	}
-	for _, d := range record.Containers.CNA.Descriptions {
+	cna := record.Containers.CNA
+	description := ""
+	for _, d := range cna.Descriptions {
 		if (d.Lang == "en" || strings.HasPrefix(d.Lang, "en-")) && strings.TrimSpace(d.Value) != "" {
-			return d.Value, nil
+			description = d.Value
+			break
 		}
 	}
-	return "", fmt.Errorf("missing English description")
+	if description == "" {
+		return "", "", fmt.Errorf("missing English description")
+	}
+	var products []reportedProduct
+	seen := map[reportedProduct]bool{}
+	for _, p := range cna.Affected {
+		if (p.Product != "" || p.Package != "") && !seen[p] {
+			products = append(products, p)
+			seen[p] = true
+		}
+	}
+	if len(products) == 0 && cna.Title == "" {
+		return description, "", nil
+	}
+	details, err := json.Marshal(struct {
+		Title    string            `json:"title,omitempty"`
+		Products []reportedProduct `json:"products_in_notice,omitempty"`
+	}{cna.Title, products})
+	return description, string(details), err
 }
 
 type publication struct {
 	Receipt
 	text      string
+	metadata  string
 	id        string
 	alternate string
 }
@@ -120,7 +200,7 @@ func (p *publication) fetch(ctx context.Context, client *http.Client) error {
 	}
 	text := string(raw)
 	if p.id != "" {
-		text, err = noticeText(raw, p.id)
+		text, p.metadata, err = noticeText(raw, p.id)
 		if err != nil {
 			return err
 		}
@@ -131,12 +211,19 @@ func (p *publication) fetch(ctx context.Context, client *http.Client) error {
 		p.Truncated = true
 	}
 	p.text = text
-	p.SHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(text)))
+	p.SHA256 = hashBytes([]byte(text))
+	if len(p.metadata) > preview {
+		p.metadata = ""
+		p.Truncated = true
+	}
+	if p.metadata != "" {
+		p.MetadataSHA256 = hashBytes([]byte(p.metadata))
+	}
 	return nil
 }
 
-func PublicDocuments(ctx context.Context, r io.Reader, language string, workers int, transport http.RoundTripper) ([]Task, []Document, []Receipt, error) {
-	tickets, err := readTickets(r, language)
+func PublicDocuments(ctx context.Context, r io.Reader, language, id string, workers int, transport http.RoundTripper) ([]Task, []Document, []Receipt, error) {
+	tickets, err := readTickets(r, language, id)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -187,6 +274,9 @@ func PublicDocuments(ctx context.Context, r io.Reader, language string, workers 
 		for _, src := range []struct{ name, url string }{{"notice", notice}, {"readme", readme}} {
 			if p := cache[src.url]; p.Error == "" {
 				docs = append(docs, Document{t.ID, scope, src.name, p.text})
+				if p.metadata != "" {
+					docs = append(docs, Document{t.ID, scope, "notice_metadata", p.metadata})
+				}
 			}
 		}
 	}

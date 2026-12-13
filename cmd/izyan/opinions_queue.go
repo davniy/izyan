@@ -41,17 +41,10 @@ func (d reviewDir) report(tasks []opinions.Task, rows []opinions.ReviewRow, pack
 	if err != nil {
 		return q.Summary, err
 	}
-	page, err := q.HTML()
-	if err != nil {
-		return q.Summary, err
-	}
 	if err = d.save("queue.json", q); err != nil {
 		return q.Summary, err
 	}
-	if err = d.save("benchmark.json", benchmark); err != nil {
-		return q.Summary, err
-	}
-	return q.Summary, os.WriteFile(filepath.Join(string(d), "review.html"), page, 0600)
+	return q.Summary, d.save("benchmark.json", benchmark)
 }
 
 type supplyFlags struct{ builds, boms, files string }

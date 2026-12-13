@@ -13,19 +13,25 @@ import (
 )
 
 type Task struct {
-	ID       string `json:"task_id"`
-	Repo     string `json:"repo_url"`
-	Revision string `json:"commit_sha"`
-	CVE      string `json:"cve_id"`
-	Truth    string `json:"ground_truth"`
-	Category string `json:"ground_truth_category"`
-	Metadata struct {
+	localScope string
+	ID         string `json:"task_id"`
+	Repo       string `json:"repo_url"`
+	Revision   string `json:"commit_sha"`
+	CVE        string `json:"cve_id"`
+	Truth      string `json:"ground_truth"`
+	Category   string `json:"ground_truth_category"`
+	Metadata   struct {
 		Language string `json:"language"`
 		Artifact string `json:"artifact_sha256"`
 	} `json:"metadata"`
 }
 
-func (t Task) scope() string { return t.Repo + "@" + t.Revision + " " + t.CVE }
+func (t Task) scope() string {
+	if t.localScope != "" {
+		return t.localScope
+	}
+	return t.Repo + "@" + t.Revision + " " + t.CVE
+}
 
 func decodeRecords[T any](r io.Reader, apply func(T) error) error {
 	dec := json.NewDecoder(r)
@@ -210,7 +216,10 @@ func (c catalog) addFile(path string) error {
 }
 
 func (c catalog) match(t Task, s *Supply) (string, error) {
-	if strings.TrimSpace(t.Repo) == "" || !fullRevision.MatchString(t.Revision) {
+	if t.localScope != "" && (t.Repo == "" || t.Revision == "") && t.Metadata.Artifact == "" {
+		return "missing_build", nil
+	}
+	if t.localScope == "" && (strings.TrimSpace(t.Repo) == "" || !fullRevision.MatchString(t.Revision)) {
 		return "", fmt.Errorf("invalid ticket revision")
 	}
 	ids := c.builds[buildKey{t.Repo, t.Revision}]

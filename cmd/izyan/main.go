@@ -76,7 +76,8 @@ func usage() {
   izyan opinions delivery --input tasks.jsonl --out dir [--builds catalog.jsonl] [--sbom-dir dir] [--artifacts dir] [--documents docs.json]
   izyan opinions queue --input tasks.jsonl --out dir (--archive dir | --packets packets.json | --documents docs.json) (--run run.json | --collect) [--decisions decisions.json]
   izyan opinions score --input tasks.jsonl (--run run.json [--repeat run2.json] | --archive dir | --parsed parsed.jsonl) [--language go]
-  izyan opinions tickets --input tickets.jsonl --out dir [--language go] [--model id] [--workers n] [--prepare-only]  # public notices and pinned README
+  izyan opinions tickets (--ticket ticket.json | --input tasks.jsonl) [--ticket-id id] [--language go] [--out dir] [--model id] [--workers n] [--prepare-only]
+                         [--builds catalog.jsonl] [--sbom-dir dir] [--artifacts dir] [--include-delivery]  # - reads stdin
   izyan opinions collect (--input packets.json | --documents documents.json) --run-id name --model id [--workers n] [--forecast] [--retry-incomplete]
   izyan opinions review --run run.json --documents documents.json  # offline analyst review
   izyan opinions --a first.json --b second.json  # compare saved opinions for analyst review

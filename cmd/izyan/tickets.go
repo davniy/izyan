@@ -1,7 +1,9 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -18,47 +20,111 @@ import (
 func ticketOpinions(args []string, out io.Writer, transport http.RoundTripper) error {
 	cfg := llm.ConfigFromEnv()
 	fs := flag.NewFlagSet("opinions tickets", flag.ContinueOnError)
-	input := fs.String("input", "", "public ticket JSONL")
-	dir := fs.String("out", "", "new directory for documents and results")
-	language := fs.String("language", "", "filter by metadata.language")
+	input := fs.String("input", "", "public ticket JSONL or -")
+	ticket := fs.String("ticket", "", "one local tracker JSON object or -")
+	id := fs.String("ticket-id", "", "select a public task_id before requesting documents")
+	dir := fs.String("out", "", "optional new directory for audit records")
+	language := fs.String("language", "", "filter public tickets by metadata.language")
 	workers := fs.Int("workers", 1, "maximum concurrent requests")
-	prepare := fs.Bool("prepare-only", false, "only retrieve public documents")
+	prepare := fs.Bool("prepare-only", false, "emit ready packets without a model call")
 	model := fs.String("model", cfg.AnalyzeModel, "model identifier")
+	include := fs.Bool("include-delivery", false, "include matched inventory and verified artifact digest in model input")
 	var supply supplyFlags
 	supply.register(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *input == "" || *dir == "" || *workers < 1 || fs.NArg() != 0 {
-		return fmt.Errorf("provide --input, --out and positive workers")
+	if !onePath(*input, *ticket) || *workers < 1 || fs.NArg() != 0 {
+		return fmt.Errorf("provide one of --ticket or --input and positive workers")
+	}
+	if *ticket != "" && (*language != "" || *id != "") {
+		return fmt.Errorf("--language and --ticket-id apply only to --input")
+	}
+	withSupply := supply != (supplyFlags{})
+	if *include && !withSupply {
+		return fmt.Errorf("--include-delivery requires local supply data")
+	}
+	if withSupply && !*include && *dir == "" {
+		return fmt.Errorf("specify --out to keep supply data local or --include-delivery to include it in packets")
 	}
 	if !*prepare && (!cfg.Enabled || cfg.BaseURL == "" || strings.TrimSpace(*model) == "") {
 		return fmt.Errorf("provide LLM_ENABLED=1, LLM_BASE_URL and --model")
 	}
-	f, err := os.Open(*input)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if err := os.Mkdir(*dir, 0700); err != nil {
-		return err
+
+	f := os.Stdin
+	if path := cmp.Or(*input, *ticket); path != "-" {
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		f = file
 	}
 	dest := reviewDir(*dir)
-	write := dest.save
+	runID := time.Now().UTC().Format("20060102T150405.000000000Z")
+	archive := ""
+	if *dir != "" {
+		if err := os.Mkdir(*dir, 0700); err != nil {
+			return err
+		}
+		runID = filepath.Base(filepath.Clean(*dir))
+		archive = filepath.Join(*dir, "raw")
+	}
 	start := time.Now()
-	tasks, docs, receipts, err := opinions.PublicDocuments(context.Background(), f, *language, *workers, transport)
+	var tasks []opinions.Task
+	var docs []opinions.Document
+	var receipts []opinions.Receipt
+	var err error
+	if *ticket != "" {
+		tasks, docs, err = opinions.TrackerDocuments(f)
+	} else {
+		tasks, docs, receipts, err = opinions.PublicDocuments(context.Background(), f, *language, *id, *workers, transport)
+	}
 	if err != nil {
 		return err
 	}
-	if err = write("sources.json", receipts); err != nil {
-		return err
+	if *dir != "" && receipts != nil {
+		if err = dest.save("sources.json", receipts); err != nil {
+			return err
+		}
 	}
-	if err = write("documents.json", docs); err != nil {
-		return err
+	if withSupply {
+		coverage, err := supply.coverage(tasks)
+		if err != nil {
+			return err
+		}
+		facts, err := coverage.Documents(nil)
+		if err != nil {
+			return err
+		}
+		for _, s := range coverage.Tickets {
+			if s.Artifact != nil {
+				facts = append(facts, opinions.Document{TaskID: s.ID, Scope: s.Scope, Source: "distribution", Text: "SHA-256 " + s.Artifact.Hash})
+			}
+		}
+		if *dir != "" {
+			if err = dest.save("coverage.json", coverage); err != nil {
+				return err
+			}
+			if err = dest.save("supply.json", facts); err != nil {
+				return err
+			}
+		}
+		if *include {
+			docs = append(docs, facts...)
+		}
 	}
 	packets, err := opinions.Assemble(docs)
 	if err != nil {
 		return err
+	}
+	if *dir != "" {
+		if err = dest.save("documents.json", docs); err != nil {
+			return err
+		}
+		if err = dest.save("packets.json", packets); err != nil {
+			return err
+		}
 	}
 	missing := 0
 	for _, s := range receipts {
@@ -68,36 +134,17 @@ func ticketOpinions(args []string, out io.Writer, transport http.RoundTripper) e
 	}
 	fmt.Fprintf(os.Stderr, "tickets=%d documents=%d unavailable=%d preparation=%s\n", len(packets), len(docs), missing, time.Since(start).Round(time.Millisecond))
 	if *prepare {
-		return nil
+		return json.NewEncoder(out).Encode(packets)
 	}
-	coverage, err := supply.coverage(tasks)
+	source := opinions.Source{RunID: runID, Model: *model, Forecast: true, RetryIncomplete: true, PublicTickets: *input != "", MaxTokens: cfg.MaxTokens, TimeoutSec: cfg.TimeoutSec}
+	run, err := requestOpinions(cfg, source, packets, *workers, archive)
 	if err != nil {
 		return err
 	}
-	rows, packets, err := opinions.PrepareQueue(tasks, coverage, "", packets)
-	if err != nil {
-		return err
-	}
-	if err = write("packets.json", packets); err != nil {
-		return err
-	}
-	source := opinions.Source{RunID: filepath.Base(filepath.Clean(*dir)), Model: *model, Forecast: true, RetryIncomplete: true, PublicTickets: true, MaxTokens: cfg.MaxTokens, TimeoutSec: cfg.TimeoutSec}
-	run, err := requestOpinions(cfg, source, packets, *workers, filepath.Join(*dir, "raw"))
-	if err != nil {
-		return err
-	}
-	if err = write("run.json", run); err != nil {
-		return err
-	}
-	review, err := opinions.Review(run, docs)
-	if err != nil {
-		return err
-	}
-	if err = os.WriteFile(filepath.Join(*dir, "review.txt"), []byte(review), 0600); err != nil {
-		return err
-	}
-	if _, err = dest.report(tasks, rows, packets, run, nil); err != nil {
-		return err
+	if *dir != "" {
+		if err = dest.save("run.json", run); err != nil {
+			return err
+		}
 	}
 	return writeOpinions(out, run)
 }

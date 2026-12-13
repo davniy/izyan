@@ -71,9 +71,13 @@ def score_repeats(tasks, reports):
         inputs = {r["task_id"]: (r["scope"], r.get("input_sha256")) for r in rows}
         if any(not digest for _, digest in inputs.values()):
             raise ValueError("missing input fingerprint")
-        identity = (report["model"], report.get("forecast", False), inputs)
+        identity = (
+            report["model"], report.get("forecast", False), report.get("brief", False),
+            report.get("max_tokens"), report.get("timeout_sec"), report.get("reasoning_effort"),
+            report.get("retry_length", False), report.get("retry_incomplete", False), inputs,
+        )
         if reference is not None and reference != identity:
-            raise ValueError("changed model, mode, scope or material between repeats")
+            raise ValueError("changed model, mode, budget, scope or material between repeats")
         reference = identity
         runs[run_id] = summarize(results)
         for key, result in results.items():

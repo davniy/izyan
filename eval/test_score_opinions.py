@@ -30,6 +30,9 @@ class Scores(unittest.TestCase):
         run = dict(run_id="one", model="model", cases=[row])
         other = dict(run, run_id="two")
         for changed in [run, dict(other, model="other"), dict(other, forecast=True),
+                        dict(other, max_tokens=16384), dict(other, timeout_sec=210),
+                        dict(other, retry_length=True), dict(other, retry_incomplete=True),
+                        dict(other, brief=True), dict(other, reasoning_effort="low"),
                         dict(other, cases=[dict(row, scope="other")]),
                         dict(other, cases=[dict(row, input_sha256="b" * 64)]),
                         dict(other, cases=[self.a])]:

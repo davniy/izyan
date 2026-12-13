@@ -7,9 +7,12 @@ import (
 )
 
 type Source struct {
-	RunID    string `json:"run_id"`
-	Model    string `json:"model"`
-	Forecast bool   `json:"forecast,omitempty"`
+	RetryIncomplete bool   `json:"retry_incomplete,omitempty"`
+	MaxTokens       int    `json:"max_tokens,omitempty"`
+	TimeoutSec      int    `json:"timeout_sec,omitempty"`
+	RunID           string `json:"run_id"`
+	Model           string `json:"model"`
+	Forecast        bool   `json:"forecast,omitempty"`
 }
 
 type Run struct {
@@ -18,12 +21,14 @@ type Run struct {
 }
 
 type Opinion struct {
-	TaskID      string `json:"task_id"`
-	Scope       string `json:"scope"`
-	Verdict     string `json:"verdict"`
-	Reason      string `json:"reason"`
-	InputSHA256 string `json:"input_sha256,omitempty"`
-	ElapsedMS   int64  `json:"elapsed_ms,omitempty"`
+	RetryReason  string `json:"retry_reason,omitempty"`
+	FinishReason string `json:"finish_reason,omitempty"`
+	TaskID       string `json:"task_id"`
+	Scope        string `json:"scope"`
+	Verdict      string `json:"verdict"`
+	Reason       string `json:"reason"`
+	InputSHA256  string `json:"input_sha256,omitempty"`
+	ElapsedMS    int64  `json:"elapsed_ms,omitempty"`
 }
 
 type Pair struct {

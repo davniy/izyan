@@ -58,8 +58,30 @@ func TestCollectIncompleteReplies(t *testing.T) {
 		{`{"verdict":"NOT_AFFECTED","reason":"one"}{}`, "stop", nil},
 	} {
 		got := collectOne(t.Context(), Packet{"one", "s", "material"}, assessment, func(context.Context, string, string) (string, string, error) { return tc.raw, tc.finish, tc.err })
-		if got.Verdict != "FAILED" || got.Reason == "" || strings.Contains(got.Reason, "private") {
+		if got.FinishReason != tc.finish || got.Verdict != "FAILED" || got.Reason == "" || strings.Contains(got.Reason, "private") {
 			t.Fatal(got)
+		}
+	}
+}
+
+func TestCollectRetryCause(t *testing.T) {
+	for _, tc := range []struct{ raw, finish, want string }{
+		{`{"verdict":"UNKNOWN"}`, "stop", ""},
+		{`{"verdict":"other","reason":"text"}`, "stop", ""},
+		{`{"verdict":"UNKNOWN","reason":"invalid JSON"}`, "stop", ""},
+		{"broken", "content_filter", ""},
+		{"broken", "stop", "invalid_json"},
+		{"partial", "length", "length"},
+	} {
+		got := collectOne(t.Context(), Packet{"task", "s", "record"}, assessment, func(context.Context, string, string) (string, string, error) {
+			return tc.raw, tc.finish, nil
+		})
+		if got.RetryCause() != tc.want {
+			t.Fatal(tc, got)
+		}
+		got.RetryReason = "length"
+		if got.RetryCause() != "" {
+			t.Fatal("second retry")
 		}
 	}
 }

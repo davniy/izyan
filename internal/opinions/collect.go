@@ -62,6 +62,9 @@ func collectOne(ctx context.Context, p Packet, mode string, ask Complete) Opinio
 	start := time.Now()
 	reply, finish, err := ask(ctx, instruction+mode+format, string(body))
 	o.ElapsedMS = time.Since(start).Milliseconds()
+	if err == nil {
+		o.FinishReason = finish
+	}
 	reply = strings.TrimSpace(reply)
 	if strings.HasPrefix(reply, "```json") && strings.HasSuffix(reply, "```") {
 		reply = strings.TrimSuffix(strings.TrimPrefix(reply, "```json"), "```")
@@ -75,7 +78,9 @@ func collectOne(ctx context.Context, p Packet, mode string, ask Complete) Opinio
 		o.Reason = "model request failed"
 	case finish != "stop":
 		o.Reason = "incomplete reply"
-	case json.Unmarshal([]byte(strings.TrimSpace(reply)), &a) != nil || strings.TrimSpace(a.Reason) == "":
+	case !json.Valid([]byte(reply)):
+		o.Reason = malformedJSON
+	case json.Unmarshal([]byte(reply), &a) != nil || strings.TrimSpace(a.Reason) == "":
 		o.Reason = "invalid reply"
 	case a.Verdict == "EXPLOITABLE" || a.Verdict == "NOT_AFFECTED" || a.Verdict == "UNKNOWN":
 		o.Verdict, o.Reason = a.Verdict, a.Reason
@@ -83,4 +88,20 @@ func collectOne(ctx context.Context, p Packet, mode string, ask Complete) Opinio
 		o.Reason = "invalid verdict"
 	}
 	return o
+}
+
+const malformedJSON = "invalid JSON"
+
+// RetryCause identifies incomplete model output without revisiting a decision.
+func (o Opinion) RetryCause() string {
+	if o.Verdict != "FAILED" || o.RetryReason != "" {
+		return ""
+	}
+	if o.FinishReason == "length" {
+		return "length"
+	}
+	if o.FinishReason == "stop" && o.Reason == malformedJSON {
+		return "invalid_json"
+	}
+	return ""
 }

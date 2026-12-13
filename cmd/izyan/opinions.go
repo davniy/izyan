@@ -64,6 +64,7 @@ func readOpinionJSON(path string, target any) error {
 
 func collectOpinions(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("opinions collect", flag.ContinueOnError)
+	retryIncomplete := fs.Bool("retry-incomplete", false, "retry once on a token limit or malformed JSON")
 	forecast := fs.Bool("forecast", false, "predict analyst disposition for evaluation only")
 	archive := fs.String("archive", "", "new directory for raw replies")
 	input := fs.String("input", "", "JSON array of scope-bound records")
@@ -96,9 +97,33 @@ func collectOpinions(args []string, out io.Writer) error {
 		}
 		return raw, finish, err
 	}
-	run, err := opinions.Collect(context.Background(), opinions.Source{RunID: *id, Model: *model, Forecast: *forecast}, packets, *workers, ask)
+	source := opinions.Source{
+		RunID: *id, Model: *model, Forecast: *forecast,
+		RetryIncomplete: *retryIncomplete, MaxTokens: cfg.MaxTokens, TimeoutSec: cfg.TimeoutSec,
+	}
+	run, err := opinions.Collect(context.Background(), source, packets, *workers, ask)
 	if err != nil {
 		return err
+	}
+	if *retryIncomplete {
+		for i, first := range run.Cases {
+			if first.RetryCause() == "" {
+				continue
+			}
+			if *archive != "" {
+				file := filepath.Join(*archive, first.InputSHA256)
+				if err := os.Rename(file+".txt", file+".first.txt"); err != nil {
+					return err
+				}
+			}
+			retry, err := opinions.Collect(context.Background(), source, packets[i:i+1], 1, ask)
+			if err != nil {
+				return err
+			}
+			run.Cases[i] = retry.Cases[0]
+			run.Cases[i].RetryReason = first.RetryCause()
+			run.Cases[i].ElapsedMS += first.ElapsedMS
+		}
 	}
 	if err = json.NewEncoder(out).Encode(run); err != nil {
 		return err

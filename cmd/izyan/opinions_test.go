@@ -61,6 +61,8 @@ func TestOpinionsCollectCLI(t *testing.T) {
 	t.Setenv("LLM_ENABLED", "1")
 	t.Setenv("LLM_BASE_URL", srv.URL)
 	t.Setenv("LLM_API_KEY", "test")
+	t.Setenv("LLM_MAX_TOKENS", "8192")
+	t.Setenv("LLM_TIMEOUT_SEC", "210")
 	dir := t.TempDir()
 	input, archive := filepath.Join(dir, "input.json"), filepath.Join(dir, "raw")
 	args := []string{"collect", "--model", "demo", "--input", input, "--run-id", "one", "--archive", archive}
@@ -82,10 +84,63 @@ func TestOpinionsCollectCLI(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &result); err != nil || len(result.Cases) != 1 || result.Cases[0].Verdict != "UNKNOWN" {
 		t.Fatal(err, out.String())
 	}
+	if result.MaxTokens != 8192 || result.TimeoutSec != 210 || result.Cases[0].FinishReason != "stop" {
+		t.Fatal("missing response metadata")
+	}
 	if _, err := os.Stat(filepath.Join(archive, result.Cases[0].InputSHA256+".txt")); err != nil {
 		t.Fatal(err)
 	}
 	if err := runOpinions(args, &out); err == nil || calls != 1 {
 		t.Fatal("archive overwritten")
+	}
+}
+
+func TestOpinionsRetryIncomplete(t *testing.T) {
+	dir := t.TempDir()
+	input, archive := filepath.Join(dir, "in"), filepath.Join(dir, "raw")
+	if err := os.WriteFile(input, []byte(`[{"task_id":"one","scope":"scope","material":"record"},{"task_id":"two","scope":"scope","material":"keep"},{"task_id":"three","scope":"scope","material":"retry"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 3 {
+			io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"partial"}}]}`)
+			return
+		}
+		if calls == 2 || calls == 5 {
+			io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"{\"verdict\":\"UNKNOWN\",\"reason\":\"missing\"}"}}]}`)
+			return
+		}
+		io.WriteString(w, `{"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}`)
+	}))
+	defer srv.Close()
+	t.Setenv("LLM_ENABLED", "1")
+	t.Setenv("LLM_BASE_URL", srv.URL)
+	t.Setenv("LLM_API_KEY", "test")
+	var out bytes.Buffer
+	err := runOpinions([]string{"collect", "--model", "demo", "--input", input, "--run-id", "one", "--archive", archive, "--retry-incomplete"}, &out)
+	if err == nil || calls != 5 {
+		t.Fatal(err, calls)
+	}
+	var run opinions.Run
+	if err := json.Unmarshal(out.Bytes(), &run); err != nil || len(run.Cases) != 3 || !run.RetryIncomplete {
+		t.Fatal(err, out.String())
+	}
+	a, b := run.Cases[0], run.Cases[1]
+	if a.Verdict != "FAILED" || a.FinishReason != "length" || a.RetryReason != "length" || b.RetryReason != "" || b.Verdict != "UNKNOWN" {
+		t.Fatal(run)
+	}
+	c := run.Cases[2]
+	if c.TaskID != "three" || c.Verdict != "UNKNOWN" || c.RetryReason != "invalid_json" || c.FinishReason != "stop" {
+		t.Fatal(c)
+	}
+	for suffix, want := range map[string]string{".first.txt": "partial", ".txt": `{"verdict":"UNKNOWN","reason":"missing"}`} {
+		if raw, err := os.ReadFile(filepath.Join(archive, c.InputSHA256+suffix)); err != nil || string(raw) != want {
+			t.Fatal(err, string(raw))
+		}
+		if raw, err := os.ReadFile(filepath.Join(archive, a.InputSHA256+suffix)); err != nil || string(raw) != "partial" {
+			t.Fatal(err)
+		}
 	}
 }

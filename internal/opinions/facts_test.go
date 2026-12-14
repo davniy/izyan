@@ -65,6 +65,7 @@ func TestFactsOriginsAndScope(t *testing.T) {
 		strings.Replace(input, `"a"`, `"unknown"`, 1),
 		strings.Replace(input, `"count":0`, `"count":-1`, 1),
 		strings.Replace(input, `"count":0`, `"verdict":"prior"`, 1),
+		strings.Replace(input, `"module":"app"`, `"go_directive":"go1.24"`, 1),
 		strings.Replace(input, `"module"`, `"ground_truth"`, 1)} {
 		putFile(t, dir, "input", bad)
 		if _, _, err := PrepareFacts(tasks, TicketDocuments(tasks), src); err == nil {

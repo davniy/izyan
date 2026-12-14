@@ -7,6 +7,8 @@ import (
 	"os"
 	"regexp"
 	"strings"
+
+	"golang.org/x/mod/modfile"
 )
 
 type FactProvider interface {
@@ -73,15 +75,19 @@ type RecordedFacts struct {
 
 var knownOutcome = regexp.MustCompile(`(?i:\b(NOT_AFFECTED|NOT_EXPLOITABLE|UNDER_INVESTIGATION|NO_EXPLOIT_PATH_FOUND)\b)|\b(EXPLOITABLE|UNKNOWN|AFFECTED|INCONCLUSIVE)\b`)
 
+type RecordedBuild struct {
+	Module       string      `json:"module,omitempty"`
+	Toolchain    string      `json:"toolchain,omitempty"`
+	Platform     string      `json:"platform,omitempty"`
+	Components   []Component `json:"components,omitempty"`
+	GoDirective  string      `json:"go_directive,omitempty"`
+	ModuleSource string      `json:"module_source,omitempty"`
+}
+
 type record struct {
-	ID    string `json:"task_id"`
-	Scope string `json:"scope"`
-	Build *struct {
-		Module     string      `json:"module,omitempty"`
-		Toolchain  string      `json:"toolchain,omitempty"`
-		Platform   string      `json:"platform,omitempty"`
-		Components []Component `json:"components,omitempty"`
-	} `json:"build,omitempty"`
+	ID         string         `json:"task_id"`
+	Scope      string         `json:"scope"`
+	Build      *RecordedBuild `json:"build,omitempty"`
 	Deployment *struct {
 		Profile  string `json:"profile,omitempty"`
 		Release  string `json:"release,omitempty"`
@@ -124,6 +130,9 @@ func (src RecordedFacts) Facts(tasks []Task) ([]Document, error) {
 			continue
 		}
 		if r.Build != nil {
+			if v := r.Build.GoDirective; v != "" && !modfile.GoVersionRE.MatchString(v) {
+				return nil, fmt.Errorf("%s: invalid go directive", r.ID)
+			}
 			for _, c := range r.Build.Components {
 				if strings.TrimSpace(c.Name) == "" {
 					return nil, fmt.Errorf("%s: unnamed component", r.ID)

@@ -259,6 +259,28 @@ izyan opinions tickets --ticket ticket.json --model deepseek-v4.1-flash
 {"task_id":"one","scope":"demo@2 notice","build":{"module":"app","toolchain":"go1.25.0","components":[{"name":"library","version":"1.0"}]},"deployment":{"profile":"worker","platform":"linux"},"checks":[{"name":"module_count","subject":"snapshot","count":12}]}
 ```
 
+В `build.go_directive` передаётся версия из директивы `go` в `go.mod`,
+например `"1.24"`. Поле `build.toolchain` оставьте пустым, пока нет
+отдельного подтверждения версии использованного инструментария.
+Поле `build.module_source` указывает источник списка модулей.
+
+Для воспроизведения эксперимента из сохранённого архива Go предусмотрена
+отдельная утилита. Её вывод подходит для `--facts` и `--on-demand-facts`.
+
+```sh
+go run ./eval/archivefacts --input tasks.jsonl --archive archive > records.jsonl
+```
+
+Утилита проверяет SHA-256 исходного JSONL по `manifest.json` и выбирает
+строки Go. Для каждого тикета требуется первый пользовательский ввод
+из `<task_id>/cases/<task_id>/transcript.jsonl` в формате бенчмарка
+с пустым полем Ticket. Проверяются идентификатор уведомления и ревизия.
+В выгрузку входят основной модуль, директива Go, источник списка
+(`go.mod` или `vendor/modules.txt`), количество модулей и явно записанные
+версии перечисленных компонентов. Это частичный список. Утилита
+не переносит статусы и заключения. При несовпадении формата или пропуске
+файла команда завершается с ошибкой без выдачи частичной очереди.
+
 Берите `scope` из того же тикета. Для публичного входа это
 `<repo_url>@<commit_sha> <cve_id>`. При `--ticket-id` и `--language`
 можно использовать общий файл. Строки для других задач пропускаются.

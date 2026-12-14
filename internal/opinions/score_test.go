@@ -79,3 +79,44 @@ func TestScoreRepetitions(t *testing.T) {
 		t.Fatal("three-way vote")
 	}
 }
+
+func TestScoreChecksReferenceScope(t *testing.T) {
+	task := sampleTask("one")
+	a := Opinion{TaskID: task.ID, Scope: task.scope(), Verdict: "NOT_AFFECTED", InputSHA256: "input"}
+	one, _ := json.Marshal(Run{Source: Source{RunID: "first", Model: "demo"}, Cases: []Opinion{a}})
+	two := []byte(strings.Replace(string(one), "first", "second", 1))
+	pair, _ := json.Marshal(Report{Cases: []Pair{{A: a, B: a}}})
+	for _, reports := range [][][]byte{{one}, {one, two}, {pair}} {
+		if _, err := ScoreReports([]Task{task}, reports); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"repo", "revision", "notice"} {
+			changed := task
+			switch key {
+			case "repo":
+				changed.Repo = "other"
+			case "revision":
+				changed.Revision = strings.Repeat("b", 40)
+			case "notice":
+				changed.CVE = "another"
+			}
+			if _, err := ScoreReports([]Task{changed}, reports); err == nil {
+				t.Fatal("stale " + key)
+			}
+		}
+	}
+}
+
+func TestScoreOutcomes(t *testing.T) {
+	var s Score
+	for _, truth := range []string{"exploitable", "not_exploitable"} {
+		for _, v := range []string{"EXPLOITABLE", "NOT_AFFECTED", "UNKNOWN", "FAILED"} {
+			if err := s.Add(Task{Truth: truth}, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if s.Tasks != 8 || s.PriorityTasks != 4 || s.Correct != 2 || s.CorrectPriority != 1 || s.CorrectDismissal != 1 || s.FalsePositive != 1 || s.FalseSafe != 1 || s.Abstain != 2 || s.Failed != 2 || s.Accuracy != 0.25 {
+		t.Fatal(s)
+	}
+}

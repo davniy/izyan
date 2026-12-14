@@ -40,13 +40,6 @@ func Collect(ctx context.Context, src Source, packets []Packet, workers int, ask
 		}
 		seen[p.TaskID] = true
 	}
-	mode := assessment
-	if src.Forecast {
-		mode = forecast
-		if src.PublicTickets {
-			mode = ticketForecast
-		}
-	}
 	run := Run{Source: src, Cases: make([]Opinion, len(packets))}
 	var group sync.WaitGroup
 	jobs := make(chan int)
@@ -54,11 +47,19 @@ func Collect(ctx context.Context, src Source, packets []Packet, workers int, ask
 		group.Go(func() {
 			for i := range jobs {
 				p := packets[i]
-				if src.PublicTickets && p.Documents["notice"] == "" {
+				public := src.PublicTickets || p.Origins["ticket"].Provider == "input"
+				if public && p.Documents["notice"] == "" {
 					_, o := p.initial()
 					o.Reason = "published notice unavailable"
 					run.Cases[i] = o
 					continue
+				}
+				mode := assessment
+				if src.Forecast {
+					mode = forecast
+					if public || p.Documents["ticket"] != "" {
+						mode = ticketForecast
+					}
 				}
 				run.Cases[i] = src.collectOne(ctx, p, mode, ask)
 			}

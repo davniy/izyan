@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -32,21 +34,6 @@ func (d reviewDir) save(name string, v any) error {
 	return os.WriteFile(filepath.Join(string(d), name), data, 0600)
 }
 
-func (d reviewDir) report(tasks []opinions.Task, rows []opinions.ReviewRow, packets []opinions.Packet, run opinions.Run, actions []opinions.Selection) (opinions.Summary, error) {
-	q, err := opinions.Reconcile(rows, packets, run, actions)
-	if err != nil {
-		return q.Summary, err
-	}
-	benchmark, err := q.Benchmark(tasks)
-	if err != nil {
-		return q.Summary, err
-	}
-	if err = d.save("queue.json", q); err != nil {
-		return q.Summary, err
-	}
-	return q.Summary, d.save("benchmark.json", benchmark)
-}
-
 type supplyFlags struct{ builds, boms, files string }
 
 func (s *supplyFlags) register(fs *flag.FlagSet) {
@@ -66,11 +53,12 @@ func prepareOpinions(command string, args []string, out io.Writer) error {
 	documents := fs.String("documents", "", "saved documents.json")
 	var supply supplyFlags
 	supply.register(fs)
-	var archive, packetFile, runFile, decisions, model string
+	var ticket, archive, packetFile, runFile, decisions, model string
 	var collect bool
 	var workers int
 	cfg := llm.ConfigFromEnv()
 	if command == "queue" {
+		fs.StringVar(&ticket, "ticket", "", "original tracker JSON or - for a saved recommendation")
 		fs.StringVar(&archive, "archive", "", "report directory")
 		fs.StringVar(&packetFile, "packets", "", "prepared packets")
 		fs.StringVar(&runFile, "run", "", "saved forecast")
@@ -82,17 +70,32 @@ func prepareOpinions(command string, args []string, out io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() != 0 || *input == "" || *dir == "" {
-		return fmt.Errorf("provide --input and --out")
+	if fs.NArg() != 0 || !onePath(*input, ticket) || *dir == "" {
+		return fmt.Errorf("provide one ticket source and --out")
+	}
+	if ticket != "" && (archive != "" || collect || *lang != "") {
+		return fmt.Errorf("--ticket requires a saved run and does not accept --archive, --collect or --language")
 	}
 	if command == "queue" && (!onePath(archive, packetFile, *documents) || collect == (runFile != "") || decisions != "" && collect) {
 		return fmt.Errorf("provide one of --archive, --packets, --documents and either --run [--decisions] or --collect")
 	}
-	raw, err := os.ReadFile(*input)
+	var tasks []opinions.Task
+	var original []opinions.Document
+	var raw []byte
+	var err error
+	if ticket == "-" {
+		raw, err = io.ReadAll(os.Stdin)
+	} else {
+		raw, err = os.ReadFile(cmp.Or(*input, ticket))
+	}
 	if err != nil {
 		return err
 	}
-	tasks, err := opinions.ReadTasks(raw, *lang)
+	if ticket != "" {
+		tasks, original, err = opinions.TrackerDocuments(bytes.NewReader(raw))
+	} else {
+		tasks, err = opinions.ReadTasks(raw, *lang)
+	}
 	if err != nil {
 		return err
 	}
@@ -132,6 +135,9 @@ func prepareOpinions(command string, args []string, out io.Writer) error {
 			return err
 		}
 	}
+	if ticket != "" && (len(inputs) != 1 || !matchesTracker(inputs[0], original)) {
+		return fmt.Errorf("saved packet does not match tracker ticket")
+	}
 	rows, packets, err := opinions.PrepareQueue(tasks, coverage, archive, inputs)
 	if err != nil {
 		return err
@@ -145,6 +151,9 @@ func prepareOpinions(command string, args []string, out io.Writer) error {
 	} else {
 		if err = readOpinionJSON(runFile, &run); err != nil {
 			return err
+		}
+		if ticket != "" && len(run.Cases) != 1 {
+			return fmt.Errorf("expected a single tracker forecast")
 		}
 		if decisions != "" {
 			if err = readOpinionJSON(decisions, &actions); err != nil {
@@ -168,10 +177,23 @@ func prepareOpinions(command string, args []string, out io.Writer) error {
 			return err
 		}
 	}
-	summary, err := dest.report(tasks, rows, packets, run, actions)
+	q, err := opinions.Reconcile(rows, packets, run, actions)
 	if err != nil {
 		return err
 	}
+	if ticket == "" {
+		benchmark, err := q.Benchmark(tasks)
+		if err != nil {
+			return err
+		}
+		if err = dest.save("benchmark.json", benchmark); err != nil {
+			return err
+		}
+	}
+	if err = dest.save("queue.json", q); err != nil {
+		return err
+	}
+	summary := q.Summary
 	if err = json.NewEncoder(out).Encode(summary); err != nil {
 		return err
 	}
@@ -179,6 +201,21 @@ func prepareOpinions(command string, args []string, out io.Writer) error {
 		return fmt.Errorf("incomplete forecast run, see queue.json")
 	}
 	return nil
+}
+
+func matchesTracker(p opinions.Packet, docs []opinions.Document) bool {
+	for _, d := range docs {
+		if p.Documents[d.Source] != d.Text || p.Origins[d.Source] != *d.Origin {
+			return false
+		}
+	}
+	n := 0
+	for _, origin := range p.Origins {
+		if origin.Provider == "tracker" {
+			n++
+		}
+	}
+	return n == len(docs)
 }
 
 func (d reviewDir) delivery(c opinions.Coverage, base []opinions.Document, out io.Writer) error {

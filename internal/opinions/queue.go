@@ -22,27 +22,28 @@ type Selection struct {
 }
 
 type ReviewRow struct {
-	ID         string     `json:"task_id"`
-	Scope      string     `json:"scope"`
-	CVE        string     `json:"cve_id"`
-	Commit     string     `json:"commit_sha"`
-	Language   string     `json:"language"`
-	Repo       string     `json:"repo"`
-	Supply     Supply     `json:"supply"`
-	Inventory  *Inventory `json:"inventory"`
-	Artifact   *Artifact  `json:"artifact,omitempty"`
-	Original   string     `json:"original,omitempty"`
-	ReportHash string     `json:"report_sha256,omitempty"`
-	Summary    string     `json:"original_summary,omitempty"`
-	Statements *int       `json:"statements,omitempty"`
-	InputHash  string     `json:"input_sha256,omitempty"`
-	Proposal   string     `json:"proposal,omitempty"`
-	Reason     string     `json:"reason,omitempty"`
-	Sources    []string   `json:"sources,omitempty"`
-	Missing    string     `json:"missing_information,omitempty"`
-	State      string     `json:"state"`
-	ReviewHash string     `json:"review_sha256,omitempty"`
-	Decision   *Decision  `json:"decision,omitempty"`
+	ID         string       `json:"task_id"`
+	Scope      string       `json:"scope"`
+	CVE        string       `json:"cve_id"`
+	Commit     string       `json:"commit_sha"`
+	Language   string       `json:"language"`
+	Repo       string       `json:"repo"`
+	Supply     Supply       `json:"supply"`
+	Inventory  *Inventory   `json:"inventory"`
+	Artifact   *Artifact    `json:"artifact,omitempty"`
+	Original   string       `json:"original,omitempty"`
+	ReportHash string       `json:"report_sha256,omitempty"`
+	Summary    string       `json:"original_summary,omitempty"`
+	Statements *int         `json:"statements,omitempty"`
+	InputHash  string       `json:"input_sha256,omitempty"`
+	Proposal   string       `json:"proposal,omitempty"`
+	Reason     string       `json:"reason,omitempty"`
+	Sources    []string     `json:"sources,omitempty"`
+	Missing    string       `json:"missing_information,omitempty"`
+	Facts      *FactRequest `json:"fact_request,omitempty"`
+	State      string       `json:"state"`
+	ReviewHash string       `json:"review_sha256,omitempty"`
+	Decision   *Decision    `json:"decision,omitempty"`
 }
 
 type counts map[string]int
@@ -279,7 +280,7 @@ func Reconcile(rows []ReviewRow, packets []Packet, run Run, actions []Selection)
 				return Queue{}, fmt.Errorf("%s: forecast does not match packet", r.ID)
 			}
 			r.Proposal, r.Reason = a.Verdict, a.Reason
-			r.Sources, r.Missing = a.Sources, a.Missing
+			r.Sources, r.Missing, r.Facts = a.Sources, a.Missing, a.Facts
 			delete(answers, r.ID)
 		}
 		r.State = r.state()

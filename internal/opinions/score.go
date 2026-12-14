@@ -7,13 +7,16 @@ import (
 )
 
 type Score struct {
-	Tasks         int     `json:"tasks"`
-	Accuracy      float64 `json:"accuracy"`
-	Correct       int     `json:"correct"`
-	FalsePositive int     `json:"false_positive"`
-	FalseSafe     int     `json:"false_safe"`
-	Abstain       int     `json:"abstain"`
-	Failed        int     `json:"failed"`
+	Tasks            int     `json:"tasks"`
+	Accuracy         float64 `json:"accuracy"`
+	Correct          int     `json:"correct"`
+	PriorityTasks    int     `json:"priority_tasks"`
+	CorrectPriority  int     `json:"correct_priority"`
+	CorrectDismissal int     `json:"correct_dismissal"`
+	FalsePositive    int     `json:"false_positive"`
+	FalseSafe        int     `json:"false_safe"`
+	Abstain          int     `json:"abstain"`
+	Failed           int     `json:"failed"`
 }
 
 func validVerdict(v string) bool {
@@ -29,19 +32,25 @@ func (s *Score) Add(t Task, v string) error {
 	if !positive && t.Truth != "not_exploitable" || !validVerdict(v) {
 		return fmt.Errorf("%s: invalid label or verdict", t.ID)
 	}
+	if positive {
+		s.PriorityTasks++
+	}
 	switch {
 	case v == "UNKNOWN":
 		s.Abstain++
 	case v == "FAILED":
 		s.Failed++
-	case positive == (v == "EXPLOITABLE"):
-		s.Correct++
+	case positive && v == "EXPLOITABLE":
+		s.CorrectPriority++
+	case !positive && v == "NOT_AFFECTED":
+		s.CorrectDismissal++
 	case positive:
 		s.FalseSafe++
 	default:
 		s.FalsePositive++
 	}
 	s.Tasks++
+	s.Correct = s.CorrectPriority + s.CorrectDismissal
 	s.Accuracy = float64(s.Correct) / float64(s.Tasks)
 	return nil
 }
@@ -214,6 +223,9 @@ func ScoreReports(tasks []Task, reports [][]byte) (any, error) {
 			o, ok := entries[t.ID]
 			if !ok || ref[t.ID].Scope != o.Scope || ref[t.ID].InputSHA256 != o.InputSHA256 {
 				return nil, fmt.Errorf("%s: missing or changed input", t.ID)
+			}
+			if (t.localScope != "" || t.Repo != "" && t.Revision != "" && t.CVE != "") && o.Scope != t.scope() {
+				return nil, fmt.Errorf("%s: forecast scope does not match reference", t.ID)
 			}
 			if err := score.Add(t, o.Verdict); err != nil {
 				return nil, err

@@ -13,12 +13,12 @@ func TestFactsOriginsAndScope(t *testing.T) {
 	dir := t.TempDir()
 	input := fmt.Sprintf(`{"task_id":"a","scope":%q,"build":{"module":"app","components":[{"name":"example","version":"1"}]},"deployment":{"profile":"worker"},"checks":[{"name":"module_count","subject":"snapshot","count":0}]}`, tasks[0].scope())
 	src := RecordedFacts{Path: putFile(t, dir, "input", input)}
-	docs, packets, err := PrepareFacts(tasks, TicketDocuments(tasks), src)
-	if err != nil || len(packets) != 2 || len(docs) != 5 {
+	docs, packets, err := PrepareFacts(tasks, ticketsWithNotice(tasks), src)
+	if err != nil || len(packets) != 2 || len(docs) != 7 {
 		t.Fatal(err, packets)
 	}
 	first := packets[0]
-	if first.Origins["checks"].Basis != "recorded" || !strings.Contains(first.Documents["checks"], `"count":0`) || len(packets[1].Documents) != 1 {
+	if first.Origins["checks"].Basis != "recorded" || !strings.Contains(first.Documents["checks"], `"count":0`) || len(packets[1].Documents) != 2 {
 		t.Fatal(packets)
 	}
 	raw, err := json.Marshal(docs)

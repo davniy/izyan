@@ -11,6 +11,14 @@ import (
 
 const initialReply = `{"verdict":"UNKNOWN","reason":"initial estimate","sources":["ticket"],"requested_facts":%s}`
 
+func ticketsWithNotice(tasks []Task) []Document {
+	docs := TicketDocuments(tasks)
+	for _, t := range tasks {
+		docs = append(docs, noticeDocuments(t, "test", "record", "")...)
+	}
+	return docs
+}
+
 func firstPass(t *testing.T, tasks []Task, docs []Document, requests map[string]string) Run {
 	t.Helper()
 	packets, err := Assemble(docs)
@@ -40,7 +48,7 @@ func (f selectedFacts) Facts(tasks []Task) ([]Document, error) { return f(tasks)
 
 func TestFollowUpMixed(t *testing.T) {
 	tasks := []Task{sampleTask("a"), sampleTask("b"), sampleTask("c"), sampleTask("d")}
-	docs := TicketDocuments(tasks)
+	docs := ticketsWithNotice(tasks)
 	origin := &Origin{"import", "recorded"}
 	docs = append(docs, Document{origin, "a", tasks[0].scope(), "build", "existing"})
 	first := firstPass(t, tasks, docs, map[string]string{"a": `["build","deployment","checks"]`, "b": `["build"]`, "d": `["checks"]`})
@@ -96,7 +104,7 @@ func TestFollowUpMixed(t *testing.T) {
 
 func TestFollowUpBoundaries(t *testing.T) {
 	tasks := []Task{sampleTask("a")}
-	base := TicketDocuments(tasks)
+	base := ticketsWithNotice(tasks)
 	never := func(Source, []Packet) (Run, error) { t.Fatal("unexpected second pass"); return Run{}, nil }
 	noRead := RecordedFacts{Path: ""}
 	for _, keys := range []string{`["build","build"]`, `["other"]`, `[{"path":"file"}]`} {

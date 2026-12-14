@@ -378,4 +378,56 @@ func TestTicketOnDemand(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+
+	queue := func(dirName, kind string, extra ...string) error {
+		out.Reset()
+		args := []string{"queue", "--ticket", input, "--run", filepath.Join(audit, "run.json"), "--" + kind, filepath.Join(audit, kind+".json"), "--out", filepath.Join(dir, dirName)}
+		return runOpinions(append(args, extra...), &out)
+	}
+	if err := queue("pending", "documents"); err != nil {
+		t.Fatal(err)
+	}
+	var q opinions.Queue
+	if err := readOpinionJSON(filepath.Join(dir, "pending", "queue.json"), &q); err != nil || len(q.Rows) != 1 {
+		t.Fatal(err, q)
+	}
+	row := q.Rows[0]
+	if row.Proposal != "EXPLOITABLE" || row.Decision != nil || row.ReviewHash == "" || row.Facts == nil || row.Facts.InitialVerdict != "UNKNOWN" || row.Facts.Unavailable[0] != "checks" {
+		t.Fatal(row)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "pending", "benchmark.json")); !os.IsNotExist(err) {
+		t.Fatal("unexpected tracker benchmark")
+	}
+	actions := []opinions.Selection{{ID: row.ID, Hash: row.ReviewHash, Decision: opinions.Decision{Action: "review", Note: "additional context"}}}
+	if err := reviewDir(dir).save("actions", actions); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue("accepted", "packets", "--decisions", filepath.Join(dir, "actions")); err != nil {
+		t.Fatal(err)
+	}
+	if err := readOpinionJSON(filepath.Join(dir, "accepted", "queue.json"), &q); err != nil || q.Rows[0].Decision == nil || q.Rows[0].Decision.Action != "review" || q.Rows[0].Proposal != row.Proposal {
+		t.Fatal(err, q)
+	}
+	actions[0].Hash = "stale"
+	if err := reviewDir(dir).save("actions", actions); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue("stale", "packets", "--decisions", filepath.Join(dir, "actions")); err == nil {
+		t.Fatal("stale decision accepted")
+	}
+	original, err := os.ReadFile(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []string{"changed", ""} {
+		if err := os.WriteFile(input, bytes.ReplaceAll(original, []byte("ticket-context"), []byte(change)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := queue("invalid", "documents"); err == nil || !strings.Contains(err.Error(), "does not match tracker") {
+			t.Fatal("modified ticket accepted", err)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatal("decision import contacted model")
+	}
 }

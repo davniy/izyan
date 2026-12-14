@@ -104,3 +104,33 @@ func TestForecastStaysSeparate(t *testing.T) {
 		t.Fatal("mixed forecast and assessment")
 	}
 }
+
+func TestTicketProtocol(t *testing.T) {
+	src := Source{RunID: "test", Model: "demo", Forecast: true}
+	public := ticketsWithNotice([]Task{sampleTask("one")})
+	_, tracker, err := TrackerDocuments(strings.NewReader(`{"id":"local","product":"demo","vulnerability":"notice"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, request := range []bool{false, true} {
+		src.RequestFacts = request
+		var prompts []string
+		for i, docs := range [][]Document{public, tracker, public, public[:1]} {
+			packets, err := Assemble(docs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			src.PublicTickets = i == 0
+			run, err := Collect(t.Context(), src, packets, 1, func(_ context.Context, system, body string) (string, string, error) {
+				prompts = append(prompts, system)
+				return `{"verdict":"UNKNOWN","reason":"gap","sources":["ticket"]}`, "stop", nil
+			})
+			if err != nil || (run.Cases[0].Verdict == "FAILED") != (i == 3) {
+				t.Fatal(err, run)
+			}
+		}
+		if len(prompts) != 3 || prompts[0] != prompts[1] || prompts[0] != prompts[2] || !strings.Contains(prompts[0], ticketForecast) || strings.Contains(prompts[0], requestFacts) != request {
+			t.Fatal("inconsistent ticket prompts")
+		}
+	}
+}

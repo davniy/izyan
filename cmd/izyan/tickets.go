@@ -29,6 +29,7 @@ func ticketOpinions(args []string, out io.Writer, transport http.RoundTripper) e
 	model := fs.String("model", cfg.AnalyzeModel, "model identifier")
 	include := fs.Bool("include-delivery", false, "include matched inventory and verified artifact digest in model input")
 	factsPath := fs.String("facts", "", "scope-bound build, deployment and measurement JSONL")
+	demand := fs.String("on-demand-facts", "", "optional recorded JSONL for one selective follow-up")
 	advisories := fs.String("advisories", "", "local CVE or OSV JSON by ID, no public requests")
 	var supply supplyFlags
 	supply.register(fs)
@@ -119,16 +120,21 @@ func ticketOpinions(args []string, out io.Writer, transport http.RoundTripper) e
 	if err != nil {
 		return err
 	}
+	requestFacts := *demand != "" && !*prepare
 	if *dir != "" {
 		if len(public.Receipts) > 0 {
 			if err = dest.save("sources.json", public.Receipts); err != nil {
 				return err
 			}
 		}
-		if err = dest.save("documents.json", docs); err != nil {
+		prefix := ""
+		if requestFacts {
+			prefix = "initial-"
+		}
+		if err = dest.save(prefix+"documents.json", docs); err != nil {
 			return err
 		}
-		if err = dest.save("packets.json", packets); err != nil {
+		if err = dest.save(prefix+"packets.json", packets); err != nil {
 			return err
 		}
 	}
@@ -142,10 +148,41 @@ func ticketOpinions(args []string, out io.Writer, transport http.RoundTripper) e
 	if *prepare {
 		return json.NewEncoder(out).Encode(packets)
 	}
-	source := opinions.Source{RunID: runID, Model: *model, Forecast: true, RetryIncomplete: true, PublicTickets: *input != "", MaxTokens: cfg.MaxTokens, TimeoutSec: cfg.TimeoutSec}
+	source := opinions.Source{
+		RunID: runID, Model: *model, Forecast: true, RetryIncomplete: true,
+		RequestFacts: requestFacts, PublicTickets: *input != "",
+		MaxTokens: cfg.MaxTokens, TimeoutSec: cfg.TimeoutSec,
+	}
 	run, err := requestOpinions(cfg, source, packets, *workers, archive)
 	if err != nil {
 		return err
+	}
+	if requestFacts {
+		if *dir != "" {
+			if err = dest.save("initial-run.json", run); err != nil {
+				return err
+			}
+			archive = filepath.Join(*dir, "followup-raw")
+		}
+		provider := opinions.RecordedFacts{Path: *demand, Filter: true}
+		run, docs, err = opinions.FollowUp(tasks, docs, run, provider, func(src opinions.Source, changed []opinions.Packet) (opinions.Run, error) {
+			return requestOpinions(cfg, src, changed, *workers, archive)
+		})
+		if err != nil {
+			return err
+		}
+		if *dir != "" {
+			packets, err = opinions.Assemble(docs)
+			if err != nil {
+				return err
+			}
+			if err = dest.save("documents.json", docs); err != nil {
+				return err
+			}
+			if err = dest.save("packets.json", packets); err != nil {
+				return err
+			}
+		}
 	}
 	if *dir != "" {
 		if err = dest.save("run.json", run); err != nil {

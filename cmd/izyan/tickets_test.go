@@ -307,3 +307,75 @@ func TestTicketLocalAdvisoryAndRecordedFacts(t *testing.T) {
 		t.Fatal("mismatched scope accepted")
 	}
 }
+
+func TestTicketOnDemand(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "ticket")
+	facts := filepath.Join(dir, "records")
+	audit := filepath.Join(dir, "audit")
+	for path, body := range map[string]string{
+		input: `{"id":"one","vulnerability":"notice","product":"demo","release":"2","summary":"ticket-context"}`,
+		facts: `{"task_id":"one","scope":"demo@2 notice","build":{"module":"selected-module"},"deployment":{"profile":"hidden-profile"}}
+{"task_id":"two","scope":"other","build":{"module":"hidden-module"}}`,
+	} {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := []string{"--ticket", input, "--model", "demo", "--on-demand-facts", facts}
+	if err := ticketOpinions([]string{"--prepare-only", "--ticket", input, "--on-demand-facts", filepath.Join(dir, "absent")}, io.Discard, nil); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		n := calls.Add(1)
+		if bytes.Contains(body, []byte("hidden-")) || bytes.Contains(body, []byte("first-forecast")) || bytes.Contains(body, []byte("selected-module")) != (n == 2) || bytes.Contains(body, []byte("requested_facts")) != (n == 1) {
+			t.Error("wrong request", n)
+		}
+		reply := `{"verdict":"UNKNOWN","reason":"first-forecast","sources":["summary"],"requested_facts":["build","checks"]}`
+		if n == 2 {
+			reply = `{"verdict":"EXPLOITABLE","reason":"review","sources":["build"]}`
+		}
+		fmt.Fprintf(w, `{"choices":[{"finish_reason":"stop","message":{"content":%q}}]}`, reply)
+	}))
+	defer srv.Close()
+	t.Setenv("LLM_ENABLED", "1")
+	t.Setenv("LLM_API_KEY", "test")
+	t.Setenv("LLM_BASE_URL", srv.URL)
+	var out bytes.Buffer
+	if err := ticketOpinions(append(args, "--out", audit), &out, nil); err != nil || calls.Load() != 2 {
+		t.Fatal(err, calls.Load())
+	}
+	for _, prefix := range []string{"initial-", ""} {
+		var run opinions.Run
+		var docs []opinions.Document
+		var packets []opinions.Packet
+		for name, v := range map[string]any{"run": &run, "documents": &docs, "packets": &packets} {
+			if err := readOpinionJSON(filepath.Join(audit, prefix+name+".json"), v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := opinions.Review(run, docs); err != nil {
+			t.Fatal(err)
+		}
+		o := run.Cases[0]
+		raw := "raw"
+		if prefix == "" {
+			raw = "followup-raw"
+			saved, _ := json.Marshal(run)
+			if !bytes.Equal(bytes.TrimSpace(out.Bytes()), saved) || o.Verdict != "EXPLOITABLE" || o.Facts.InitialVerdict != "UNKNOWN" || o.Facts.Unavailable[0] != "checks" {
+				t.Fatal(run)
+			}
+		} else if o.Verdict != "UNKNOWN" {
+			t.Fatal(o)
+		}
+		data, _ := json.Marshal(packets[0])
+		if fmt.Sprintf("%x", sha256.Sum256(data)) != o.InputSHA256 {
+			t.Fatal("packet mismatch")
+		}
+		if _, err := os.Stat(filepath.Join(audit, raw, o.InputSHA256+".txt")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

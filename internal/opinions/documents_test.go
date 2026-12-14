@@ -57,7 +57,7 @@ func TestDocumentBoundaries(t *testing.T) {
 	}
 	p := Packet{TaskID: "one", Scope: "a", Documents: map[string]string{"notice": "text"}}
 	for _, ids := range []string{`[]`, `["missing"]`, `["notice","notice"]`} {
-		o := collectOne(t.Context(), p, forecast, func(context.Context, string, string) (string, string, error) {
+		o := (Source{}).collectOne(t.Context(), p, forecast, func(context.Context, string, string) (string, string, error) {
 			return `{"verdict":"NOT_AFFECTED","reason":"review","sources":` + ids + `}`, "stop", nil
 		})
 		if o.Verdict != "FAILED" || o.RetryCause() != "" || o.Reason != "invalid source references" {

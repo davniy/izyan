@@ -7,6 +7,7 @@ import (
 )
 
 type Source struct {
+	RequestFacts    bool   `json:"request_facts,omitempty"`
 	PublicTickets   bool   `json:"public_tickets,omitempty"`
 	RetryIncomplete bool   `json:"retry_incomplete,omitempty"`
 	MaxTokens       int    `json:"max_tokens,omitempty"`
@@ -22,6 +23,7 @@ type Run struct {
 }
 
 type Opinion struct {
+	Facts        *FactRequest      `json:"fact_request,omitempty"`
 	SourceSHA256 map[string]string `json:"source_sha256,omitempty"`
 	Sources      []string          `json:"sources,omitempty"`
 	Missing      string            `json:"missing_information,omitempty"`

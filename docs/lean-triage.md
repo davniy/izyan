@@ -1584,6 +1584,40 @@ range, the advisory symbols live or reachable). Every basis is deterministic
 and correct; the missing piece is the precondition (trust boundary), which is
 the next work. The one false-safe is the fixed-release label disagreement.
 
+## Ticket review
+
+Read a completed local run with a stable tracker ID. The command prints
+one `ticket/v1` JSON object and makes no network or model calls.
+
+```bash
+izyan triage ticket --input ./case-result --ticket-id "$TICKET_ID"
+```
+
+`verdict` belongs to the saved analysis. `recommendation` is the proposed
+ticket action. An accepted `NOT_AFFECTED` maps to `CLOSE`, an accepted
+`EXPLOITABLE` to `REMEDIATE`. Other results with recorded questions yield
+`OBTAIN_EVIDENCE`. Errors and remaining results yield `KEEP_OPEN`.
+The original summary, questions, policy reasons and warnings remain visible.
+`decision` stays null until a reviewer records an action for this input.
+
+Use the returned `revision` to record a local review. The reviewer may
+choose any of the four actions and optionally record elapsed review time.
+
+```bash
+izyan triage ticket --input ./case-result --ticket-id "$TICKET_ID" \
+  --revision "$REVISION" --action KEEP_OPEN --actor "$REVIEWER" \
+  --reason "Waiting for release confirmation" --review-time 2m
+```
+
+The history lives under `<input>/ticket-history/`, grouped by ticket ID.
+Each event records the original recommendation, SHA-256 of the exact
+`decision.json` bytes, declared actor, reason, UTC time and optional
+`review_ms`. A changed input keeps prior events in `history` and clears
+the current decision. A stale revision or competing write requires a
+fresh read. Use a local filesystem supporting hard links for writes.
+Keep this directory private. Actor names are self-reported. The command
+does not update the tracker, rewrite analysis files or publish VEX.
+
 ## Local diagnostic report
 
 After a triage run, generate a diagnostic draft for debugging Izyan without

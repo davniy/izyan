@@ -14,6 +14,9 @@ import (
 )
 
 func runTriage(args []string) error {
+	if len(args) > 0 && args[0] == "ticket" {
+		return runTriageTicket(args[1:], os.Stdout)
+	}
 	if len(args) > 0 && args[0] == "diagnostic" {
 		return runTriageDiagnostic(args[1:])
 	}

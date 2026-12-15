@@ -1618,6 +1618,45 @@ fresh read. Use a local filesystem supporting hard links for writes.
 Keep this directory private. Actor names are self-reported. The command
 does not update the tracker, rewrite analysis files or publish VEX.
 
+### Optional review materials
+
+The producer of the run can place attachments under
+`<input>/ticket-materials/`. Use relative paths that identify the source,
+for example `build/sbom.json`, `release/distribution.zip` or
+`analyst/statement.txt`. Every ticket ID in this run sees the same files.
+The CLI records each regular file's relative path, byte count and SHA-256
+in `materials` and in the review event. These are local file receipts.
+The CLI does not verify authorship, interpret the contents or change the
+technical verdict or recommendation. Keep the original attachments if
+you need to reproduce a past review.
+
+Each invocation reads the files in full. Supply a stable, complete
+directory during review. A symlink or unreadable file fails the command.
+Adding, renaming, editing or removing a file changes the revision. The
+latest event applies only when its input and inventory match. Identical
+bytes at the same path preserve the revision. Runs without attachments
+remain compatible with existing histories.
+
+### Measuring review work
+
+Pipe one fresh JSON object per ticket ID into the statistics command.
+
+```bash
+izyan triage ticket stats < tickets.jsonl
+```
+
+Duplicate IDs, invalid revisions and empty batches produce an error.
+`reviewed` counts tickets with a current decision. `stale` counts tickets
+with history and no current decision. `override_rate` divides the number
+of current decisions differing from the recommendation at review time by
+`reviewed`. It is null when that denominator is zero.
+
+`reviews` counts all events, including old revisions. `repeat_reviews`
+counts events after the first per ticket. Median and nearest-rank p95
+use positive recorded durations in milliseconds. Missing and zero durations
+contribute to `missing_times` and are excluded from both statistics.
+Without measurements, both values are null.
+
 ## Local diagnostic report
 
 After a triage run, generate a diagnostic draft for debugging Izyan without

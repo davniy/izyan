@@ -49,6 +49,9 @@ func recommendTicket(d *triage.Decision) ticket.Action {
 }
 
 func runTriageTicket(args []string, out io.Writer) error {
+	if len(args) == 1 && args[0] == "stats" {
+		return runTicketStats(os.Stdin, out)
+	}
 	fs := flag.NewFlagSet("triage ticket", flag.ContinueOnError)
 	dir := fs.String("input", "", "directory containing decision.json")
 	id := fs.String("ticket-id", "", "tracker ticket ID")
@@ -98,4 +101,12 @@ func runTriageTicket(args []string, out io.Writer) error {
 		Verdict: d.Verdict, Summary: d.Summary, Reasons: d.Policy.Reasons,
 		OpenQuestions: d.OpenQuestions, Warning: d.Warning, Error: d.Error,
 	})
+}
+
+func runTicketStats(in io.Reader, out io.Writer) error {
+	stats, err := ticket.Summarize(in)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(stats)
 }

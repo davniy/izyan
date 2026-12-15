@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -28,10 +29,11 @@ type Review struct {
 
 type Event struct {
 	Review
-	TicketID       string    `json:"ticket_id"`
-	Source         string    `json:"source_sha256"`
-	Recommendation Action    `json:"recommendation"`
-	At             time.Time `json:"at"`
+	TicketID       string     `json:"ticket_id"`
+	Source         string     `json:"source_sha256"`
+	Recommendation Action     `json:"recommendation"`
+	At             time.Time  `json:"at"`
+	Materials      []Material `json:"materials,omitempty"`
 }
 
 func (a Action) valid() bool {
@@ -46,12 +48,13 @@ func (e Event) validate() error {
 }
 
 type Record struct {
-	TicketID       string  `json:"ticket_id"`
-	Source         string  `json:"source_sha256"`
-	Recommendation Action  `json:"recommendation"`
-	Revision       string  `json:"revision"`
-	Decision       *Event  `json:"decision"`
-	History        []Event `json:"history,omitempty"`
+	TicketID       string     `json:"ticket_id"`
+	Source         string     `json:"source_sha256"`
+	Recommendation Action     `json:"recommendation"`
+	Revision       string     `json:"revision"`
+	Decision       *Event     `json:"decision"`
+	History        []Event    `json:"history,omitempty"`
+	Materials      []Material `json:"materials,omitempty"`
 }
 
 func Load(dir, id string, source []byte, recommendation Action) (Record, error) {
@@ -59,6 +62,11 @@ func Load(dir, id string, source []byte, recommendation Action) (Record, error) 
 		return Record{}, fmt.Errorf("ticket: invalid ticket ID or recommendation")
 	}
 	r := Record{TicketID: id, Source: fmt.Sprintf("%x", sha256.Sum256(source)), Recommendation: recommendation}
+	materials, err := inventory(dir)
+	if err != nil {
+		return Record{}, err
+	}
+	r.Materials = materials
 	path := historyDir(dir, id)
 	entries, err := os.ReadDir(path)
 	if err != nil && !os.IsNotExist(err) {
@@ -96,7 +104,7 @@ func eventName(n int) string { return fmt.Sprintf("%09d.json", n+1) }
 
 func (r *Record) refresh() {
 	r.Decision = nil
-	if n := len(r.History); n > 0 && r.History[n-1].Source == r.Source {
+	if n := len(r.History); n > 0 && r.History[n-1].Source == r.Source && slices.Equal(r.History[n-1].Materials, r.Materials) {
 		r.Decision = &r.History[n-1]
 	}
 	r.Revision = ""
@@ -108,7 +116,10 @@ func (r *Record) Append(dir, revision string, review Review) error {
 	if revision == "" || revision != r.Revision {
 		return fmt.Errorf("ticket: stale or missing revision, read the ticket again")
 	}
-	e := Event{Review: review, TicketID: r.TicketID, Source: r.Source, Recommendation: r.Recommendation, At: time.Now().UTC()}
+	e := Event{
+		Review: review, TicketID: r.TicketID, Source: r.Source,
+		Recommendation: r.Recommendation, At: time.Now().UTC(), Materials: slices.Clone(r.Materials),
+	}
 	if err := e.validate(); err != nil {
 		return err
 	}

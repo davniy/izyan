@@ -74,6 +74,7 @@ func usage() {
   izyan triage  --cve <id> --repo <path> --out <dir> [--commit <sha>] [--model <id>] [--llm-env <file>]  # one ticket: exploitability decision
   izyan triage bench --tasks <vex_bench.jsonl> --repos-dir <dir> --out <dir> [--case <glob>] [--workers <n>]  # VEX-Bench run
   izyan triage ticket --input <dir> --ticket-id <id> [--revision <hash> --action <action> --actor <name> --reason <text> [--review-time <duration>]]
+  izyan triage ticket stats < tickets.jsonl   # aggregate one ticket/v1 record per ticket
   izyan triage diagnostic --input <dir> [--expected-verdict <verdict>] [--model <id>] [--review-model <id>] [--llm-env <file>]
   izyan version                           # show version information
 

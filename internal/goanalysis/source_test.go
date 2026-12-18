@@ -1182,3 +1182,313 @@ func (r *Runner) Execute() {
 		t.Fatalf("Runner.Execute should be marked opaque when struct field func is unresolvable")
 	}
 }
+
+func TestConcreteReceiverUninstantiatedPruningAndSafetyControls(t *testing.T) {
+	// Models the OpenTelemetry propagation.Baggage shape:
+	// - dep/vuln defines Parse()
+	// - dep/prop defines interface Propagator{Extract(string)}, TraceContext (used),
+	//   and Baggage (concrete type with blank interface check `var _ Propagator = Baggage{}`
+	//   whose Extract method calls helper -> vuln.Parse).
+	// - dep/mid imports dep/prop and invokes Propagator.Extract dynamically via an interface.
+	baseFiles := map[string]string{
+		"go.mod": "module example.com/app\n\ngo 1.22\n\nrequire (\n\texample.com/dep v1.0.0\n\texample.com/mid v1.0.0\n)\n",
+		"vendor/modules.txt": `# example.com/dep v1.0.0
+## explicit; go 1.22
+example.com/dep/vuln
+example.com/dep/prop
+# example.com/mid v1.0.0
+## explicit; go 1.22
+example.com/mid/httpwrap
+`,
+		"vendor/example.com/dep/vuln/vuln.go": `package vuln
+
+func Parse(s string) string { return s }
+`,
+		"vendor/example.com/dep/prop/prop.go": `package prop
+
+import "example.com/dep/vuln"
+
+type Propagator interface {
+	Extract(s string) string
+}
+
+type TraceContext struct{}
+var _ Propagator = TraceContext{}
+func (TraceContext) Extract(s string) string { return s }
+
+type Baggage struct{}
+var _ Propagator = Baggage{}
+func (Baggage) Extract(s string) string { return extractHelper(s) }
+func extractHelper(s string) string     { return vuln.Parse(s) }
+`,
+		"vendor/example.com/mid/httpwrap/wrap.go": `package httpwrap
+
+import "example.com/dep/prop"
+
+var global prop.Propagator = prop.TraceContext{}
+
+func Set(p prop.Propagator) { global = p }
+func Handle(s string) string { return global.Extract(s) }
+`,
+		"main.go": `package main
+
+import (
+	"example.com/dep/prop"
+	"example.com/mid/httpwrap"
+)
+
+func main() {
+	httpwrap.Set(prop.TraceContext{})
+	_ = httpwrap.Handle("in")
+}
+`,
+	}
+
+	writeRepo := func(t *testing.T, files map[string]string) string {
+		t.Helper()
+		dir := t.TempDir()
+		for rel, body := range files {
+			full := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+
+	parseSym := domain.SymbolRef{Package: "example.com/dep/vuln", Symbol: "Parse"}
+	extractSym := domain.SymbolRef{Package: "example.com/dep/prop", Symbol: "Baggage.Extract"}
+
+	// 1. Positive case: Baggage is never instantiated anywhere -> both Baggage.Extract and vuln.Parse have 0 live callers.
+	t.Run("uninstantiated_pruned", func(t *testing.T) {
+		dir := writeRepo(t, baseFiles)
+		ix := &Index{Dir: dir}
+		c1, sib1, unb1, err := ix.DepInvocationState(context.Background(), extractSym)
+		if err != nil {
+			t.Fatalf("DepInvocationState(Extract): %v", err)
+		}
+		if c1 != 0 || sib1 || unb1 {
+			t.Fatalf("expected Extract uninstantiated -> (0,false,false), got (%d,%t,%t)", c1, sib1, unb1)
+		}
+		c2, sib2, unb2, err := ix.DepInvocationState(context.Background(), parseSym)
+		if err != nil {
+			t.Fatalf("DepInvocationState(Parse): %v", err)
+		}
+		if c2 != 0 || sib2 || unb2 {
+			t.Fatalf("expected Parse pruned via uninstantiated Baggage -> (0,false,false), got (%d,%t,%t)", c2, sib2, unb2)
+		}
+	})
+
+	// 2. Safety controls (false-safe = 0): every form of instantiation or dynamic
+	// materialization MUST keep vuln.Parse live (callers > 0 or unbounded).
+	controls := []struct {
+		name  string
+		file  string
+		patch string
+	}{
+		{
+			name: "composite_literal_in_product",
+			file: "main.go",
+			patch: `package main
+import ("example.com/dep/prop"; "example.com/mid/httpwrap")
+func main() { httpwrap.Set(prop.Baggage{}); _ = httpwrap.Handle("in") }
+`,
+		},
+		{
+			name: "zero_value_var_in_product",
+			file: "main.go",
+			patch: `package main
+import ("example.com/dep/prop"; "example.com/mid/httpwrap")
+func main() { var b prop.Baggage; httpwrap.Set(b); _ = httpwrap.Handle("in") }
+`,
+		},
+		{
+			name: "new_in_product",
+			file: "main.go",
+			patch: `package main
+import ("example.com/dep/prop"; "example.com/mid/httpwrap")
+func main() { httpwrap.Set(new(prop.Baggage)); _ = httpwrap.Handle("in") }
+`,
+		},
+		{
+			name: "embedded_in_struct_in_mid",
+			file: "vendor/example.com/mid/httpwrap/wrap.go",
+			patch: `package httpwrap
+import "example.com/dep/prop"
+type custom struct { prop.Baggage }
+var global prop.Propagator = custom{}
+func Set(p prop.Propagator) { global = p }
+func Handle(s string) string { return global.Extract(s) }
+`,
+		},
+		{
+			name: "unsafe_in_importer_disables_pruning",
+			file: "vendor/example.com/mid/httpwrap/wrap.go",
+			patch: `package httpwrap
+import ("unsafe"; "example.com/dep/prop")
+var _ = unsafe.Sizeof(0)
+var global prop.Propagator = prop.TraceContext{}
+func Set(p prop.Propagator) { global = p }
+func Handle(s string) string { return global.Extract(s) }
+`,
+		},
+		{
+			name: "reflect_new_in_importer_disables_pruning",
+			file: "vendor/example.com/mid/httpwrap/wrap.go",
+			patch: `package httpwrap
+import ("reflect"; "example.com/dep/prop")
+var global prop.Propagator = prop.TraceContext{}
+func Set(p prop.Propagator) { _ = reflect.New(reflect.TypeOf(p)); global = p }
+func Handle(s string) string { return global.Extract(s) }
+`,
+		},
+	}
+
+	for _, tc := range controls {
+		t.Run(tc.name, func(t *testing.T) {
+			files := make(map[string]string, len(baseFiles))
+			for k, v := range baseFiles {
+				files[k] = v
+			}
+			files[tc.file] = tc.patch
+			dir := writeRepo(t, files)
+			ix := &Index{Dir: dir}
+			c, _, unb, err := ix.DepInvocationState(context.Background(), parseSym)
+			if err != nil {
+				t.Fatalf("DepInvocationState(Parse): %v", err)
+			}
+			if c == 0 && !unb {
+				t.Fatalf("%s: FALSE-SAFE — vuln.Parse must stay live/unbounded, got callers=%d unbounded=%t", tc.name, c, unb)
+			}
+		})
+	}
+}
+
+func TestIsCheckMemberPrecision(t *testing.T) {
+	shouldMatch := []string{
+		"VerifyAudience", "VerifyExpiresAt", "Validate", "ValidateToken",
+		"CheckSignature", "Authenticate", "AuthorizeRequest",
+		"IsValid", "IsAuthorized", "IsAuthenticated", "IsAllowed", "HasPermission", "HasRole",
+	}
+	for _, name := range shouldMatch {
+		if !IsCheckMember(name) {
+			t.Errorf("IsCheckMember(%q) = false, want true", name)
+		}
+	}
+	shouldNotMatch := []string{
+		"IsNormal", "IsNormalString", "IsEmpty", "IsZero", "HasPrefix", "HasSuffix",
+		"Parse", "ServeFile", "SendFile", "Write", "String",
+	}
+	for _, name := range shouldNotMatch {
+		if IsCheckMember(name) {
+			t.Errorf("IsCheckMember(%q) = true, want false (non-security predicate)", name)
+		}
+	}
+}
+
+func TestIndexPatternsScopeExcludesUnrelatedPackages(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": `module example.com/app
+
+go 1.22
+
+require (
+	example.com/dep v1.0.0
+	example.com/other v1.0.0
+)
+`,
+		"vendor/modules.txt": `# example.com/dep v1.0.0
+## explicit; go 1.22
+example.com/dep/vuln
+# example.com/other v1.0.0
+## explicit; go 1.22
+example.com/other/helper
+`,
+		"vendor/example.com/dep/vuln/vuln.go": `package vuln
+
+func Safe() string { return "ok" }
+func Danger(s string) string { return s }
+`,
+		"vendor/example.com/other/helper/helper.go": `package helper
+
+import "example.com/dep/vuln"
+
+func Invoke(s string) string { return vuln.Danger(s) }
+`,
+		"internal/svc/svc.go": `package svc
+
+import "example.com/dep/vuln"
+
+func Run() string { return vuln.Safe() }
+`,
+		"cmd/server/main.go": `package main
+
+import "example.com/app/internal/svc"
+
+func main() { _ = svc.Run() }
+`,
+		"test_fuzz/fuzz.go": `package test_fuzz
+
+import (
+	"example.com/dep/vuln"
+	"example.com/other/helper"
+)
+
+func Fuzz(s string) string { return vuln.Danger(s) + helper.Invoke(s) }
+`,
+	}
+	for rel, content := range files {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sym := domain.SymbolRef{Package: "example.com/dep/vuln", Symbol: "Danger"}
+
+	// Unscoped index sees test_fuzz calling Danger and other/helper calling Danger.
+	unscoped := &Index{Dir: dir}
+	refsAll, err := unscoped.SearchSymbol(context.Background(), sym)
+	if err != nil {
+		t.Fatalf("unscoped SearchSymbol: %v", err)
+	}
+	if len(refsAll) == 0 {
+		t.Fatalf("expected unscoped SearchSymbol to find test_fuzz reference")
+	}
+
+	// Scoped to ./cmd/server: must still load internal/svc, ignore test_fuzz,
+	// and exclude example.com/other/helper from depImporters.
+	scoped := &Index{
+		Dir:      dir,
+		Patterns: []string{"./cmd/server"},
+	}
+	safeSym := domain.SymbolRef{Package: "example.com/dep/vuln", Symbol: "Safe"}
+	safeRefs, err := scoped.SearchSymbol(context.Background(), safeSym)
+	if err != nil {
+		t.Fatalf("scoped SearchSymbol Safe: %v", err)
+	}
+	if len(safeRefs) != 1 {
+		t.Fatalf("expected scoped SearchSymbol to find internal/svc call to Safe, got %+v", safeRefs)
+	}
+	dangerRefs, err := scoped.SearchSymbol(context.Background(), sym)
+	if err != nil {
+		t.Fatalf("scoped SearchSymbol Danger: %v", err)
+	}
+	if len(dangerRefs) != 0 {
+		t.Fatalf("expected scoped SearchSymbol to ignore test_fuzz, got %+v", dangerRefs)
+	}
+	depCallers, siblingLive, unbounded, err := scoped.DepInvocationState(context.Background(), sym)
+	if err != nil {
+		t.Fatalf("scoped DepInvocationState Danger: %v", err)
+	}
+	if depCallers != 0 || siblingLive || unbounded {
+		t.Fatalf("expected scoped DepInvocationState=(0, false, false), got (%d, %t, %t)", depCallers, siblingLive, unbounded)
+	}
+}

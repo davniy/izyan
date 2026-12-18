@@ -12,8 +12,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/davniy/izyan/internal/domain"
 	"github.com/davniy/izyan/internal/toolaudit"
@@ -26,11 +28,30 @@ type Runner interface {
 	RunGovulncheck(ctx context.Context, dir string, build domain.ProductSnapshot) (raw []byte, pattern string, err error)
 }
 
+const (
+	// DefaultGovulncheckMemLimit is the default total memory budget (hard RSS cap)
+	// for one govulncheck subprocess; GOMEMLIMIT is set to 75% of this value so
+	// Go's GC works ahead of the hard watchdog.
+	DefaultGovulncheckMemLimit = "4GiB"
+	defaultGovulncheckGOGC     = "50"
+)
+
 type ExecRunner struct {
 	Bin string
 	// Env carries the target toolchain (PATH/GOTOOLCHAIN) into the
 	// govulncheck subprocess and, for source mode, the `go` it spawns.
 	Env []string
+	// MemLimit sets the memory budget (hard RSS cap; GOMEMLIMIT is set to 75%)
+	// for the govulncheck subprocess (default "4GiB"). Set to "off" to disable.
+	MemLimit string
+	// Timeout bounds each govulncheck subprocess invocation when > 0.
+	Timeout time.Duration
+	// Patterns overrides the default "./..." source-mode package patterns
+	// (e.g. "./cmd/server"). When set, no fallback broadening/narrowing occurs.
+	Patterns []string
+	// FallbackPatterns overrides the default "./cmd/..." fallback when "./..."
+	// fails due to build/CGO errors (e.g. discovered `package main` dirs).
+	FallbackPatterns []string
 }
 
 // resolveGovulnBin finds the govulncheck executable: PATH first, then the
@@ -100,6 +121,7 @@ func (r ExecRunner) RunGovulncheck(ctx context.Context, dir string, build domain
 	extraEnv := r.Env
 	var args []string
 	pattern := "./..."
+	explicitPatterns := false
 	if build.BinaryPath != "" {
 		// Binary mode reads the release artifact's embedded build info: the
 		// real toolchain and module versions, not the source tree's claims.
@@ -110,7 +132,13 @@ func (r ExecRunner) RunGovulncheck(ctx context.Context, dir string, build domain
 		if len(build.BuildTags) > 0 {
 			args = append(args, "-tags", strings.Join(build.BuildTags, ","))
 		}
-		args = append(args, "./...")
+		if len(r.Patterns) > 0 {
+			explicitPatterns = true
+			args = append(args, r.Patterns...)
+			pattern = strings.Join(r.Patterns, " ")
+		} else {
+			args = append(args, "./...")
+		}
 	}
 	var env []string
 	if build.GOOS != "" {
@@ -125,34 +153,152 @@ func (r ExecRunner) RunGovulncheck(ctx context.Context, dir string, build domain
 	}
 	env = append(env, "CGO_ENABLED="+cgo)
 	env = append(env, extraEnv...)
-	stdout, stderr, err := toolaudit.Run(ctx, "govulncheck", "", dir, bin, env, args...)
+	env = applyGovulncheckLimits(env, r.MemLimit)
+	rssCap := govulncheckRSSCapBytes(r.MemLimit)
+
+	runOnce := func(runArgs []string) ([]byte, []byte, error) {
+		runCtx := ctx
+		var cancel context.CancelFunc
+		if r.Timeout > 0 {
+			runCtx, cancel = context.WithTimeout(ctx, r.Timeout)
+			defer cancel()
+		}
+		stdout, stderr, err := toolaudit.RunWithMemoryCap(runCtx, "govulncheck", "", dir, bin, env, rssCap, runArgs...)
+		if err != nil && runCtx.Err() != nil && !errors.Is(err, toolaudit.ErrMemoryCapExceeded) {
+			return stdout, stderr, fmt.Errorf("%w (%v)", runCtx.Err(), err)
+		}
+		return stdout, stderr, err
+	}
+
+	stdout, stderr, err := runOnce(args)
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && ee.ExitCode() == 3 {
 			// govulncheck exits with code 3 when vulnerabilities are found; stdout has the full JSON stream.
 			return stdout, pattern, nil
 		}
-		// Fallback: if ./... failed (e.g. uncompilable optional subpackages/cgo),
-		// try package patterns for main entrypoints if ./cmd exists. The
-		// narrowed scope is reported via the pattern return value.
-		if len(args) > 0 && args[len(args)-1] == "./..." {
-			if st, serr := os.Stat(filepath.Join(dir, "cmd")); serr == nil && st.IsDir() {
+		// Never retry ./cmd/... if ./... was killed by timeout or hard RSS cap —
+		// repeating on a giant monorepo only burns the remaining case budget.
+		if errors.Is(err, toolaudit.ErrMemoryCapExceeded) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return stdout, pattern, fmt.Errorf("govulncheck: %w", err)
+		}
+		// Fallback: if "./..." failed (e.g. uncompilable optional subpackages/cgo),
+		// try discovered main-package patterns (if supplied) or "./cmd/..." if ./cmd exists.
+		// The narrowed scope is reported via the pattern return value.
+		if !explicitPatterns && len(args) > 0 && args[len(args)-1] == "./..." {
+			var fallback []string
+			if len(r.FallbackPatterns) > 0 {
+				fallback = append([]string(nil), r.FallbackPatterns...)
+			} else if st, serr := os.Stat(filepath.Join(dir, "cmd")); serr == nil && st.IsDir() {
+				fallback = []string{"./cmd/..."}
+			}
+			if len(fallback) > 0 {
 				fbArgs := make([]string, len(args)-1)
 				copy(fbArgs, args[:len(args)-1])
-				fbArgs = append(fbArgs, "./cmd/...")
-				fbStdout, fbStderr, fbErr := toolaudit.Run(ctx, "govulncheck", "", dir, bin, env, fbArgs...)
+				fbArgs = append(fbArgs, fallback...)
+				fbPattern := strings.Join(fallback, " ")
+				fbStdout, fbStderr, fbErr := runOnce(fbArgs)
 				if fbErr == nil {
-					return fbStdout, "./cmd/...", nil
+					return fbStdout, fbPattern, nil
 				}
 				if errors.As(fbErr, &ee) && ee.ExitCode() == 3 {
-					return fbStdout, "./cmd/...", nil
+					return fbStdout, fbPattern, nil
 				}
-				stderr = append(append(stderr, "\nfallback ./cmd/...: "...), fbStderr...)
+				stderr = append(append(stderr, "\nfallback "+fbPattern+": "...), fbStderr...)
 			}
 		}
 		return stdout, pattern, fmt.Errorf("govulncheck: %w: %s", err, stderr)
 	}
 	return stdout, pattern, nil
+}
+
+// govulncheckRSSCapBytes returns the hard process-group RSS cap in bytes
+// matching memLimit (default 4GiB). Returns 0 only when memLimit is "off".
+func govulncheckRSSCapBytes(memLimit string) int64 {
+	limit := strings.TrimSpace(memLimit)
+	if limit == "" {
+		if ambient := strings.TrimSpace(os.Getenv("GOMEMLIMIT")); ambient != "" {
+			limit = ambient
+		} else {
+			limit = DefaultGovulncheckMemLimit
+		}
+	}
+	if strings.EqualFold(limit, "off") {
+		return 0
+	}
+	n, ok := parseByteSize(limit)
+	if !ok || n <= 0 {
+		return (4 << 30) // 4 GiB conservative fallback
+	}
+	return n
+}
+
+func parseByteSize(s string) (int64, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	lower := strings.ToLower(s)
+	mult := int64(1)
+	suffix := ""
+	for _, cand := range []string{"gib", "mib", "kib", "gb", "mb", "kb", "g", "m", "k", "b"} {
+		if strings.HasSuffix(lower, cand) {
+			suffix = cand
+			break
+		}
+	}
+	numStr := strings.TrimSpace(s[:len(s)-len(suffix)])
+	switch suffix {
+	case "gib", "gb", "g":
+		mult = 1 << 30
+	case "mib", "mb", "m":
+		mult = 1 << 20
+	case "kib", "kb", "k":
+		mult = 1 << 10
+	}
+	v, err := strconv.ParseInt(numStr, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	return v * mult, true
+}
+
+func applyGovulncheckLimits(env []string, memLimit string) []string {
+	limit := strings.TrimSpace(memLimit)
+	if limit == "" {
+		if ambient := strings.TrimSpace(os.Getenv("GOMEMLIMIT")); ambient != "" {
+			limit = ambient
+		} else {
+			limit = DefaultGovulncheckMemLimit
+		}
+	}
+	if strings.EqualFold(limit, "off") {
+		return env
+	}
+	if !hasEnvKey(env, "GOMEMLIMIT") {
+		// Set Go's soft heap target to 75% of the hard RSS cap so GC reacts
+		// before the RSS watchdog fires.
+		softLimit := limit
+		if n, ok := parseByteSize(limit); ok && n >= (256<<20) {
+			softMiB := (n * 3 / 4) >> 20
+			softLimit = fmt.Sprintf("%dMiB", softMiB)
+		}
+		env = append(env, "GOMEMLIMIT="+softLimit)
+	}
+	if !hasEnvKey(env, "GOGC") && strings.TrimSpace(os.Getenv("GOGC")) == "" {
+		env = append(env, "GOGC="+defaultGovulncheckGOGC)
+	}
+	return env
+}
+
+func hasEnvKey(env []string, key string) bool {
+	prefix := key + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // DBInformer is an optional Runner capability: it reports the local
@@ -210,6 +356,18 @@ type Result struct {
 	// vulnerability database govulncheck used. An advisory absent here was
 	// never evaluated — silence is not evidence of no path.
 	KnownOSVs map[string]bool
+	// ScanLevel is the effective govulncheck scan_level from the config
+	// message ("symbol", "package", or "module"). Stripped binaries downgrade
+	// binary-mode scans to "package" or "module".
+	ScanLevel string
+	// ScanMode is the govulncheck scan_mode from the config message ("source" or "binary").
+	ScanMode string
+}
+
+// IsSymbolLevel reports whether govulncheck executed symbol-level call-graph
+// analysis. Stripped binaries downgrade scan_level to "package" or "module".
+func (r Result) IsSymbolLevel() bool {
+	return strings.EqualFold(strings.TrimSpace(r.ScanLevel), "symbol")
 }
 
 // Covers reports whether the vulnerability was in govulncheck's DB.
@@ -237,6 +395,21 @@ func Parse(raw []byte) (Result, error) {
 		var msg map[string]json.RawMessage
 		if err := dec.Decode(&msg); err != nil {
 			return res, fmt.Errorf("decode govulncheck stream: %w", err)
+		}
+		if cfgRaw, ok := msg["config"]; ok {
+			var cfg struct {
+				ScanLevel string `json:"scan_level"`
+				ScanMode  string `json:"scan_mode"`
+			}
+			if err := json.Unmarshal(cfgRaw, &cfg); err == nil {
+				if strings.TrimSpace(cfg.ScanLevel) != "" {
+					res.ScanLevel = strings.TrimSpace(cfg.ScanLevel)
+				}
+				if strings.TrimSpace(cfg.ScanMode) != "" {
+					res.ScanMode = strings.TrimSpace(cfg.ScanMode)
+				}
+			}
+			continue
 		}
 		if f, ok := msg["finding"]; ok {
 			var finding Finding

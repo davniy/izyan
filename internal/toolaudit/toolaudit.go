@@ -50,13 +50,23 @@ func RecorderFrom(ctx context.Context) *Recorder {
 	return r
 }
 
+// ErrMemoryCapExceeded is returned when a child process group exceeds its hard RSS cap.
+var ErrMemoryCapExceeded = errors.New("process exceeded hard RSS memory cap")
+
 // Run executes name args in dir with env appended to the ambient
 // environment, records the execution through the context's recorder,
 // and returns the raw stdout/stderr so callers keep their own error
 // handling. version tags the record when the caller knows the tool's
 // version (e.g. the resolved toolchain); pass "" otherwise.
 func Run(ctx context.Context, tool, version, dir, name string, env []string, args ...string) (stdout, stderr []byte, err error) {
-	cmd := exec.CommandContext(ctx, name, args...)
+	return RunWithMemoryCap(ctx, tool, version, dir, name, env, 0, args...)
+}
+
+// RunWithMemoryCap executes name args in dir like Run, and when rssCapBytes > 0
+// monitors the child's process-group resident set size every second, SIGKILLing
+// the group and returning ErrMemoryCapExceeded if RSS exceeds rssCapBytes.
+func RunWithMemoryCap(ctx context.Context, tool, version, dir, name string, env []string, rssCapBytes int64, args ...string) (stdout, stderr []byte, err error) {
+	cmd := exec.Command(name, args...)
 	cmd.Dir = dir
 	if len(env) > 0 {
 		cmd.Env = append(cmd.Environ(), env...)
@@ -64,7 +74,7 @@ func Run(ctx context.Context, tool, version, dir, name string, env []string, arg
 	var so, se bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &so, &se
 	start := time.Now()
-	err = cmd.Run()
+	err = runProcessGroupWithRSSCap(ctx, cmd, rssCapBytes)
 	rec := domain.ToolExecution{
 		Tool:         tool,
 		Version:      version,
@@ -79,7 +89,7 @@ func Run(ctx context.Context, tool, version, dir, name string, env []string, arg
 		if errors.As(err, &ee) {
 			rec.ExitCode = ee.ExitCode()
 		} else {
-			rec.ExitCode = -1 // never started / killed by ctx cancel
+			rec.ExitCode = -1 // never started / killed by ctx cancel or RSS cap
 		}
 		rec.Error = err.Error()
 	}
@@ -87,6 +97,69 @@ func Run(ctx context.Context, tool, version, dir, name string, env []string, arg
 		r.Record(rec)
 	}
 	return so.Bytes(), se.Bytes(), err
+}
+
+const (
+	pipeTeardownTimeout = 500 * time.Millisecond
+	rssWatchInterval    = time.Second
+	rssSampleTimeout    = 2 * time.Second
+)
+
+func runProcessGroupWithRSSCap(ctx context.Context, cmd *exec.Cmd, rssCapBytes int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	setProcessGroup(cmd)
+	cmd.WaitDelay = pipeTeardownTimeout
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pgid := cmd.Process.Pid
+	done := make(chan struct{})
+	watcherDone := make(chan struct{})
+	var memKilled bool
+	var peakRSS int64
+	go func() {
+		defer close(watcherDone)
+		var ticker *time.Ticker
+		var tickCh <-chan time.Time
+		if rssCapBytes > 0 {
+			ticker = time.NewTicker(rssWatchInterval)
+			defer ticker.Stop()
+			tickCh = ticker.C
+		}
+		for {
+			select {
+			case <-ctx.Done():
+				killProcessGroup(cmd)
+				return
+			case <-done:
+				return
+			case <-tickCh:
+				rss, alive := sampleProcessGroupRSS(ctx, pgid)
+				if rss > peakRSS {
+					peakRSS = rss
+				}
+				if alive && rss > rssCapBytes {
+					select {
+					case <-done:
+						return
+					default:
+					}
+					memKilled = true
+					killProcessGroup(cmd)
+					return
+				}
+			}
+		}
+	}()
+	err := cmd.Wait()
+	close(done)
+	<-watcherDone
+	if memKilled {
+		return fmt.Errorf("%w (peak %d MiB > cap %d MiB)", ErrMemoryCapExceeded, peakRSS>>20, rssCapBytes>>20)
+	}
+	return err
 }
 
 func hashOf(b []byte) string {

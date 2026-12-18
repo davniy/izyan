@@ -34,7 +34,7 @@ func runEval(args []string) error {
 	var o analyzeOpts
 	commonFlags(fs, &o)
 	corpusPath := fs.String("corpus", "", "evaluation corpus JSON")
-	caseFilter := fs.String("case", "", "comma-separated list or pattern of case IDs to run (e.g. 'real-yaml*', 'real-yaml-const')")
+	caseFilter := fs.String("case", "", "comma-separated list or pattern of case IDs to run (e.g. 'example-*', 'example-const')")
 	jobs := fs.Int("j", 4, "number of parallel case evaluations (default 4; 1 for sequential)")
 	clean := fs.Bool("clean", false, "force re-materialization of generated product modules (wipe .gen)")
 	outMD := fs.String("out", "", "write markdown report to file")

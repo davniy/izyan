@@ -205,3 +205,64 @@ func TestConstantPayloadNotInvalidatedByDecoderReflection(t *testing.T) {
 		}
 	})
 }
+
+func TestIngressScanHandlesBodylessDeclsWithoutPanic(t *testing.T) {
+	// Assembly-backed / //go:linkname declarations have decl.Body == nil.
+	// Scanning interface call sites, callers, returns, and reflect calls across
+	// a module containing such declarations must never panic.
+	pkgPath := "example.com/asmdep"
+	tpkg := types.NewPackage(pkgPath, "asmdep")
+	named := types.NewNamed(types.NewTypeName(token.NoPos, tpkg, "Impl", nil), types.NewStruct(nil, nil), nil)
+	recv := types.NewVar(token.NoPos, tpkg, "x", named)
+	param := types.NewVar(token.NoPos, tpkg, "cb", types.NewSignatureType(nil, nil, nil, nil, nil, false))
+	sig := types.NewSignatureType(recv, nil, nil, types.NewTuple(param), nil, false)
+	methodFn := types.NewFunc(token.NoPos, tpkg, "Run", sig)
+
+	cbIdent := ast.NewIdent("cb")
+	stubDecl := &ast.FuncDecl{
+		Name: ast.NewIdent("asmStub"),
+		Type: &ast.FuncType{
+			Params: &ast.FieldList{
+				List: []*ast.Field{{Names: []*ast.Ident{cbIdent}}},
+			},
+		},
+		Body: nil, // bodyless assembly stub
+	}
+	pkg := &packages.Package{
+		PkgPath: pkgPath,
+		Types:   tpkg,
+		TypesInfo: &types.Info{
+			Defs: map[*ast.Ident]types.Object{
+				cbIdent: param,
+			},
+		},
+	}
+	stubRef := fnDeclRef{pkg: pkg, decl: stubDecl, key: pkgPath + ".asmStub", fn: methodFn}
+
+	s := &ingressScan{
+		ix:      &Index{fset: token.NewFileSet()},
+		module:  pkgPath,
+		modPkgs: []*packages.Package{pkg},
+		decls: map[string]fnDeclRef{
+			stubRef.key: stubRef,
+		},
+		callers: map[string][]string{
+			stubRef.key: {stubRef.key},
+		},
+	}
+
+	if got := s.ifaceCallArgs(stubRef, 0); len(got) != 0 {
+		t.Fatalf("expected 0 ifaceCallArgs on bodyless decl, got %d", len(got))
+	}
+	if got := s.paramFuncValues(pkg, stubRef, param); len(got) != 0 {
+		t.Fatalf("expected 0 paramFuncValues on bodyless decl, got %d", len(got))
+	}
+	if got := s.returnExprs(pkg, methodFn); len(got) != 0 {
+		t.Fatalf("expected 0 returnExprs on bodyless decl, got %d", len(got))
+	}
+	s.objectState(ingressEntry{pkg: pkg, enc: stubDecl}, ast.NewIdent("v"), 0)
+	s.reflectCall(pkg, stubRef, &ast.CallExpr{Fun: ast.NewIdent("Call")}, methodFn, func(fnDeclRef) {})
+	if len(s.blockers) == 0 {
+		t.Fatalf("expected reflectCall on bodyless decl to conservatively record a blocker")
+	}
+}

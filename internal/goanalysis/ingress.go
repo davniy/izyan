@@ -436,7 +436,7 @@ func (s *ingressScan) objectState(e ingressEntry, expr ast.Expr, argIdx int) {
 		expr = u.X
 	}
 	id, ok := expr.(*ast.Ident)
-	if !ok || e.pkg.TypesInfo == nil || e.enc == nil {
+	if !ok || e.pkg.TypesInfo == nil || e.enc == nil || e.enc.Body == nil {
 		return
 	}
 	obj, ok := e.pkg.TypesInfo.ObjectOf(id).(*types.Var)
@@ -1121,7 +1121,7 @@ func (s *ingressScan) paramFuncValues(pkg *packages.Package, d fnDeclRef, v *typ
 	var out []rhsRef
 	for _, ck := range s.inEdges()[d.key] {
 		cd, ok := s.decls[ck]
-		if !ok || cd.pkg == nil || cd.pkg.TypesInfo == nil {
+		if !ok || cd.pkg == nil || cd.pkg.TypesInfo == nil || cd.decl == nil || cd.decl.Body == nil {
 			continue
 		}
 		ast.Inspect(cd.decl.Body, func(n ast.Node) bool {
@@ -1163,6 +1163,9 @@ func (s *ingressScan) paramFuncValues(pkg *packages.Package, d fnDeclRef, v *typ
 func (s *ingressScan) returnExprs(callerPkg *packages.Package, fn *types.Func) []rhsRef {
 	var out []rhsRef
 	push := func(pkg *packages.Package, decl *ast.FuncDecl) {
+		if decl == nil || decl.Body == nil {
+			return
+		}
 		ast.Inspect(decl.Body, func(n ast.Node) bool {
 			rs, ok := n.(*ast.ReturnStmt)
 			if !ok {
@@ -1208,7 +1211,7 @@ func (s *ingressScan) ifaceCallArgs(d fnDeclRef, idx int) []rhsRef {
 	if s.methodCalls == nil {
 		s.methodCalls = map[string][]selCall{}
 		for _, cd := range s.decls {
-			if cd.pkg == nil || cd.pkg.TypesInfo == nil {
+			if cd.pkg == nil || cd.pkg.TypesInfo == nil || cd.decl == nil || cd.decl.Body == nil {
 				continue
 			}
 			ast.Inspect(cd.decl.Body, func(n ast.Node) bool {
@@ -1488,25 +1491,27 @@ func sigHasReceiver(fn *types.Func) bool {
 // closure — the invoked code may contain sources the inventory never saw.
 func (s *ingressScan) reflectCall(pkg *packages.Package, d fnDeclRef, call *ast.CallExpr, fn *types.Func, push func(fnDeclRef)) {
 	var names []string
-	ast.Inspect(d.decl.Body, func(n ast.Node) bool {
-		c, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		f, ok := calleeObject(pkg.TypesInfo, c.Fun).(*types.Func)
-		if !ok || f.Pkg() == nil || f.Pkg().Path() != "reflect" {
-			return true
-		}
-		if f.Name() != "MethodByName" {
-			return true
-		}
-		if len(c.Args) > 0 {
-			if lit, ok := c.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
-				names = append(names, strings.Trim(lit.Value, `"`))
+	if d.decl != nil && d.decl.Body != nil {
+		ast.Inspect(d.decl.Body, func(n ast.Node) bool {
+			c, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
 			}
-		}
-		return true
-	})
+			f, ok := calleeObject(pkg.TypesInfo, c.Fun).(*types.Func)
+			if !ok || f.Pkg() == nil || f.Pkg().Path() != "reflect" {
+				return true
+			}
+			if f.Name() != "MethodByName" {
+				return true
+			}
+			if len(c.Args) > 0 {
+				if lit, ok := c.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					names = append(names, strings.Trim(lit.Value, `"`))
+				}
+			}
+			return true
+		})
+	}
 	pos := s.ix.fset.Position(call.Pos())
 	if len(names) == 0 {
 		s.blockers = append(s.blockers, fmt.Sprintf(
@@ -2190,7 +2195,7 @@ func (s *ingressScan) scanCalleeParamWrites(pkg *packages.Package, fn *types.Fun
 		return false
 	}
 	fd, fp := s.ix.funcDecl(fn)
-	if fd == nil || fp == nil || fd.Type == nil || fd.Type.Params == nil {
+	if fd == nil || fd.Body == nil || fp == nil || fd.Type == nil || fd.Type.Params == nil {
 		return false
 	}
 	// Map arg index to the param object.

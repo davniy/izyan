@@ -32,6 +32,10 @@ var ErrSymbolNotFoundInPackage = errors.New("symbol not found in package")
 type Index struct {
 	Dir   string
 	Build domain.ProductSnapshot
+	// Patterns optionally scopes product loading and the reverse import index
+	// to the transitive closure of specific target package patterns (e.g.
+	// ["./cmd/server"]). Empty defaults to "./..." (full repository) and "all".
+	Patterns []string
 	// Env carries the target toolchain (PATH/GOTOOLCHAIN) into package
 	// loading, so stdlib symbols resolve under the release's GOROOT, not
 	// the local toolchain's.
@@ -198,6 +202,8 @@ type Index struct {
 	// to its owning module path ("" = stdlib) — built in the same "all"
 	// load as importers.
 	pkgModules map[string]string
+	// uninstRecv memoizes concreteReceiverUninstantiated results by "pkg.Type".
+	uninstRecv map[string]bool
 }
 
 // buildEnv derives GOOS/GOARCH/CGO env for tool invocations.
@@ -248,7 +254,16 @@ func (ix *Index) load(ctx context.Context) error {
 	if len(ix.Build.BuildTags) > 0 {
 		cfg.BuildFlags = []string{"-tags", strings.Join(ix.Build.BuildTags, ",")}
 	}
-	rawPkgs, err := packages.Load(cfg, "./...")
+	patterns := []string{"./..."}
+	if len(ix.Patterns) > 0 {
+		scopedProd, err := ix.loadScopedClosure(ctx)
+		if err != nil {
+			ix.loadErr = err
+			return ix.loadErr
+		}
+		patterns = scopedProd
+	}
+	rawPkgs, err := packages.Load(cfg, patterns...)
 	if err != nil {
 		ix.loadErr = err
 		return ix.loadErr
@@ -695,8 +710,17 @@ func IsCheckMember(name string) bool {
 }
 
 func isCheckMember(name string) bool {
-	checkPrefixes := []string{"Verify", "Validate", "Check", "Authenticate", "Authorize", "Is", "Has"}
+	checkPrefixes := []string{"Verify", "Validate", "Check", "Authenticate", "Authorize"}
 	for _, p := range checkPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	securityPredicates := []string{
+		"IsValid", "IsAuthorized", "IsAuthenticated", "IsAllowed", "IsPermitted", "IsTrusted",
+		"HasPermission", "HasRole", "HasScope", "HasAccess",
+	}
+	for _, p := range securityPredicates {
 		if strings.HasPrefix(name, p) {
 			return true
 		}
@@ -1037,13 +1061,19 @@ func (ix *Index) DepInvocationState(ctx context.Context, ref domain.SymbolRef) (
 	}
 	subjPkgs := ix.extrasFor(ref.Package)
 	mod := ""
+	var subjPkg *packages.Package
 	for _, p := range subjPkgs {
-		if p.Module != nil {
+		if p.PkgPath == ref.Package {
+			subjPkg = p
+		}
+		if p.Module != nil && mod == "" {
 			mod = p.Module.Path
-			break
 		}
 	}
-	_, name := splitSymbol(ref.Symbol)
+	typeName, name := splitSymbol(ref.Symbol)
+	if typeName != "" && subjPkg != nil && ix.concreteReceiverUninstantiated(ctx, subjPkg, typeName) {
+		return 0, false, false, nil
+	}
 	if ast.IsExported(name) {
 		importers, ierr := ix.depImporters(ctx)
 		if ierr != nil {
@@ -1088,7 +1118,6 @@ func (ix *Index) DepInvocationState(ctx context.Context, ref domain.SymbolRef) (
 	if callers > 0 || unbounded {
 		return callers, false, unbounded, nil
 	}
-	typeName, name := splitSymbol(ref.Symbol)
 	if typeName == "" || !isCheckMember(name) {
 		return 0, false, false, nil
 	}
@@ -1293,11 +1322,16 @@ func (ix *Index) depSiteLive(ctx context.Context, s CallSiteRef, fuel int, seen 
 		return true
 	}
 	callerSym := name
+	recvTypeNameStr := ""
 	if s.enclosing.Recv != nil && len(s.enclosing.Recv.List) > 0 {
 		typeName := recvDeclName(s.enclosing.Recv.List[0].Type)
 		if typeName != "" {
+			recvTypeNameStr = typeName
 			callerSym = typeName + "." + name
 		}
+	}
+	if recvTypeNameStr != "" && ix.concreteReceiverUninstantiated(ctx, s.pkg, recvTypeNameStr) {
+		return false
 	}
 	key := s.pkg.PkgPath + "." + callerSym
 	if seen[key] {
@@ -1310,10 +1344,19 @@ func (ix *Index) depSiteLive(ctx context.Context, s CallSiteRef, fuel int, seen 
 	if len(ix.productRefsTo(fref)) > 0 {
 		return true // the product itself can invoke the caller
 	}
+	isExportedMethod := recvTypeNameStr != "" && ast.IsExported(name)
+	if isExportedMethod {
+		for _, iref := range ix.ifaceCallerRefs(fref) {
+			if len(ix.productRefsTo(iref)) > 0 {
+				return true // product invokes an interface implemented by this instantiated receiver
+			}
+		}
+	}
 	mod := ""
 	if s.pkg.Module != nil {
 		mod = s.pkg.Module.Path
 	}
+	hasOtherImporters := false
 	if ast.IsExported(name) {
 		importers, err := ix.depImporters(ctx)
 		if err != nil {
@@ -1325,6 +1368,7 @@ func (ix *Index) depSiteLive(ctx context.Context, s CallSiteRef, fuel int, seen 
 				otherPkgs = append(otherPkgs, im.path)
 			}
 		}
+		hasOtherImporters = len(otherPkgs) > 0
 		if len(otherPkgs) > 16 {
 			return true
 		}
@@ -1339,21 +1383,40 @@ func (ix *Index) depSiteLive(ctx context.Context, s CallSiteRef, fuel int, seen 
 					return true
 				}
 			}
+			if isExportedMethod {
+				for _, iref := range ix.ifaceCallerRefs(fref) {
+					for _, os := range ix.findCallSitesIn(opLoaded, iref) {
+						if ix.depSiteLive(ctx, os, fuel-1, seen) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		// Another module imports s.pkg and this concrete receiver was NOT proved
+		// uninstantiated; interface dispatch from outside mod is not covered by
+		// mod's product-only entry cone, so stay conservative (false-safe = 0).
+		if isExportedMethod && hasOtherImporters && ix.methodInAnyInterface(name) {
+			return true
 		}
 	}
-	// Check reachability via the module's entry cone:
-	if mod != "" {
+	// Check reachability via the module's entry cone ONLY when no other
+	// dependency module imports mod: depCone seeds exclusively from product
+	// call sites (ix.pkgs), so if a third-party module (e.g. otelhttp) enters
+	// mod via an interface or exported API, depCone(mod) would miss calls to
+	// unexported helpers inside mod.
+	if mod != "" && !ix.depModuleImportedExternally(ctx, mod) {
 		if cone := ix.depCone(mod); cone != nil {
 			if !cone[key] {
 				return false
 			}
-		} else if s.enclosing.Recv != nil && len(s.enclosing.Recv.List) > 0 && ast.IsExported(name) {
+		} else if isExportedMethod {
 			// Interface dispatch cannot be ruled out when cone is unavailable and an interface declaring this method exists
 			if ix.methodInAnyInterface(name) {
 				return true
 			}
 		}
-	} else if s.enclosing.Recv != nil && len(s.enclosing.Recv.List) > 0 && ast.IsExported(name) {
+	} else if isExportedMethod {
 		if ix.methodInAnyInterface(name) {
 			return true
 		}
@@ -1370,6 +1433,306 @@ func (ix *Index) depSiteLive(ctx context.Context, s CallSiteRef, fuel int, seen 
 		}
 		if ix.depSiteLive(ctx, is, fuel-1, seen) {
 			return true
+		}
+	}
+	return false
+}
+
+// maxUninstReceiverImporters caps how many non-product direct importers of a
+// package concreteReceiverUninstantiated will load and inspect. Exceeding it
+// stays conservative (returns false).
+const maxUninstReceiverImporters = 24
+
+// concreteReceiverUninstantiated reports whether concrete named type typeName
+// declared in pkg is provably never instantiated anywhere in the program's
+// import graph (false-safe = 0).
+//
+// Soundness conditions (all must hold, else returns false):
+//  1. typeName resolves to a concrete (non-interface) *types.Named in pkg.
+//  2. Complete reverse-import graph is available (depImporters), no package in
+//     the graph imports "plugin", and no product package importing pkg was
+//     skipped during index load.
+//  3. Every direct importer of pkg (product, same module, and other modules)
+//     is loaded cleanly with valid TypesInfo (capped at maxUninstReceiverImporters
+//     non-product importers).
+//  4. Neither pkg nor any direct importer uses unsafe, plugin, cgo ("C"),
+//     assembly/C OtherFiles, //go:linkname, or reflect.New/reflect.NewAt.
+//  5. No direct importer references pkg.typeName anywhere outside pure
+//     compile-time blank interface checks (var _ Iface = T{} / &T{} / (*T)(nil)),
+//     and pkg itself never references typeName outside its own TypeSpec, method
+//     receiver clauses, and pure compile-time blank interface checks.
+func (ix *Index) concreteReceiverUninstantiated(ctx context.Context, pkg *packages.Package, typeName string) bool {
+	if pkg == nil || pkg.Types == nil || pkg.TypesInfo == nil || typeName == "" {
+		return false
+	}
+	tn, ok := pkg.Types.Scope().Lookup(typeName).(*types.TypeName)
+	if !ok || tn.IsAlias() {
+		return false
+	}
+	named, ok := tn.Type().(*types.Named)
+	if !ok || named.Underlying() == nil {
+		return false
+	}
+	if _, isIface := named.Underlying().(*types.Interface); isIface {
+		return false
+	}
+
+	cacheKey := pkg.PkgPath + "." + typeName
+	if ix.uninstRecv != nil {
+		if res, cached := ix.uninstRecv[cacheKey]; cached {
+			return res
+		}
+	}
+	record := func(res bool) bool {
+		if ix.uninstRecv == nil {
+			ix.uninstRecv = map[string]bool{}
+		}
+		ix.uninstRecv[cacheKey] = res
+		return res
+	}
+
+	if len(ix.skippedImports[pkg.PkgPath]) > 0 {
+		return record(false)
+	}
+	importers, err := ix.depImporters(ctx)
+	if err != nil {
+		return false
+	}
+	if len(importers["plugin"]) > 0 {
+		return record(false)
+	}
+
+	// Build lookup of already-loaded packages (product + extras) so we only
+	// call loadExtra for importers not yet resident.
+	loadedByPath := make(map[string]*packages.Package, len(ix.pkgs)+len(ix.extraPkgs))
+	for _, p := range ix.pkgs {
+		if p != nil && p.PkgPath != "" && len(p.Errors) == 0 && p.TypesInfo != nil {
+			loadedByPath[p.PkgPath] = p
+		}
+	}
+	for _, p := range ix.allExtras() {
+		if p != nil && p.PkgPath != "" && len(p.Errors) == 0 && p.TypesInfo != nil {
+			if _, exists := loadedByPath[p.PkgPath]; !exists {
+				loadedByPath[p.PkgPath] = p
+			}
+		}
+	}
+
+	var importerPkgs []*packages.Package
+	seenImp := map[string]bool{pkg.PkgPath: true}
+	nonProdCount := 0
+	for _, im := range importers[pkg.PkgPath] {
+		if im.path == "" || seenImp[im.path] {
+			continue
+		}
+		seenImp[im.path] = true
+		if p, ok := loadedByPath[im.path]; ok {
+			importerPkgs = append(importerPkgs, p)
+			continue
+		}
+		if ix.isProductPath(im.path) {
+			// A product package in importers that is absent from valid ix.pkgs
+			// failed type-checking — stay conservative.
+			return record(false)
+		}
+		nonProdCount++
+		if nonProdCount > maxUninstReceiverImporters {
+			return record(false)
+		}
+		loaded, lerr := ix.loadExtra(ctx, im.path)
+		if lerr != nil {
+			return false
+		}
+		var matched *packages.Package
+		for _, lp := range loaded {
+			if lp != nil && lp.PkgPath == im.path && len(lp.Errors) == 0 && lp.TypesInfo != nil {
+				matched = lp
+				break
+			}
+		}
+		if matched == nil {
+			return record(false)
+		}
+		importerPkgs = append(importerPkgs, matched)
+	}
+
+	if pkgHasDynamicMaterializationOrTypeRef(pkg, pkg.PkgPath, typeName, true) {
+		return record(false)
+	}
+	for _, impPkg := range importerPkgs {
+		if pkgHasDynamicMaterializationOrTypeRef(impPkg, pkg.PkgPath, typeName, false) {
+			return record(false)
+		}
+	}
+	return record(true)
+}
+
+func pkgHasDynamicMaterializationOrTypeRef(pkg *packages.Package, targetPkg, targetType string, isDeclaringPkg bool) bool {
+	if pkg == nil || pkg.TypesInfo == nil || len(pkg.Errors) > 0 {
+		return true
+	}
+	for _, f := range pkg.OtherFiles {
+		lower := strings.ToLower(f)
+		if strings.HasSuffix(lower, ".s") || strings.HasSuffix(lower, ".c") || strings.HasSuffix(lower, ".cc") || strings.HasSuffix(lower, ".cpp") {
+			return true
+		}
+	}
+	info := pkg.TypesInfo
+	isTargetTypeName := func(obj types.Object) bool {
+		tn, ok := obj.(*types.TypeName)
+		if !ok || tn.Pkg() == nil {
+			return false
+		}
+		return tn.Pkg().Path() == targetPkg && tn.Name() == targetType
+	}
+
+	for _, f := range pkg.Syntax {
+		for _, imp := range f.Imports {
+			switch strings.Trim(imp.Path.Value, `"`) {
+			case "unsafe", "plugin", "C":
+				return true
+			}
+		}
+		for _, cg := range f.Comments {
+			for _, cm := range cg.List {
+				if strings.HasPrefix(cm.Text, "//go:linkname") {
+					return true
+				}
+			}
+		}
+
+		// Track AST nodes that are exempted because they never instantiate
+		// or expose a runtime value of targetType:
+		//   - in declaring pkg: the type declaration itself (TypeSpec) and
+		//     method receiver clauses (FuncDecl.Recv) for targetType;
+		//   - in any pkg: pure compile-time blank interface checks
+		//     (var _ SomeInterface = T{} / &T{} / (*T)(nil)).
+		found := false
+		ast.Inspect(f, func(n ast.Node) bool {
+			if found || n == nil {
+				return false
+			}
+			switch node := n.(type) {
+			case *ast.TypeSpec:
+				if isDeclaringPkg && isTargetTypeName(info.Defs[node.Name]) {
+					return false
+				}
+			case *ast.ValueSpec:
+				if isPureBlankInterfaceCheck(info, node, isTargetTypeName) {
+					return false
+				}
+			case *ast.FuncDecl:
+				if isDeclaringPkg && node.Recv != nil && len(node.Recv.List) > 0 &&
+					recvDeclName(node.Recv.List[0].Type) == targetType {
+					// Inspect params/results/body, skipping only node.Recv.
+					if node.Type != nil {
+						ast.Inspect(node.Type, func(inner ast.Node) bool {
+							if found || inner == nil {
+								return false
+							}
+							if checkNodeForTypeRefOrReflect(info, inner, isTargetTypeName) {
+								found = true
+								return false
+							}
+							return true
+						})
+					}
+					if !found && node.Body != nil {
+						ast.Inspect(node.Body, func(inner ast.Node) bool {
+							if found || inner == nil {
+								return false
+							}
+							if checkNodeForTypeRefOrReflect(info, inner, isTargetTypeName) {
+								found = true
+								return false
+							}
+							return true
+						})
+					}
+					return false
+				}
+			}
+			if checkNodeForTypeRefOrReflect(info, n, isTargetTypeName) {
+				found = true
+				return false
+			}
+			return true
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+func checkNodeForTypeRefOrReflect(info *types.Info, n ast.Node, isTargetTypeName func(types.Object) bool) bool {
+	switch e := n.(type) {
+	case *ast.Ident:
+		if isTargetTypeName(info.Uses[e]) {
+			return true
+		}
+	case *ast.CallExpr:
+		if fn, ok := calleeObject(info, e.Fun).(*types.Func); ok &&
+			fn.Pkg() != nil && fn.Pkg().Path() == "reflect" &&
+			(fn.Name() == "New" || fn.Name() == "NewAt") {
+			return true
+		}
+	}
+	return false
+}
+
+// isPureBlankInterfaceCheck reports whether vs is a side-effect-free compile-time
+// interface satisfaction assertion such as `var _ TextMapPropagator = Baggage{}`,
+// `var _ Iface = &Impl{}`, or `var _ Iface = (*Impl)(nil)`.
+func isPureBlankInterfaceCheck(info *types.Info, vs *ast.ValueSpec, isTargetTypeName func(types.Object) bool) bool {
+	if vs == nil || len(vs.Names) == 0 || len(vs.Values) != len(vs.Names) {
+		return false
+	}
+	for _, nm := range vs.Names {
+		if nm == nil || nm.Name != "_" {
+			return false
+		}
+	}
+	if vs.Type == nil {
+		return false
+	}
+	t := info.TypeOf(vs.Type)
+	if t == nil {
+		return false
+	}
+	if _, isIface := t.Underlying().(*types.Interface); !isIface {
+		return false
+	}
+	if tn, ok := t.(*types.Named); ok && isTargetTypeName(tn.Obj()) {
+		return false
+	}
+	for _, val := range vs.Values {
+		if !isSideEffectFreeZeroExpr(val) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSideEffectFreeZeroExpr(e ast.Expr) bool {
+	e = ast.Unparen(e)
+	switch v := e.(type) {
+	case *ast.CompositeLit:
+		return len(v.Elts) == 0
+	case *ast.UnaryExpr:
+		if v.Op == token.AND {
+			if cl, ok := ast.Unparen(v.X).(*ast.CompositeLit); ok && len(cl.Elts) == 0 {
+				return true
+			}
+		}
+	case *ast.CallExpr:
+		// (*T)(nil)
+		if len(v.Args) == 1 {
+			if id, ok := ast.Unparen(v.Args[0]).(*ast.Ident); ok && id.Name == "nil" {
+				if _, isStar := ast.Unparen(v.Fun).(*ast.StarExpr); isStar {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -1402,6 +1765,74 @@ type depImporter struct {
 	module string
 }
 
+// loadScopedClosure resolves the transitive dependency graph of ix.Patterns
+// (import edges + module ownership, no syntax/types). It populates ix.importers
+// and ix.pkgModules scoped strictly to that binary's closure and returns the
+// sorted list of main-module (product) package paths reachable from ix.Patterns
+// so ix.load type-checks every product package linked into the target binary
+// while excluding unrelated commands, examples, or fuzz harnesses.
+func (ix *Index) loadScopedClosure(ctx context.Context) ([]string, error) {
+	cfg := &packages.Config{
+		Mode:    packages.NeedName | packages.NeedImports | packages.NeedModule | packages.NeedDeps,
+		Dir:     ix.Dir,
+		Env:     append(os.Environ(), append(buildEnv(ix.Build), ix.Env...)...),
+		Context: ctx,
+	}
+	if len(ix.Build.BuildTags) > 0 {
+		cfg.BuildFlags = []string{"-tags", strings.Join(ix.Build.BuildTags, ",")}
+	}
+	roots, err := packages.Load(cfg, ix.Patterns...)
+	if err != nil {
+		return nil, err
+	}
+	if len(roots) == 0 {
+		return nil, fmt.Errorf("scoped patterns %v matched no packages", ix.Patterns)
+	}
+
+	m := map[string][]depImporter{}
+	pm := map[string]string{}
+	prodSet := map[string]bool{}
+	visited := map[string]bool{}
+	var walk func(p *packages.Package, isRoot bool)
+	walk = func(p *packages.Package, isRoot bool) {
+		if p == nil || p.PkgPath == "" || visited[p.PkgPath] {
+			return
+		}
+		visited[p.PkgPath] = true
+		mod := ""
+		if p.Module != nil {
+			mod = p.Module.Path
+		}
+		pm[p.PkgPath] = mod
+		if isRoot || (p.Module != nil && p.Module.Main) {
+			prodSet[p.PkgPath] = true
+		}
+		for impPath, impPkg := range p.Imports {
+			m[impPath] = append(m[impPath], depImporter{path: p.PkgPath, module: mod})
+			walk(impPkg, false)
+		}
+	}
+	for _, r := range roots {
+		walk(r, true)
+	}
+	if len(prodSet) == 0 {
+		return nil, fmt.Errorf("scoped patterns %v yielded no valid product packages", ix.Patterns)
+	}
+	scopedProd := make([]string, 0, len(prodSet))
+	for p := range prodSet {
+		scopedProd = append(scopedProd, p)
+	}
+	// Deterministic order for reproducible diagnostics and tests.
+	for i := 1; i < len(scopedProd); i++ {
+		for j := i; j > 0 && scopedProd[j] < scopedProd[j-1]; j-- {
+			scopedProd[j], scopedProd[j-1] = scopedProd[j-1], scopedProd[j]
+		}
+	}
+	ix.importers = m
+	ix.pkgModules = pm
+	return scopedProd, nil
+}
+
 // depImporters builds the reverse import index of the whole dependency
 // closure (product + deps, no syntax) so deadness checks can tell
 // whether an exported dep function could be invoked from another
@@ -1414,6 +1845,9 @@ func (ix *Index) depImporters(ctx context.Context) (map[string][]depImporter, er
 	ctx = ix.ctxOr(ctx)
 	if err := ix.load(ctx); err != nil {
 		return nil, err
+	}
+	if ix.importers != nil {
+		return ix.importers, nil
 	}
 	cfg := &packages.Config{
 		Mode:    packages.NeedName | packages.NeedImports | packages.NeedModule,
@@ -1453,6 +1887,29 @@ func (ix *Index) depModuleOf(pkgPath string) string {
 		_, _ = ix.depImporters(ix.ctxOr(context.Background()))
 	}
 	return ix.pkgModules[pkgPath]
+}
+
+// depModuleImportedExternally reports whether any non-product package outside
+// mod imports any package belonging to mod. Any error conservatively returns true.
+func (ix *Index) depModuleImportedExternally(ctx context.Context, mod string) bool {
+	if mod == "" {
+		return true
+	}
+	m, err := ix.depImporters(ctx)
+	if err != nil {
+		return true
+	}
+	for pkgPath, imps := range m {
+		if pkgPath != mod && !strings.HasPrefix(pkgPath, mod+"/") {
+			continue
+		}
+		for _, im := range imps {
+			if !ix.isProductPath(im.path) && im.module != mod {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // importedByOtherModule reports whether pkgPath is imported by a

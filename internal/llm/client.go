@@ -78,9 +78,27 @@ func truthy(s string) bool {
 	return false
 }
 
+// proxyEnvKeys are the lowercase proxy variable names net/http reads through
+// http.ProxyFromEnvironment. Matching is case-insensitive because the Windows
+// environment is; an auto-discovered dotenv file must not set any spelling.
+var proxyEnvKeys = map[string]struct{}{
+	"http_proxy": {}, "https_proxy": {}, "no_proxy": {},
+}
+
 // LoadDotEnv loads KEY=VALUE lines from path into the environment without
 // overriding variables that are already set.
 func LoadDotEnv(path string) error {
+	return loadDotEnv(path, nil)
+}
+
+// LoadDotEnvWithoutProxy loads KEY=VALUE lines like LoadDotEnv but skips the
+// proxy variables HTTP_PROXY, HTTPS_PROXY, NO_PROXY and their lowercase
+// spellings, so an auto-discovered dotenv file cannot redirect LLM traffic.
+func LoadDotEnvWithoutProxy(path string) error {
+	return loadDotEnv(path, proxyEnvKeys)
+}
+
+func loadDotEnv(path string, skip map[string]struct{}) error {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -95,6 +113,11 @@ func LoadDotEnv(path string) error {
 			continue
 		}
 		k = strings.TrimSpace(k)
+		if skip != nil {
+			if _, skipKey := skip[strings.ToLower(k)]; skipKey {
+				continue
+			}
+		}
 		v = strings.Trim(strings.TrimSpace(v), `"'`)
 		if os.Getenv(k) == "" {
 			if err := os.Setenv(k, v); err != nil {
@@ -110,8 +133,14 @@ type Client struct {
 	http *http.Client
 }
 
+// llmProxyFromEnvironment resolves the proxy for LLM requests from the
+// process environment (HTTP_PROXY, HTTPS_PROXY, NO_PROXY). It is a variable so
+// a test can substitute a proxy without touching the environment, which
+// http.ProxyFromEnvironment reads only once per process.
+var llmProxyFromEnvironment = http.ProxyFromEnvironment
+
 func NewClient(cfg Config) *Client {
-	tr := &http.Transport{}
+	tr := &http.Transport{Proxy: llmProxyFromEnvironment}
 	if cfg.InsecureTLS {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec -- explicit opt-in for internal endpoints
 	}

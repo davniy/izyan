@@ -8,6 +8,7 @@
 # LLM env files (may contain API keys)
 .env
 .env.*
+.env_*
 !.env.example
 # built binaries at repo root (bare "analyzer" would ignore cmd/analyzer/)
 /analyzer

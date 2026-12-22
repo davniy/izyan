@@ -3,12 +3,15 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/davniy/izyan/internal/harness"
 )
 
 // Memory budget enforcement for the analysis process. Real products can
@@ -34,13 +37,20 @@ func applyMemoryLimit(ctx context.Context, budget int64) (context.Context, conte
 		return ctx, func() {}
 	}
 	debug.SetMemoryLimit(int64(float64(budget) * 0.9))
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancelCause := context.WithCancelCause(ctx)
+	cancel := func() { cancelCause(context.Canceled) }
 	done := make(chan struct{})
+	watch := &memoryLimitWatch{
+		budget: budget,
+		cancel: func() { cancelCause(harness.ErrMemoryLimit) },
+		freeOS: debug.FreeOSMemory,
+		exit:   os.Exit,
+		stderr: os.Stderr,
+		now:    time.Now,
+	}
 	go func() {
 		t := time.NewTicker(200 * time.Millisecond)
 		defer t.Stop()
-		overBudget := 0
-		var lastFree time.Time
 		for {
 			select {
 			case <-done:
@@ -50,40 +60,56 @@ func applyMemoryLimit(ctx context.Context, budget int64) (context.Context, conte
 				runtime.ReadMemStats(&m)
 				// HeapSys+StackInuse is the memory the runtime actually
 				// holds — the number that matters against machine RAM.
-				used := int64(m.HeapSys) + int64(m.StackInuse)
-				switch {
-				case used > budget/2*3:
-					// Past 150%: cancellation already went out; the
-					// analysis may still not yield (pure-Go loop) — a
-					// persistent hold means the host is at risk.
-					overBudget++
-					if overBudget >= 5 {
-						fmt.Fprintf(os.Stderr,
-							"analyzer: memory %.1fGiB held past 150%% of --mem-limit for over a second — aborting to protect the host\n",
-							float64(used)/float64(int64(1)<<30))
-						os.Exit(4)
-					}
-				case used > budget:
-					overBudget = 0
-					cancel()
-					// HeapSys counts spans the runtime keeps mapped for
-					// reuse — collectable garbage can look like retained
-					// memory under this metric. Force a scavenge sweep so
-					// the next sample reflects live heap; a truly live
-					// hold does not shrink and still hits the 150% abort.
-					if time.Since(lastFree) > time.Second {
-						debug.FreeOSMemory()
-						lastFree = time.Now()
-					}
-				default:
-					overBudget = 0
-				}
+				watch.sample(int64(m.HeapSys) + int64(m.StackInuse))
 			}
 		}
 	}()
 	return ctx, func() {
 		close(done)
 		cancel()
+	}
+}
+
+// memoryLimitWatch is the watchdog state machine: any sample above budget
+// cancels cooperatively, and a hold past 150% for at least a second exits.
+type memoryLimitWatch struct {
+	budget int64
+	cancel func()
+	freeOS func()
+	exit   func(int)
+	stderr io.Writer
+	now    func() time.Time
+
+	firstOver time.Time
+	lastFree  time.Time
+	hasFreed  bool
+}
+
+func (w *memoryLimitWatch) sample(used int64) {
+	now := w.now()
+	over := used > w.budget
+	overHalf := over && used-w.budget > w.budget/2
+	if over {
+		w.cancel()
+		if !w.hasFreed || now.Sub(w.lastFree) > time.Second {
+			w.freeOS()
+			w.hasFreed = true
+			w.lastFree = now
+		}
+	}
+	if !overHalf {
+		w.firstOver = time.Time{}
+		return
+	}
+	if w.firstOver.IsZero() {
+		w.firstOver = now
+		return
+	}
+	if now.Sub(w.firstOver) >= time.Second {
+		fmt.Fprintf(w.stderr,
+			"analyzer: memory %.1fGiB held past 150%% of --mem-limit for over a second — aborting to protect the host\n",
+			float64(used)/float64(int64(1)<<30))
+		w.exit(4)
 	}
 }
 

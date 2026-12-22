@@ -1,91 +1,84 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"flag"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/davniy/izyan/internal/triage"
+	"github.com/davniy/izyan/internal/harness"
 )
 
-func TestTriageGovulncheckModeFlag(t *testing.T) {
-	t.Run("both entry points reject an unknown mode", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			run  func([]string) error
-		}{
-			{name: "triage", run: runTriage},
-			{name: "bench", run: runTriageBench},
-		} {
-			for _, value := range []string{"sometimes", ""} {
-				if err := tc.run([]string{"--govulncheck-mode=" + value}); err == nil ||
-					!strings.Contains(err.Error(), "govulncheck-mode") {
-					t.Fatalf("%s accepted %q: %v", tc.name, value, err)
-				}
-			}
-		}
-	})
-
-	t.Run("default and valid values propagate", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			args []string
-			want triage.GovulncheckMode
-		}{
-			{name: "default", want: triage.GovulncheckModeLazy},
-			{name: "off", args: []string{"--govulncheck-mode", "off"}, want: triage.GovulncheckModeOff},
-			{name: "lazy", args: []string{"--govulncheck-mode=lazy"}, want: triage.GovulncheckModeLazy},
-			{name: "always", args: []string{"--govulncheck-mode=always"}, want: triage.GovulncheckModeAlways},
-		} {
-			fs := flag.NewFlagSet("triage test", flag.ContinueOnError)
-			mode := triageGovulncheckModeFlag(fs)
-			if err := fs.Parse(tc.args); err != nil {
-				t.Fatalf("%s: parse: %v", tc.name, err)
-			}
-			if *mode != tc.want {
-				t.Fatalf("%s: mode = %q, want %q", tc.name, *mode, tc.want)
-			}
-			cfg, err := triageGovulncheckConfig(*mode, "", "", "", time.Minute, "4GiB", 0)
-			if err != nil {
-				t.Fatalf("%s: config: %v", tc.name, err)
-			}
-			if cfg.Mode != tc.want {
-				t.Fatalf("%s: config mode = %q, want %q", tc.name, cfg.Mode, tc.want)
-			}
-		}
-	})
-
-	t.Run("both entry points parse a valid mode", func(t *testing.T) {
-		if err := runTriage([]string{"--govulncheck-mode=off"}); err == nil ||
-			!strings.Contains(err.Error(), "requires --cve") {
-			t.Fatalf("triage did not parse a valid mode: %v", err)
-		}
-		if err := runTriageBench([]string{"--govulncheck-mode=always"}); err == nil ||
-			!strings.Contains(err.Error(), "requires --tasks") {
-			t.Fatalf("bench did not parse a valid mode: %v", err)
-		}
-	})
+func clearLLMEnvForTest(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"LLM_BASE_URL",
+		"LLM_API_KEY",
+		"LLM_ANALYZE_MODEL",
+		"LLM_BUILD_MODEL",
+		"LLM_REASONING_EFFORT",
+		"LLM_TIMEOUT_SEC",
+		"LLM_MAX_TOKENS",
+		"LLM_INSECURE_TLS",
+	} {
+		t.Setenv(key, "")
+		_ = os.Unsetenv(key)
+	}
 }
 
-func TestTriageReasoningEffortFlagReachesBothCommands(t *testing.T) {
-	t.Setenv("LLM_REASONING_EFFORT", "")
+func captureStdoutForTest(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdout = w
+	var buf bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(&buf, r)
+		close(done)
+	}()
+
+	runErr := fn()
+	_ = w.Close()
+	os.Stdout = orig
+	<-done
+	_ = r.Close()
+	return buf.String(), runErr
+}
+
+func TestRunTriageRequiresArgs(t *testing.T) {
+	if err := runTriage([]string{"--cve", "GO-2026-0001", "--repo", t.TempDir()}); err == nil ||
+		!strings.Contains(err.Error(), "requires --out") {
+		t.Fatalf("expected --out error, got %v", err)
+	}
+	if err := runTriage([]string{"--out", t.TempDir()}); err == nil ||
+		!strings.Contains(err.Error(), "triage requires") {
+		t.Fatalf("expected input validation error, got %v", err)
+	}
+	if err := runTriageBench([]string{"--out", t.TempDir()}); err == nil ||
+		!strings.Contains(err.Error(), "triage bench requires") {
+		t.Fatalf("expected bench validation error, got %v", err)
+	}
+}
+
+func TestRunTriageReasoningEffortFlagReachesBothCommands(t *testing.T) {
+	clearLLMEnvForTest(t)
 	if err := runTriage([]string{"--reasoning-effort= low "}); err == nil ||
-		!strings.Contains(err.Error(), "requires --cve") {
+		!strings.Contains(err.Error(), "requires --out") {
 		t.Fatalf("triage did not parse --reasoning-effort: %v", err)
 	}
 	if got := os.Getenv("LLM_REASONING_EFFORT"); got != "low" {
 		t.Fatalf("LLM_REASONING_EFFORT = %q, want low", got)
 	}
 	if err := runTriageBench([]string{"--reasoning-effort", "none"}); err == nil ||
-		!strings.Contains(err.Error(), "requires --tasks") {
+		!strings.Contains(err.Error(), "triage bench requires") {
 		t.Fatalf("bench did not parse --reasoning-effort: %v", err)
 	}
 	if got := os.Getenv("LLM_REASONING_EFFORT"); got != "none" {
@@ -93,165 +86,160 @@ func TestTriageReasoningEffortFlagReachesBothCommands(t *testing.T) {
 	}
 }
 
-func TestTriageReasoningEffortPrecedenceInRequest(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		flag   string
-		dotenv string
-		want   string
-	}{
-		{name: "flag wins over dotenv", flag: "xhigh", dotenv: "low", want: "xhigh"},
-		{name: "dotenv wins over unset", dotenv: "low", want: "low"},
-		{name: "unset sends nothing", want: ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			for _, key := range []string{"LLM_BASE_URL", "LLM_BUILD_MODEL", "LLM_REASONING_EFFORT"} {
-				t.Setenv(key, "")
-				if err := os.Unsetenv(key); err != nil {
-					t.Fatal(err)
-				}
-			}
-			effort := make(chan *string, 1)
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var body struct {
-					Model           string  `json:"model"`
-					ReasoningEffort *string `json:"reasoning_effort"`
-				}
-				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-					t.Errorf("decode request: %v", err)
-				}
-				if body.Model != "request-model" {
-					t.Errorf("model = %q, want request-model", body.Model)
-				}
-				effort <- body.ReasoningEffort
-				w.Header().Set("Content-Type", "application/json")
-				fmt.Fprint(w, `{"model":"served-model","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`)
-			}))
-			t.Cleanup(srv.Close)
+func TestRunTriageFastPathE2EZeroLLM(t *testing.T) {
+	clearLLMEnvForTest(t)
+	dir := t.TempDir()
+	repoDir := filepath.Join(dir, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte("module example.com/triageapp\n\ngo 1.23\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vulnFile := filepath.Join(dir, "vuln.json")
+	vulnJSON := `{
+		"id": "GO-2021-0061",
+		"summary": "Excessive resource consumption in gopkg.in/yaml.v2",
+		"affected": [{
+			"package": {"ecosystem": "Go", "name": "gopkg.in/yaml.v2"},
+			"ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "2.2.8"}]}],
+			"ecosystem_specific": {"imports": [{"path": "gopkg.in/yaml.v2", "symbols": ["Unmarshal"]}]}
+		}]
+	}`
+	if err := os.WriteFile(vulnFile, []byte(vulnJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
-			dotenv := filepath.Join(t.TempDir(), ".env")
-			content := fmt.Sprintf("LLM_BASE_URL=%s\nLLM_BUILD_MODEL=request-model\n", srv.URL)
-			if tc.dotenv != "" {
-				content += "LLM_REASONING_EFFORT=" + tc.dotenv + "\n"
-			}
-			if err := os.WriteFile(dotenv, []byte(content), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := triageApplyReasoningEffort(tc.flag); err != nil {
-				t.Fatalf("apply flag: %v", err)
-			}
-			completer, model, err := triageCompleter(dotenv, "")
-			if err != nil {
-				t.Fatalf("triageCompleter: %v", err)
-			}
-			if model != "request-model" {
-				t.Fatalf("model = %q, want request-model", model)
-			}
-			if _, err := completer.Complete(context.Background(), "", nil); err != nil {
-				t.Fatalf("Complete: %v", err)
-			}
-			got := <-effort
-			if tc.want == "" {
-				if got != nil {
-					t.Fatalf("reasoning_effort = %q, want absent", *got)
-				}
-				return
-			}
-			if got == nil || *got != tc.want {
-				t.Fatalf("reasoning_effort = %v, want %q", got, tc.want)
-			}
+	outDir := filepath.Join(dir, "out")
+	stdout, err := captureStdoutForTest(t, func() error {
+		return runTriage([]string{
+			"--vuln-file", vulnFile,
+			"--repo", repoDir,
+			"--skip-govulncheck",
+			"--out", outDir,
 		})
+	})
+	if err != nil {
+		t.Fatalf("runTriage fast-path failed: %v", err)
+	}
+	if !strings.Contains(stdout, "not_affected") {
+		t.Fatalf("expected OpenVEX not_affected in stdout, got:\n%s", stdout)
+	}
+	for _, name := range []string{"input.json", "facts.json", "verdict.json", "decision.md", "openvex.json"} {
+		if _, err := os.Stat(filepath.Join(outDir, name)); err != nil {
+			t.Fatalf("missing artifact %s: %v", name, err)
+		}
+	}
+	v, err := harness.ReadVerdict(filepath.Join(outDir, "verdict.json"))
+	if err != nil {
+		t.Fatalf("ReadVerdict: %v", err)
+	}
+	if v.VEXStatus != harness.VEXStatusNotAffected || !v.DeterministicClosure {
+		t.Fatalf("unexpected verdict: %+v", v)
 	}
 }
 
-// TestTriageAdvisoryIdentifiers pins the CLI boundary: separator-only input
-// is rejected before model setup, and an ordered list reaches the loader and
-// the decision. The cache holds both the per-candidate entry the loader uses
-// and the concatenated key a single-id implementation would use, so this test
-// never contacts the real OSV API while still failing if the list is not
-// split.
-func TestTriageAdvisoryIdentifiers(t *testing.T) {
-	for _, raw := range []string{"", " ,\t "} {
-		t.Run(fmt.Sprintf("rejects %q", raw), func(t *testing.T) {
-			err := runTriage([]string{"--cve", raw, "--repo", t.TempDir(), "--out", t.TempDir()})
-			if err == nil || !strings.Contains(err.Error(), "requires --cve") {
-				t.Fatalf("runTriage(%q) = %v, want the required-argument error before model setup", raw, err)
-			}
-		})
+func TestRunTriageFlagWiringToHarness(t *testing.T) {
+	clearLLMEnvForTest(t)
+	orig := triageRun
+	t.Cleanup(func() { triageRun = orig })
+
+	var got harness.CaseConfig
+	triageRun = func(_ context.Context, cfg harness.CaseConfig) (harness.CaseOutcome, error) {
+		got = cfg
+		return harness.CaseOutcome{
+			VerdictPath: filepath.Join(cfg.OutDir, "verdict.json"),
+			Verdict: harness.Verdict{
+				AdvisoryID:   cfg.Input.PrimaryVulnID(),
+				VEXStatus:    harness.VEXStatusUnderInvestigation,
+				FinalVerdict: harness.VerdictUnknown,
+			},
+		}, nil
 	}
 
-	t.Run("ordered list reaches the loader and the decision", func(t *testing.T) {
-		for _, key := range []string{"LLM_BASE_URL", "LLM_BUILD_MODEL", "LLM_ANALYZE_MODEL"} {
-			t.Setenv(key, "")
-			if err := os.Unsetenv(key); err != nil {
-				t.Fatal(err)
-			}
-		}
-		final := `{"final":{"category":"uncertain","confidence":"low","summary":"No verified evidence.","claims":[],"open_questions":[]}}`
-		reply, err := json.Marshal(map[string]any{
-			"model": "served-model",
-			"choices": []any{map[string]any{
-				"message":       map[string]any{"content": final},
-				"finish_reason": "stop",
-			}},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(reply)
-		}))
-		t.Cleanup(srv.Close)
-
-		dotenv := filepath.Join(t.TempDir(), ".env")
-		env := fmt.Sprintf("LLM_BASE_URL=%s\nLLM_BUILD_MODEL=request-model\n", srv.URL)
-		if err := os.WriteFile(dotenv, []byte(env), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		repo := t.TempDir()
-		if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/product\n\ngo 1.22\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		cache := t.TempDir()
-		advisoryDir := filepath.Join(cache, "advisory")
-		if err := os.MkdirAll(advisoryDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		cached := []byte(`{"schema_version":"advisory.v1","id":"GO-known","summary":"cached"}`)
-		for _, name := range []string{"GO-known.v3.json", "GO-known,CVE-unknown.v3.json"} {
-			if err := os.WriteFile(filepath.Join(advisoryDir, name), cached, 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		out := t.TempDir()
-		if err := runTriage([]string{
-			"--cve", "GO-known,CVE-unknown", "--repo", repo, "--out", out,
-			"--cache-dir", cache, "--llm-env", dotenv, "--govulncheck-mode", "off",
-		}); err != nil {
-			t.Fatalf("runTriage: %v", err)
-		}
-
-		raw, err := os.ReadFile(filepath.Join(out, "decision.json"))
-		if err != nil {
-			t.Fatalf("decision.json: %v", err)
-		}
-		var d triage.Decision
-		if err := json.Unmarshal(raw, &d); err != nil {
-			t.Fatalf("decode decision.json: %v", err)
-		}
-		if got := strings.Join(d.Case.Identifiers, ","); got != "GO-known,CVE-unknown" {
-			t.Fatalf("case identifiers = %v, want both requested ids in order", d.Case.Identifiers)
-		}
-		if d.Case.CVE != "GO-known" {
-			t.Fatalf("case cve = %q, want the first requested id", d.Case.CVE)
-		}
-		if d.Advisory == nil || d.Advisory.ID != "GO-known" {
-			t.Fatalf("advisory = %+v, want the resolved candidate", d.Advisory)
-		}
-		if d.Error != "" {
-			t.Fatalf("decision error = %q", d.Error)
-		}
+	dir := t.TempDir()
+	ticketFile := filepath.Join(dir, "ticket.txt")
+	if err := os.WriteFile(ticketFile, []byte("Operator context note"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(dir, "out")
+	err := runTriage([]string{
+		"--cve", "CVE-2026-1234, GO-2026-5678",
+		"--repo", dir,
+		"--commit", "v1.2.3",
+		"--checkout-commit",
+		"--ticket", ticketFile,
+		"--component", "edge-gw",
+		"--goos", "linux",
+		"--goarch", "amd64",
+		"--build-tags", "amq,prod",
+		"--target-pkg", "./cmd/gw",
+		"--distributions-dir", "/tmp/distr",
+		"--artifact-url", "https://artifacts.example.com/app.zip",
+		"--download-inputs",
+		"--out", outDir,
 	})
+	if err != nil {
+		t.Fatalf("runTriage: %v", err)
+	}
+	if got.Input.PrimaryVulnID() != "CVE-2026-1234" || len(got.Input.VulnIDs) != 2 {
+		t.Fatalf("unexpected VulnIDs: %+v", got.Input)
+	}
+	if !got.CheckoutCommit || got.Input.Commit != "v1.2.3" {
+		t.Fatalf("unexpected checkout config: checkout=%t commit=%q", got.CheckoutCommit, got.Input.Commit)
+	}
+	if got.Input.GOOS != "linux" || got.Input.GOARCH != "amd64" || len(got.Input.BuildTags) != 2 {
+		t.Fatalf("unexpected build config: %+v", got.Input)
+	}
+	if len(got.Input.TargetPackages) != 1 || got.Input.TargetPackages[0] != "./cmd/gw" {
+		t.Fatalf("unexpected target packages: %+v", got.Input.TargetPackages)
+	}
+	if got.DistributionsDir != "/tmp/distr" || !got.DownloadInputs || got.Input.ArtifactURL != "https://artifacts.example.com/app.zip" {
+		t.Fatalf("unexpected distribution flags: dir=%q dl=%t url=%q", got.DistributionsDir, got.DownloadInputs, got.Input.ArtifactURL)
+	}
+	if got.Input.ContextNote != "Operator context note" {
+		t.Fatalf("unexpected context note: %q", got.Input.ContextNote)
+	}
+	if !got.WithCritic {
+		t.Fatalf("expected --critic default true for izyan triage")
+	}
+}
+
+func TestRunTriageBenchE2EStubbed(t *testing.T) {
+	clearLLMEnvForTest(t)
+	orig := triageRunBench
+	t.Cleanup(func() { triageRunBench = orig })
+
+	var got harness.BenchConfig
+	triageRunBench = func(_ context.Context, cfg harness.BenchConfig) (harness.BenchSummary, error) {
+		got = cfg
+		raw, _ := json.Marshal(harness.BenchSummary{Tasks: 2, Decided: 2, Correct: 2, Accuracy: 1, DecidedRate: 1})
+		_ = os.MkdirAll(cfg.OutDir, 0o755)
+		_ = os.WriteFile(filepath.Join(cfg.OutDir, "metrics.json"), raw, 0o644)
+		return harness.BenchSummary{Tasks: 2, Decided: 2, Correct: 2, Accuracy: 1, DecidedRate: 1}, nil
+	}
+
+	outDir := filepath.Join(t.TempDir(), "bench-out")
+	stdout, err := captureStdoutForTest(t, func() error {
+		return runTriage([]string{
+			"bench",
+			"--tasks", "tasks.jsonl",
+			"--repos-dir", t.TempDir(),
+			"--case", "demo-*",
+			"--workers", "2",
+			"--out", outDir,
+		})
+	})
+	if err != nil {
+		t.Fatalf("runTriage bench: %v", err)
+	}
+	if got.CaseGlob != "demo-*" || got.Workers != 2 {
+		t.Fatalf("unexpected bench config: %+v", got)
+	}
+	if !strings.Contains(stdout, "cases=2 decided=2 correct=2") {
+		t.Fatalf("unexpected bench stdout:\n%s", stdout)
+	}
 }

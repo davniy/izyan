@@ -50,6 +50,8 @@ func main() {
 		err = runRemediate(os.Args[2:])
 	case "triage":
 		err = runTriage(os.Args[2:])
+	case "step":
+		err = runStep(os.Args[2:])
 	case "knowledge":
 		err = runKnowledge(os.Args[2:])
 	case "version", "-version", "--version", "-v":
@@ -71,8 +73,9 @@ func usage() {
   izyan eval    --corpus <path> [--repo <path>] [--case <id|glob>] [-j <n>] [--clean] [options]  # corpus regression run
   izyan remediate --repo <path> --vuln <id> [--apply] [--run-tests]  # plan/apply fix + re-analyze
   izyan knowledge [--knowledge <path>]  # dump the effective ecosystem knowledge base
-  izyan triage  --cve <id> --repo <path> --out <dir> [--commit <sha>] [--model <id>] [--llm-env <file>]  # one ticket: exploitability decision
-  izyan triage bench --tasks <vex_bench.jsonl> --repos-dir <dir> --out <dir> [--case <glob>] [--workers <n>]  # VEX-Bench run
+  izyan triage  --cve <id> --repo <path> --out <dir> [--commit <sha>] [--checkout-commit] [--distribution <path>] [--model <id>] [--llm-env <file>]  # full 5-step harness triage
+  izyan triage bench --tasks <vex_bench.jsonl> --repos-dir <dir> --out <dir> [--case <glob>] [--workers <n>] [--distributions-dir <dir>] [--download-inputs]  # VEX-Bench parallel run
+  izyan step    <intake|facts|investigate|verify|critic|report|run> [options]  # step-by-step triage pipeline (debuggable JSON artifacts)
   izyan version                           # show version information
 
 options:
@@ -763,8 +766,9 @@ func (a llmCompleterAdapter) Complete(ctx context.Context, system, user string) 
 
 // loadLLMEnv loads the LLM dotenv file: explicit --llm-env wins, else it
 // probes .env in the working directory and the analyzed repo.
-// Missing files are ignored; malformed lines are skipped. Guarded by
-// llmEnvMu: concurrent os.Setenv from parallel scan workers would race.
+// Missing files are ignored; malformed lines are skipped. Auto-discovered
+// files never supply proxy variables. Guarded by llmEnvMu: concurrent
+// os.Setenv from parallel scan workers would race.
 var (
 	llmEnvMu     sync.Mutex
 	llmEnvLoaded = make(map[string]bool)
@@ -775,11 +779,13 @@ func loadLLMEnv(explicit, repo string) {
 	defer llmEnvMu.Unlock()
 
 	candidates := []string{explicit}
+	loadDotEnv := llm.LoadDotEnv
 	if explicit == "" {
 		candidates = []string{".env"}
 		if repo != "" {
 			candidates = append(candidates, filepath.Join(repo, ".env"))
 		}
+		loadDotEnv = llm.LoadDotEnvWithoutProxy
 	}
 	for _, p := range candidates {
 		if p == "" || llmEnvLoaded[p] {
@@ -788,7 +794,7 @@ func loadLLMEnv(explicit, repo string) {
 		if _, err := os.Stat(p); err != nil {
 			continue
 		}
-		_ = llm.LoadDotEnv(p)
+		_ = loadDotEnv(p)
 		llmEnvLoaded[p] = true
 		return
 	}

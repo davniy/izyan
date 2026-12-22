@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"io"
+	"math"
 	"runtime"
 	"runtime/debug"
 	"testing"
@@ -48,6 +50,81 @@ func TestApplyMemoryLimitDisabled(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("disabled guard cancelled the context")
 	default:
+	}
+}
+
+// A jump straight past 150% still cancels cooperatively before the hold timer
+// starts; every over-budget sample keeps requesting cancellation.
+func TestMemGuardCancelsJumpAbove150Percent(t *testing.T) {
+	now := time.Unix(1000, 0)
+	cancels, exits, frees := 0, 0, 0
+	w := &memoryLimitWatch{
+		budget: 4 << 30,
+		cancel: func() { cancels++ },
+		freeOS: func() { frees++ },
+		exit:   func(int) { exits++ },
+		stderr: io.Discard,
+		now:    func() time.Time { return now },
+	}
+	w.sample(7 << 30)
+	if cancels != 1 || exits != 0 || frees != 1 {
+		t.Fatalf("jump above 150%%: cancels=%d exits=%d frees=%d, want 1/0/1", cancels, exits, frees)
+	}
+	now = now.Add(200 * time.Millisecond)
+	w.sample(4<<30 + 1)
+	if cancels != 2 || exits != 0 {
+		t.Fatalf("second over-budget sample: cancels=%d exits=%d, want 2/0", cancels, exits)
+	}
+}
+
+// The hard exit waits for a full second after the first over-150% sample; five
+// samples inside 800 ms must not exit.
+func TestMemGuardHardExitAfterElapsedSecond(t *testing.T) {
+	now := time.Unix(1000, 0)
+	exits := 0
+	w := &memoryLimitWatch{
+		budget: 4 << 30,
+		cancel: func() {},
+		freeOS: func() {},
+		exit:   func(int) { exits++ },
+		stderr: io.Discard,
+		now:    func() time.Time { return now },
+	}
+	w.sample(7 << 30)
+	for range 4 {
+		now = now.Add(200 * time.Millisecond)
+		w.sample(7 << 30)
+	}
+	if exits != 0 {
+		t.Fatalf("exited after 800ms of over-150%% samples")
+	}
+	now = now.Add(200 * time.Millisecond)
+	w.sample(7 << 30)
+	if exits != 1 {
+		t.Fatalf("exits after one second = %d, want 1", exits)
+	}
+}
+
+// The maximum int64 budget must not overflow the 150% threshold and exit a
+// healthy process.
+func TestMemGuardMaxBudgetNeverExits(t *testing.T) {
+	now := time.Unix(1000, 0)
+	cancels, exits := 0, 0
+	w := &memoryLimitWatch{
+		budget: math.MaxInt64,
+		cancel: func() { cancels++ },
+		freeOS: func() {},
+		exit:   func(int) { exits++ },
+		stderr: io.Discard,
+		now:    func() time.Time { return now },
+	}
+	for range 10 {
+		now = now.Add(200 * time.Millisecond)
+		w.sample(1 << 20)
+		w.sample(math.MaxInt64)
+	}
+	if cancels != 0 || exits != 0 {
+		t.Fatalf("max budget: cancels=%d exits=%d, want 0/0", cancels, exits)
 	}
 }
 

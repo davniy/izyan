@@ -161,7 +161,7 @@ func (ix *Index) callAt(site domain.CallSite) (*ast.CallExpr, *ast.FuncDecl, *pa
 	if call, enc, pkg := ix.scanCallAt(site); call != nil {
 		return call, enc, pkg, nil
 	}
-	if _, err := ix.loadExtra(ix.ctxOr(nil), "file="+site.File); err == nil {
+	if _, err := ix.loadExtra(ix.ctxOr(context.TODO()), "file="+site.File); err == nil {
 		if call, enc, pkg := ix.scanCallAt(site); call != nil {
 			return call, enc, pkg, nil
 		}
@@ -799,50 +799,10 @@ func findVarInit(pkg *packages.Package, v *types.Var) ast.Expr {
 	return nil
 }
 
-// findLocalAssign finds an assignment `id = rhs` inside enc that dominates
-// the argument identifier. MVP heuristic: the last AssignStmt/ValueSpec
-// binding before the sink position.
-func findLocalAssign(enc *ast.FuncDecl, obj types.Object) ast.Expr {
-	if enc == nil || enc.Body == nil || obj == nil {
-		return nil
-	}
-	var best ast.Expr
-	var bestPos token.Pos
-	_ = bestPos
-	ast.Inspect(enc.Body, func(n ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.AssignStmt:
-			for i, lhs := range n.Lhs {
-				id, ok := lhs.(*ast.Ident)
-				if !ok || i >= len(n.Rhs) {
-					continue
-				}
-				// definition equality via TypesInfo is not available here;
-				// compare names + object identity through Defs/Uses is the
-				// reliable way — fall back to name match within same scope.
-				if id.Name == obj.Name() && (best == nil || n.Pos() > bestPos) {
-					best = n.Rhs[i]
-					bestPos = n.Pos()
-				}
-			}
-		case *ast.ValueSpec:
-			for i, n2 := range n.Names {
-				if n2.Name == obj.Name() && i < len(n.Values) && (best == nil || n.Pos() > bestPos) {
-					best = n.Values[i]
-					bestPos = n.Pos()
-				}
-			}
-		}
-		return true
-	})
-	return best
-}
-
 // classifySelector handles field/method selections like r.Body, r.URL, os.Args.
 // localAssigns collects every AssignStmt/ValueSpec RHS bound to obj inside
 // enc — branch and case writes all reach the read, so the caller merges
-// their origins (worst wins). findLocalAssign keeps the single last-write
-// view for callers that only need a dominating statement.
+// their origins (worst wins).
 func localAssigns(enc *ast.FuncDecl, obj types.Object) []ast.Expr {
 	if enc == nil || enc.Body == nil || obj == nil {
 		return nil
@@ -1867,8 +1827,9 @@ func (ix *Index) httpClientOrigin(pkg *packages.Package, enc *ast.FuncDecl, fn *
 	isPkgFunc := ix.kb().HTTPClientPkgs[pkgPath] &&
 		(fn.Name() == "Get" || fn.Name() == "Post" || fn.Name() == "Head" ||
 			fn.Name() == "PostForm")
-	if !isPkgFunc && !(isClientMethod && (fn.Name() == "Get" || fn.Name() == "Post" ||
-		fn.Name() == "Do" || fn.Name() == "Head" || fn.Name() == "PostForm")) {
+	isHTTPClientMethod := isClientMethod && (fn.Name() == "Get" || fn.Name() == "Post" ||
+		fn.Name() == "Do" || fn.Name() == "Head" || fn.Name() == "PostForm")
+	if !isPkgFunc && !isHTTPClientMethod {
 		return "", "", false
 	}
 	// Endpoint argument: url string for Get/Post, *http.Request for Do.
@@ -2405,7 +2366,7 @@ func (ix *Index) funcDecl0(fn *types.Func) (*ast.FuncDecl, *packages.Package) {
 			}
 		}
 	}
-	extra, err := ix.loadExtra(ix.ctxOr(nil), fn.Pkg().Path())
+	extra, err := ix.loadExtra(ix.ctxOr(context.TODO()), fn.Pkg().Path())
 	if err != nil {
 		return nil, nil
 	}
@@ -2571,7 +2532,7 @@ func canonicalByteIO(sig *types.Signature) bool {
 func (ix *Index) InputParamIndex(ref domain.SymbolRef) (int, int, error) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	cs, err := ix.findSymbol(ix.ctxOr(nil), ref)
+	cs, err := ix.findSymbol(ix.ctxOr(context.TODO()), ref)
 	if err != nil {
 		return -1, 0, err
 	}
@@ -2653,7 +2614,7 @@ func receiverInputScore(t string) int {
 // position when available.
 func (ix *Index) funcDeclAt(cs *domain.CallSite, ref domain.SymbolRef) (*ast.FuncDecl, *packages.Package, error) {
 	pkgs := ix.pkgs
-	extra, err := ix.loadExtra(ix.ctxOr(nil), ref.Package)
+	extra, err := ix.loadExtra(ix.ctxOr(context.TODO()), ref.Package)
 	if err == nil {
 		pkgs = append(append([]*packages.Package{}, ix.pkgs...), extra...)
 	}

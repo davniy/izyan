@@ -1,15 +1,11 @@
 package harness
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -568,91 +564,4 @@ func verifyExportedPackageFunc(pkgDir, fnName string) error {
 		return fmt.Errorf("package-level func %s not found in %s", fnName, pkgDir)
 	}
 	return nil
-}
-
-func listCompiledPackages(ctx context.Context, facts Facts) (map[string]bool, map[string]string, error) {
-	run := func(pattern string) ([]byte, error) {
-		args := []string{"list", "-deps", "-json"}
-		if len(facts.Product.BuildTags) > 0 {
-			args = append(args, "-tags", strings.Join(facts.Product.BuildTags, ","))
-		}
-		args = append(args, pattern)
-		cmd := exec.CommandContext(ctx, "go", args...)
-		cmd.Dir = facts.RepoDir
-		env := os.Environ()
-		if facts.Product.GOOS != "" {
-			env = append(env, "GOOS="+facts.Product.GOOS)
-		}
-		if facts.Product.GOARCH != "" {
-			env = append(env, "GOARCH="+facts.Product.GOARCH)
-		}
-		cmd.Env = env
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
-		}
-		return stdout.Bytes(), nil
-	}
-
-	raw, err := run("./...")
-	if err != nil {
-		if st, sErr := os.Stat(filepath.Join(facts.RepoDir, "cmd")); sErr == nil && st.IsDir() {
-			raw, err = run("./cmd/...")
-		}
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-
-	pkgs := map[string]bool{}
-	dirs := map[string]string{}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	for {
-		var p struct {
-			ImportPath string `json:"ImportPath"`
-			Dir        string `json:"Dir"`
-		}
-		if dErr := dec.Decode(&p); dErr != nil {
-			if errors.Is(dErr, io.EOF) {
-				break
-			}
-			return nil, nil, dErr
-		}
-		if p.ImportPath != "" {
-			pkgs[p.ImportPath] = true
-			if p.Dir != "" {
-				dirs[p.ImportPath] = p.Dir
-			}
-		}
-	}
-	return pkgs, dirs, nil
-}
-
-func hasLinknameTarget(repoDir, pkgPath string) bool {
-	found := false
-	_ = filepath.WalkDir(repoDir, func(p string, d os.DirEntry, err error) error {
-		if err != nil || found {
-			return nil
-		}
-		if d.IsDir() {
-			if skipDirs[d.Name()] {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
-			return nil
-		}
-		raw, rErr := os.ReadFile(p)
-		if rErr != nil {
-			return nil
-		}
-		if bytes.Contains(raw, []byte("//go:linkname")) && bytes.Contains(raw, []byte(pkgPath)) {
-			found = true
-		}
-		return nil
-	})
-	return found
 }

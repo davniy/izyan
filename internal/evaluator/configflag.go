@@ -142,7 +142,7 @@ func evalConfigKey(cond domain.Condition, c *domain.AnalysisCase, claim domain.C
 		return claim
 	}
 	claim.EvidenceIDs = exposureEvidenceIDs(c, "config key check ")
-	var hits, safe []domain.ConfigItem
+	var hits []domain.ConfigItem
 	matched := false
 	for _, it := range c.EvidenceGraph.ConfigItems() {
 		if it.Key == "" || !keyMatches(it.Key, key) {
@@ -151,8 +151,6 @@ func evalConfigKey(cond domain.Condition, c *domain.AnalysisCase, claim domain.C
 		matched = true
 		if valueEqual(it.Value, insecure) {
 			hits = append(hits, it)
-		} else {
-			safe = append(safe, it)
 		}
 	}
 	if !matched {

@@ -112,7 +112,7 @@ func newLLMForwardProxy(t *testing.T) (*httptest.Server, *atomic.Int32) {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		for name, values := range resp.Header {
 			for _, value := range values {
 				w.Header().Add(name, value)

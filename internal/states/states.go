@@ -1596,7 +1596,7 @@ func citesConcreteArtifact(c *domain.AnalysisCase, cl *domain.Claim, f domain.Re
 // records dismissed markers verbatim, validations and benign flow sites
 // document coverage, the evaluator explanation and claim limitations are
 // rationale/process text — the last also lets a rejected finding cite
-// itself. A marker that weakened verification is substantiable through
+// itself. A marker that weakened verification can be substantiated through
 // its limitation line (kind phrase, and file:line for write-markers);
 // a marker the verifier dismissed has no limitation and must not
 // substantiate.

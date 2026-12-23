@@ -19,8 +19,8 @@ func TestSinkClosureKeepsSameLineCallSitesDistinct(t *testing.T) {
 	if len(cl.Sites) != 2 {
 		t.Fatalf("payload sites=%+v, want both same-line call sites without package-selector receivers", cl.Sites)
 	}
-	if cl.Sites[0].CallSite.Line != cl.Sites[1].CallSite.Line ||
-		cl.Sites[0].CallSite.Column == cl.Sites[1].CallSite.Column {
+	if cl.Sites[0].Line != cl.Sites[1].Line ||
+		cl.Sites[0].Column == cl.Sites[1].Column {
 		t.Fatalf("call positions=%+v and %+v, want one line with distinct columns", cl.Sites[0].CallSite, cl.Sites[1].CallSite)
 	}
 	if cl.Sites[0].Arg != 0 || cl.Sites[1].Arg != 0 {
@@ -72,18 +72,17 @@ func TestFormattingCallbackIsNotClassifiedAsConstant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, site := range sites {
-		flow, _, err := ix.TraceArgument(context.Background(), site, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if flow.Origin == domain.OriginConstant || flow.Origin == domain.OriginGenerated {
-			t.Fatalf("fmt.Sprint(Stringer) origin=%s, want UNKNOWN or an external origin (%s)", flow.Origin, flow.Summary)
-		}
-		assertInputNotVerified(t, ix, "example.com/provenancedep/vuln")
-		return
+	if len(sites) == 0 {
+		t.Fatal("formatting call site not found")
 	}
-	t.Fatal("formatting call site not found")
+	flow, _, err := ix.TraceArgument(context.Background(), sites[0], 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flow.Origin == domain.OriginConstant || flow.Origin == domain.OriginGenerated {
+		t.Fatalf("fmt.Sprint(Stringer) origin=%s, want UNKNOWN or an external origin (%s)", flow.Origin, flow.Summary)
+	}
+	assertInputNotVerified(t, ix, "example.com/provenancedep/vuln")
 }
 
 func TestReflectIndirectPreservesProvenance(t *testing.T) {
@@ -95,18 +94,17 @@ func TestReflectIndirectPreservesProvenance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, site := range sites {
-		flow, _, err := ix.TraceArgument(context.Background(), site, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if flow.Origin != domain.OriginExternalUntrusted {
-			t.Fatalf("reflect.Indirect origin=%s, want EXTERNAL_UNTRUSTED (%s)", flow.Origin, flow.Summary)
-		}
-		assertInputNotVerified(t, ix, "example.com/provenancedep/vuln")
-		return
+	if len(sites) == 0 {
+		t.Fatal("reflect.Indirect call site not found")
 	}
-	t.Fatal("reflect.Indirect call site not found")
+	flow, _, err := ix.TraceArgument(context.Background(), sites[0], 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flow.Origin != domain.OriginExternalUntrusted {
+		t.Fatalf("reflect.Indirect origin=%s, want EXTERNAL_UNTRUSTED (%s)", flow.Origin, flow.Summary)
+	}
+	assertInputNotVerified(t, ix, "example.com/provenancedep/vuln")
 }
 
 func TestFieldsFuncCallbackDoesNotProduceSafeOrigin(t *testing.T) {

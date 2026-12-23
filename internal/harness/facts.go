@@ -647,7 +647,7 @@ func CollectFacts(ctx context.Context, req CollectFactsRequest) (Facts, error) {
 			}
 			tmpDir, tmpErr := os.MkdirTemp("", "izyan-bin-gv-*")
 			if tmpErr == nil {
-				defer os.RemoveAll(tmpDir)
+				defer func() { _ = os.RemoveAll(tmpDir) }()
 				binFile, extErr := ExtractBinary(artifactPath, artifactBins[0].Member, tmpDir)
 				if extErr != nil {
 					facts.Limitations = append(facts.Limitations, fmt.Sprintf("govulncheck binary-mode extract failed (%s): %v; falling back to source mode", artifactBins[0].Member, extErr))
@@ -673,7 +673,6 @@ func CollectFacts(ctx context.Context, req CollectFactsRequest) (Facts, error) {
 						} else if !bRes.IsSymbolLevel() {
 							facts.Limitations = append(facts.Limitations, fmt.Sprintf("govulncheck binary mode on %s downgraded to scan_level=%q (stripped binary); falling back to source mode", artifactBins[0].Member, orUnknown(bRes.ScanLevel)))
 						} else {
-							rawGV = bRaw
 							gvRes = bRes
 							pattern = "binary:" + artifactBins[0].Member
 							usedBinaryGV = true
@@ -919,7 +918,7 @@ func CollectFacts(ctx context.Context, req CollectFactsRequest) (Facts, error) {
 		!facts.Guards.CodeGenerator {
 		sites := make([]directCallEntry, len(directCalls))
 		for i, dc := range directCalls {
-			sites[i] = directCallEntry{site: dc.site, sym: dc.sym}
+			sites[i] = directCallEntry(dc)
 		}
 		if ok, reason := verifyAllConstantInputs(ctx, ix, primarySelectedModule(vuln, aff), subjects, sites); ok {
 			facts.Guards.AllConstantInput = true
@@ -1383,7 +1382,7 @@ func isGoLibraryModule(repoDir string) bool {
 		if err != nil {
 			return nil
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		buf := make([]byte, 4096)
 		n, _ := f.Read(buf)
 		for _, line := range strings.Split(string(buf[:n]), "\n") {

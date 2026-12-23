@@ -401,7 +401,7 @@ func (t Tools) Call(ctx context.Context, c *domain.AnalysisCase, name string, ar
 			// tool_executions reproducible across runs.
 			buildOut := filepath.Join(os.TempDir(), "izyan-build-out")
 			if mkErr := os.MkdirAll(buildOut, 0o755); mkErr == nil {
-				defer os.RemoveAll(buildOut)
+				defer func() { _ = os.RemoveAll(buildOut) }()
 				args = []string{"build", "-o", buildOut, "./..."}
 			}
 		}

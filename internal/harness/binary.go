@@ -192,7 +192,7 @@ func extractFromZipChain(zipPath string, chain []string, dstDir string) (string,
 	if err != nil {
 		return "", err
 	}
-	defer zr.Close()
+	defer func() { _ = zr.Close() }()
 	return extractFromZipReader(&zr.Reader, chain, dstDir)
 }
 
@@ -221,7 +221,7 @@ func extractFromZipReader(zr *zip.Reader, chain []string, dstDir string) (string
 		if err != nil {
 			return "", err
 		}
-		defer rc.Close()
+		defer func() { _ = rc.Close() }()
 		out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 		if err != nil {
 			return "", err
@@ -246,15 +246,15 @@ func extractFromZipReader(zr *zip.Reader, chain []string, dstDir string) (string
 		return "", err
 	}
 	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
+	defer func() { _ = os.Remove(tmpPath) }()
 
 	rc, err := match.Open()
 	if err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return "", err
 	}
 	_, copyErr := io.Copy(tmp, io.LimitReader(rc, artifactMaxTotalBytes))
-	rc.Close()
+	_ = rc.Close()
 	if closeErr := tmp.Close(); copyErr != nil || closeErr != nil {
 		if copyErr != nil {
 			return "", copyErr
@@ -275,7 +275,7 @@ func (w *artifactWalker) walkZipFile(zipPath, prefix string, depth int) error {
 	if err != nil {
 		return err
 	}
-	defer zr.Close()
+	defer func() { _ = zr.Close() }()
 	return w.walkZipReader(&zr.Reader, prefix, depth)
 }
 
@@ -323,18 +323,18 @@ func (w *artifactWalker) walkZipReader(zr *zip.Reader, prefix string, depth int)
 			tmpPath := tmp.Name()
 			rc, err := f.Open()
 			if err != nil {
-				tmp.Close()
-				os.Remove(tmpPath)
+				_ = tmp.Close()
+				_ = os.Remove(tmpPath)
 				w.out.Truncated = true
 				w.out.Warnings = append(w.out.Warnings, fmt.Sprintf("open %s: %v", memberLabel, err))
 				continue
 			}
 			n, copyErr := io.Copy(tmp, io.LimitReader(rc, artifactMaxTotalBytes-w.totalBytes+1))
-			rc.Close()
-			tmp.Close()
+			_ = rc.Close()
+			_ = tmp.Close()
 			w.totalBytes += n
 			if copyErr != nil {
-				os.Remove(tmpPath)
+				_ = os.Remove(tmpPath)
 				w.out.Truncated = true
 				w.out.Warnings = append(w.out.Warnings, fmt.Sprintf("extract %s: %v", memberLabel, copyErr))
 				continue
@@ -343,7 +343,7 @@ func (w *artifactWalker) walkZipReader(zr *zip.Reader, prefix string, depth int)
 				w.out.Truncated = true
 				w.out.Warnings = append(w.out.Warnings, fmt.Sprintf("nested zip %s: %v", memberLabel, err))
 			}
-			os.Remove(tmpPath)
+			_ = os.Remove(tmpPath)
 			continue
 		}
 
@@ -358,17 +358,17 @@ func (w *artifactWalker) walkZipReader(zr *zip.Reader, prefix string, depth int)
 		var magic [4]byte
 		n, _ := io.ReadFull(rc, magic[:])
 		if n < 4 || !isExecutableMagic(magic[:]) {
-			rc.Close()
+			_ = rc.Close()
 			continue
 		}
 		if int64(f.UncompressedSize64) > artifactMaxMemberBytes {
-			rc.Close()
+			_ = rc.Close()
 			w.out.Truncated = true
 			w.out.Warnings = append(w.out.Warnings, fmt.Sprintf("binary %s exceeds max member size (%d bytes)", memberLabel, artifactMaxMemberBytes))
 			continue
 		}
 		if w.totalBytes+int64(f.UncompressedSize64) > artifactMaxTotalBytes {
-			rc.Close()
+			_ = rc.Close()
 			w.out.Truncated = true
 			w.out.Warnings = append(w.out.Warnings, fmt.Sprintf("archive byte limit reached before %s", memberLabel))
 			return nil
@@ -377,7 +377,7 @@ func (w *artifactWalker) walkZipReader(zr *zip.Reader, prefix string, depth int)
 		// Spool executable to a temp file so debug/buildinfo can use io.ReaderAt without huge RAM.
 		tmp, err := os.CreateTemp("", "izyan-bin-*")
 		if err != nil {
-			rc.Close()
+			_ = rc.Close()
 			w.out.Truncated = true
 			w.out.Warnings = append(w.out.Warnings, fmt.Sprintf("temp binary %s: %v", memberLabel, err))
 			continue
@@ -385,11 +385,11 @@ func (w *artifactWalker) walkZipReader(zr *zip.Reader, prefix string, depth int)
 		tmpPath := tmp.Name()
 		_, wErr1 := tmp.Write(magic[:n])
 		copied, wErr2 := io.Copy(tmp, io.LimitReader(rc, artifactMaxMemberBytes))
-		rc.Close()
-		tmp.Close()
+		_ = rc.Close()
+		_ = tmp.Close()
 		w.totalBytes += int64(n) + copied
 		if wErr1 != nil || wErr2 != nil {
-			os.Remove(tmpPath)
+			_ = os.Remove(tmpPath)
 			w.out.Truncated = true
 			w.out.Warnings = append(w.out.Warnings, fmt.Sprintf("read binary %s: %v", memberLabel, firstErr(wErr1, wErr2)))
 			continue
@@ -401,7 +401,7 @@ func (w *artifactWalker) walkZipReader(zr *zip.Reader, prefix string, depth int)
 			}
 			w.out.Binaries = append(w.out.Binaries, rec)
 		}
-		os.Remove(tmpPath)
+		_ = os.Remove(tmpPath)
 	}
 	return nil
 }
@@ -413,7 +413,7 @@ func inspectRegularBinary(filePath, member string) (BinaryRecord, bool) {
 	}
 	var magic [4]byte
 	n, _ := io.ReadFull(f, magic[:])
-	f.Close()
+	_ = f.Close()
 	if n < 4 || !isExecutableMagic(magic[:]) {
 		return BinaryRecord{}, false
 	}
@@ -552,12 +552,12 @@ func hasStripLDFlag(raw string) bool {
 // or post-build `strip`).
 func isBinarySymbolTableStripped(filePath string) bool {
 	if ef, err := elf.Open(filePath); err == nil {
-		defer ef.Close()
+		defer func() { _ = ef.Close() }()
 		syms, sErr := ef.Symbols()
 		return sErr != nil || len(syms) == 0
 	}
 	if mf, err := macho.Open(filePath); err == nil {
-		defer mf.Close()
+		defer func() { _ = mf.Close() }()
 		if mf.Symtab == nil || len(mf.Symtab.Syms) == 0 {
 			return true
 		}
@@ -569,7 +569,7 @@ func isBinarySymbolTableStripped(filePath string) bool {
 		return true
 	}
 	if pf, err := pe.Open(filePath); err == nil {
-		defer pf.Close()
+		defer func() { _ = pf.Close() }()
 		return len(pf.Symbols) == 0
 	}
 	return false
@@ -618,7 +618,7 @@ func isZipFile(filePath string) bool {
 	if err != nil {
 		return false
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	var hdr [4]byte
 	n, _ := io.ReadFull(f, hdr[:])
 	return n >= 4 && hdr[0] == 'P' && hdr[1] == 'K' && (hdr[2] == 3 || hdr[2] == 5 || hdr[2] == 7)

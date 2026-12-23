@@ -37,7 +37,7 @@ func TestSinkClosureReceiverViaFuncValue(t *testing.T) {
 		receiver = receiver || s.Arg == -1
 		if !domain.SafeOrigin(s.Origin) {
 			t.Fatalf("live position %s:%d arg%d %s: %s",
-				s.CallSite.File, s.CallSite.Line, s.Arg, s.Origin, s.Detail)
+				s.File, s.Line, s.Arg, s.Origin, s.Detail)
 		}
 	}
 	if live == 0 {

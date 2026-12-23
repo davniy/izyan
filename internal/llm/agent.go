@@ -105,7 +105,7 @@ func (a ClaimEvaluator) Evaluate(cond domain.Condition, c *domain.AnalysisCase) 
 			results = append(results, map[string]any{
 				"tool": tc.Name, "purpose": tc.Purpose,
 				"evidence_id": tr.EvidenceID, "ok": tr.OK,
-				"content": json.RawMessage(tr.Content), "error": tr.Error,
+				"content": tr.Content, "error": tr.Error,
 			})
 		}
 		b, _ := json.Marshal(map[string]any{"tool_results": results})

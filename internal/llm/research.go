@@ -221,7 +221,7 @@ Respond with strict JSON only:
 		j := ExtractJSON(resp)
 		var step researcherStep
 		if j == "" || json.Unmarshal([]byte(j), &step) != nil {
-			userContent += fmt.Sprintf("\nInvalid JSON response. Output valid JSON adhering to schema.")
+			userContent += "\nInvalid JSON response. Output valid JSON adhering to schema."
 			continue
 		}
 

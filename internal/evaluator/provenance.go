@@ -459,9 +459,9 @@ func ingressItemLabel(it domain.IngressItem) string {
 	if where != "" && it.Line > 0 {
 		where += ":" + itoa(it.Line)
 	}
-	label := string(it.Kind) + " " + it.Detail
+	label := it.Kind + " " + it.Detail
 	if it.Callee != "" {
-		label = string(it.Kind) + " " + it.Callee
+		label = it.Kind + " " + it.Callee
 	}
 	if where != "" {
 		label += " @" + where

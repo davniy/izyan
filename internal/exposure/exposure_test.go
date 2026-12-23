@@ -52,8 +52,12 @@ func TestScanRepoAndLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	// vendor must be skipped
-	os.MkdirAll(filepath.Join(dir, "vendor"), 0o755)
-	os.WriteFile(filepath.Join(dir, "vendor", "v.yaml"), []byte("listen_addr: 1.2.3.4:5\n"), 0o644)
+	if err := os.MkdirAll(filepath.Join(dir, "vendor"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "vendor", "v.yaml"), []byte("listen_addr: 1.2.3.4:5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	items, err := ScanRepo(dir)
 	if err != nil {
@@ -75,8 +79,10 @@ func TestScanRepoAndLookup(t *testing.T) {
 
 func TestScanRepoRedactsCredentials(t *testing.T) {
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "app.env"), []byte(
-		"BROKER_URL=amqp://svc:secretpw@rabbit:5672/vh\nDSN=postgres://u:p@db:5432/x\nADDR=:9090\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(dir, "app.env"), []byte(
+		"BROKER_URL=amqp://svc:secretpw@rabbit:5672/vh\nDSN=postgres://u:p@db:5432/x\nADDR=:9090\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	items, err := ScanRepo(dir)
 	if err != nil {
 		t.Fatal(err)

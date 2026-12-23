@@ -717,9 +717,7 @@ func TestAssess_SeverityLessAdvisoryIsAnalyzerDefault(t *testing.T) {
 
 func caseWithExposure(facts ...domain.ExposureFact) *domain.AnalysisCase {
 	c := &domain.AnalysisCase{}
-	for _, f := range facts {
-		c.EvidenceGraph.Exposures = append(c.EvidenceGraph.Exposures, f)
-	}
+	c.EvidenceGraph.Exposures = append(c.EvidenceGraph.Exposures, facts...)
 	return c
 }
 

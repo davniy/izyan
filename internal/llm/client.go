@@ -142,7 +142,7 @@ var llmProxyFromEnvironment = http.ProxyFromEnvironment
 func NewClient(cfg Config) *Client {
 	tr := &http.Transport{Proxy: llmProxyFromEnvironment}
 	if cfg.InsecureTLS {
-		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec -- explicit opt-in for internal endpoints
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // explicit opt-in for internal endpoints
 	}
 	return &Client{cfg: cfg, http: &http.Client{
 		Timeout:   time.Duration(cfg.TimeoutSec) * time.Second,
@@ -268,7 +268,7 @@ func (c *Client) Chat(ctx context.Context, role ModelRole, system string, messag
 	if err != nil {
 		return ChatMessage{}, "", fmt.Errorf("llm request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return ChatMessage{}, "", fmt.Errorf("llm read: %w", err)
@@ -303,7 +303,7 @@ func ExtractJSON(s string) string {
 	}
 	startObj := strings.Index(s, "{")
 	startArr := strings.Index(s, "[")
-	start := -1
+	var start int
 	switch {
 	case startObj < 0:
 		start = startArr

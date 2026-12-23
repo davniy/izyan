@@ -1385,23 +1385,23 @@ func renderConfirmedFacts(b *strings.Builder, c *domain.AnalysisCase, p reportPa
 				fmt.Sprintf("module(s) `%s` are not part of the product dependency graph (`go list -m all`)", checked))
 		}
 		if ver != "" {
-			switch {
-			case a.VersionAffected == domain.ClaimTrue:
+			switch a.VersionAffected {
+			case domain.ClaimTrue:
 				add(
 					fmt.Sprintf("версия `%s` модуля `%s` входит в уязвимый диапазон версий", ver, mod),
 					fmt.Sprintf("version `%s` of `%s` falls inside the affected version range", ver, mod))
-			case a.VersionAffected == domain.ClaimFalse:
+			case domain.ClaimFalse:
 				add(
 					fmt.Sprintf("версия `%s` модуля `%s` находится вне уязвимого диапазона версий", ver, mod),
 					fmt.Sprintf("version `%s` of `%s` is outside the affected version range", ver, mod))
 			}
 		}
-		switch {
-		case a.PackagePresent == domain.ClaimTrue:
+		switch a.PackagePresent {
+		case domain.ClaimTrue:
 			add(
 				"уязвимый пакет входит в сборку продукта (`go list -deps`)",
 				"the affected package is linked into the product build (`go list -deps`)")
-		case a.PackagePresent == domain.ClaimFalse:
+		case domain.ClaimFalse:
 			checked := strings.Join(a.CheckedPackages, "`, `")
 			if checked == "" {
 				var paths []string
@@ -1420,12 +1420,12 @@ func renderConfirmedFacts(b *strings.Builder, c *domain.AnalysisCase, p reportPa
 					"affected packages are absent from the transitive import closure (`go list -deps`)")
 			}
 		}
-		switch {
-		case a.BuildRelevant == domain.ClaimTrue:
+		switch a.BuildRelevant {
+		case domain.ClaimTrue:
 			add(
 				fmt.Sprintf("уязвимый код компилируется для целевой платформы (%s/%s)", c.Product.GOOS, c.Product.GOARCH),
 				fmt.Sprintf("the affected code compiles for the target platform (%s/%s)", c.Product.GOOS, c.Product.GOARCH))
-		case a.BuildRelevant == domain.ClaimFalse:
+		case domain.ClaimFalse:
 			add(
 				"уязвимый код не компилируется для целевой платформы (ограничен другими платформами или конфигурациями сборки)",
 				"the affected code does not compile for the target platform (constrained to other platforms/build configurations)")
@@ -2712,30 +2712,6 @@ func normalizeSemver(v string) string {
 		return ""
 	}
 	return v
-}
-
-func shortCommit(s string) string {
-	if len(s) > 12 {
-		return s[:12]
-	}
-	return s
-}
-
-func formatSeverityBadge(sev string) string {
-	switch strings.ToUpper(sev) {
-	case "CRITICAL", "BLOCKER":
-		return "🔴 **CRITICAL**"
-	case "HIGH":
-		return "🟠 **HIGH**"
-	case "MEDIUM", "MODERATE":
-		return "🟡 **MEDIUM**"
-	case "LOW":
-		return "🟢 **LOW**"
-	case "NONE":
-		return "⚪ **NONE**"
-	default:
-		return "⚪ **" + sev + "**"
-	}
 }
 
 // formatTriagePriority renders the priority tier as a bare queue label.

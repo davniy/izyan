@@ -1,0 +1,63 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: none
+  enable:
+    - bidichk
+    - bodyclose
+    - copyloopvar
+    - durationcheck
+    - errcheck
+    - errorlint
+    - fatcontext
+    - gocheckcompilerdirectives
+    - govet
+    - ineffassign
+    - misspell
+    - nolintlint
+    - staticcheck
+    - unconvert
+    - unused
+
+  settings:
+    staticcheck:
+      checks:
+        - "all"
+        - "-ST1000"
+        - "-ST1003"
+        - "-ST1016"
+        - "-ST1020"
+        - "-ST1021"
+        - "-ST1022"
+    errcheck:
+      check-type-assertions: false
+      check-blank: false
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+  exclusions:
+    generated: lax
+    paths:
+      - "(^|/)testdata/"
+    rules:
+      # staticcheck SA5011 does not always recognize (*testing.T).Fatal / Fatalf
+      # as terminating under newer Go toolchains, causing false positives in tests.
+      - path: "_test\\.go$"
+        linters:
+          - staticcheck
+        text: "SA5011"
+      # Raw Windows test path `C:\src\other\x.go` triggers misspell on `ther`.
+      - path: "internal/report/paths_test\\.go$"
+        linters:
+          - misspell
+
+formatters:
+  enable:
+    - gofmt
+  exclusions:
+    paths:
+      - "(^|/)testdata/"

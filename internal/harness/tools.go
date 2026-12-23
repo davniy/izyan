@@ -459,7 +459,7 @@ func (tb *ToolBox) readFile(ctx context.Context, relPath string, startLine, limi
 	if err != nil {
 		return "", nil, false, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var b strings.Builder
 	reader := bufio.NewReaderSize(f, 32*1024)

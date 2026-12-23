@@ -106,7 +106,7 @@ func (w *memoryLimitWatch) sample(used int64) {
 		return
 	}
 	if now.Sub(w.firstOver) >= time.Second {
-		fmt.Fprintf(w.stderr,
+		_, _ = fmt.Fprintf(w.stderr,
 			"analyzer: memory %.1fGiB held past 150%% of --mem-limit for over a second — aborting to protect the host\n",
 			float64(used)/float64(int64(1)<<30))
 		w.exit(4)

@@ -110,11 +110,12 @@ func TestCLI_PrintCaseWithProfiles(t *testing.T) {
 
 	printCase(c, t.TempDir())
 
-	w.Close()
+	_ = w.Close()
 	os.Stdout = oldStdout
 
 	var buf bytes.Buffer
-	io.Copy(&buf, r)
+	_, _ = io.Copy(&buf, r)
+	_ = r.Close()
 	out := buf.String()
 
 	if !strings.Contains(out, "perimeter: cluster-internal") {

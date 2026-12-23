@@ -88,14 +88,14 @@ func (g Gen) Materialize(ctx context.Context, c Case, corpusDir, genRoot string)
 
 func computeGenSig(src string, c Case) (string, error) {
 	h := sha256.New()
-	fmt.Fprintf(h, "mod:%s;go:%s\n", c.Module, c.GoVersion)
+	_, _ = fmt.Fprintf(h, "mod:%s;go:%s\n", c.Module, c.GoVersion)
 	keys := make([]string, 0, len(c.Deps))
 	for k := range c.Deps {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		fmt.Fprintf(h, "dep:%s=%s\n", k, c.Deps[k])
+		_, _ = fmt.Fprintf(h, "dep:%s=%s\n", k, c.Deps[k])
 	}
 	err := filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -109,7 +109,7 @@ func computeGenSig(src string, c Case) (string, error) {
 			return err
 		}
 		rel, _ := filepath.Rel(src, p)
-		fmt.Fprintf(h, "f:%s;sz:%d;mtime:%d\n", rel, info.Size(), info.ModTime().UnixNano())
+		_, _ = fmt.Fprintf(h, "f:%s;sz:%d;mtime:%d\n", rel, info.Size(), info.ModTime().UnixNano())
 		return nil
 	})
 	if err != nil {
@@ -166,13 +166,13 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
+		_ = out.Close()
 		return err
 	}
 	return out.Close()
@@ -293,7 +293,7 @@ func extractTarStream(r io.Reader, dst string) error {
 				return err
 			}
 			if _, err := io.Copy(f, tr); err != nil {
-				f.Close()
+				_ = f.Close()
 				return err
 			}
 			if err := f.Close(); err != nil {

@@ -24,10 +24,6 @@ type Resolver struct {
 	Source *goanalysis.Index
 }
 
-// maxPatchFiles bounds the patch scope we accept before calling the result
-// ambiguous — a giant refactor diff does not pinpoint a root cause.
-const maxPatchFiles = 8
-
 func (r Resolver) Resolve(ctx context.Context, _ *domain.AnalysisCase, v domain.Vulnerability) (*domain.RootCauseModel, []domain.Evidence, error) {
 	model := &domain.RootCauseModel{Status: domain.RootCauseNotFound}
 	var evs []domain.Evidence
@@ -257,17 +253,4 @@ func inAffectedPackages(rc domain.RootCause, v domain.Vulnerability) bool {
 		}
 	}
 	return false
-}
-
-func matchSymbolRef(s1, s2 string) bool {
-	norm := func(s string) string {
-		s = strings.TrimPrefix(s, "(*")
-		s = strings.TrimPrefix(s, "*")
-		s = strings.ReplaceAll(s, ")*", "")
-		s = strings.ReplaceAll(s, ")", "")
-		s = strings.ReplaceAll(s, "(", "")
-		return s
-	}
-	n1, n2 := norm(s1), norm(s2)
-	return n1 == n2 || strings.HasSuffix(n1, "."+n2) || strings.HasSuffix(n2, "."+n1)
 }

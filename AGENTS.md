@@ -51,6 +51,7 @@ Go vulnerability analyzer. Определяет применимость и эк
 ```bash
 gofmt
 go vet ./...
+golangci-lint run
 go test ./...
 ```
 

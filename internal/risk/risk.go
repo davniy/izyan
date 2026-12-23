@@ -67,17 +67,17 @@ func Assess(v domain.Vulnerability, c *domain.AnalysisCase, vr domain.VerdictRes
 	// inbound listener.
 	candLevel, candScore, candPrio := baseLevel, baseScore, basePrio
 	lowerCandidate := false
-	switch {
-	case vr.Verdict == domain.VerdictNotAffected:
+	switch vr.Verdict {
+	case domain.VerdictNotAffected:
 		res.Status = domain.RiskStatusNotApplicable
 		res.TriageDisposition = domain.TriageDismissed
 		candLevel, candScore, candPrio = domain.RiskLevelNone, 0, domain.PriorityDismissed
 		res.AdjustmentReason = "Вердикт NOT_AFFECTED: уязвимость неприменима к продукту по проверенным фактам; приоритет устранения снят."
-	case vr.Verdict == domain.VerdictNoExploitPathFound:
+	case domain.VerdictNoExploitPathFound:
 		res.TriageDisposition = domain.TriageDismissed
 		candLevel, candScore, candPrio = domain.RiskLevelNone, 0, domain.PriorityDismissed
 		res.AdjustmentReason = "Вердикт NO_EXPLOIT_PATH_FOUND: обязательное условие эксплуатации опровергнуто проверенным falsifier с negative verification; приоритет устранения снят."
-	case vr.Verdict == domain.VerdictExploitable:
+	case domain.VerdictExploitable:
 		if surfaces.provenLoopbackOnly() {
 			candScore = baseScore * 0.5
 			candLevel = defaultRiskLevelForScore(candScore)
@@ -86,7 +86,7 @@ func Assess(v domain.Vulnerability, c *domain.AnalysisCase, vr domain.VerdictRes
 		} else {
 			res.AdjustmentReason = "Вердикт EXPLOITABLE: путь эксплуатации подтверждён, доказанных компенсирующих мер не зафиксировано; исходная оценка сохранена без усиления."
 		}
-	case vr.Verdict == domain.VerdictInconclusive, vr.Verdict == "":
+	case domain.VerdictInconclusive, "":
 		res.Status = domain.RiskStatusProvisional
 		res.TriageDisposition = domain.TriageInconclusive
 		res.AdjustmentReason = "Условия эксплуатации не подтверждены и не опровергнуты; требуется дополнительная проверка, исходные оценка и приоритет сохранены."

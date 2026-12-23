@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -26,7 +27,7 @@ func extractManifestsFromTGZ(reader io.Reader, destDir string) error {
 	if err != nil {
 		return err
 	}
-	defer gzr.Close()
+	defer func() { _ = gzr.Close() }()
 
 	cleanDest := filepath.Clean(destDir)
 	tr := tar.NewReader(io.LimitReader(gzr, maxArchiveBytes))
@@ -34,15 +35,15 @@ func extractManifestsFromTGZ(reader io.Reader, destDir string) error {
 
 	for {
 		header, err := tr.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
 			return err
 		}
 
-		// Filter: only regular files
-		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA {
+		// Filter: only regular files (TypeReg or legacy NUL/0 regular file flag)
+		if header.Typeflag != tar.TypeReg && header.Typeflag != 0 {
 			continue
 		}
 
@@ -79,13 +80,13 @@ func extractManifestsFromTGZ(reader io.Reader, destDir string) error {
 
 		lr := io.LimitReader(tr, maxManifestSize+1)
 		n, err := io.Copy(outFile, lr)
-		outFile.Close()
+		_ = outFile.Close()
 		if err != nil {
-			os.Remove(target)
+			_ = os.Remove(target)
 			return err
 		}
 		if n > maxManifestSize {
-			os.Remove(target)
+			_ = os.Remove(target)
 			continue
 		}
 	}
@@ -137,26 +138,26 @@ func extractManifestsFromZIP(reader io.ReaderAt, size int64, destDir string) err
 		}
 
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			rc.Close()
+			_ = rc.Close()
 			return err
 		}
 
 		outFile, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 		if err != nil {
-			rc.Close()
+			_ = rc.Close()
 			return err
 		}
 
 		lr := io.LimitReader(rc, maxManifestSize+1)
 		n, err := io.Copy(outFile, lr)
-		rc.Close()
-		outFile.Close()
+		_ = rc.Close()
+		_ = outFile.Close()
 		if err != nil {
-			os.Remove(target)
+			_ = os.Remove(target)
 			return err
 		}
 		if n > maxManifestSize {
-			os.Remove(target)
+			_ = os.Remove(target)
 			continue
 		}
 	}
@@ -175,7 +176,7 @@ func extractArchive(archivePath, destDir string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
 	if err != nil {

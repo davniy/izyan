@@ -260,12 +260,7 @@ func TestBuildRetriesOnBadJSON(t *testing.T) {
 		var req chatRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		reply := "garbage"
-		if req.Messages[1].Content != "" && req.Model == "m" {
-			// second call returns valid JSON
-			if len(req.Messages) > 0 && req.Messages[0].Role == "system" {
-				// distinguish attempts via call count is hard here; use a flag
-			}
-		}
+		_ = req
 		resp := chatResponse{Choices: []struct {
 			Message      chatMessage `json:"message"`
 			FinishReason string      `json:"finish_reason"`

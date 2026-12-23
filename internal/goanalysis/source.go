@@ -1912,25 +1912,6 @@ func (ix *Index) depModuleImportedExternally(ctx context.Context, mod string) bo
 	return false
 }
 
-// importedByOtherModule reports whether pkgPath is imported by a
-// dependency package outside its own module — a caller chain member
-// there is not enumerable by the module-internal scans. Product-side
-// importers do not count: product references are checked directly.
-// Any doubt (load failure, missing importer data) answers true.
-func (ix *Index) importedByOtherModule(ctx context.Context, pkgPath, mod string) bool {
-	m, err := ix.depImporters(ctx)
-	if err != nil {
-		return true
-	}
-	for _, im := range m[pkgPath] {
-		if ix.isProductPath(im.path) || im.module == mod {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
 // callerScope returns the packages to search for callers of a function
 // declared in pkg: product packages for product code; for dependency code
 // the union of the dep package and product roots (an exported dep function
@@ -3658,7 +3639,7 @@ func (ix *Index) IsReceiverTypeInstantiated(ref domain.SymbolRef) bool {
 	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	if err := ix.load(ix.ctxOr(nil)); err != nil {
+	if err := ix.load(ix.ctxOr(context.TODO())); err != nil {
 		return true
 	}
 	inst, _ := ix.productInstantiated()
@@ -3690,7 +3671,7 @@ func (ix *Index) depCone(module string) map[string]bool {
 	}
 	ix.coneBusy[module] = true
 	defer delete(ix.coneBusy, module)
-	pkgs, err := ix.loadExtra(ix.ctxOr(nil), module+"/...")
+	pkgs, err := ix.loadExtra(ix.ctxOr(context.TODO()), module+"/...")
 	if err != nil {
 		return nil
 	}

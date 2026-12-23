@@ -206,7 +206,7 @@ func (s *ingressScan) summary() string {
 
 // indexDecls maps every module function declaration under its
 // moduleEdges caller key. File-level blockers (plugin loading,
-// go:linkname aliasing) are collected along the way — they can inject
+// linkname aliasing) are collected along the way — they can inject
 // code or calls the inventory never sees.
 func (s *ingressScan) indexDecls(pkgs []*packages.Package) {
 	for _, pkg := range pkgs {
@@ -2155,37 +2155,6 @@ func varShareable(vr *types.Var) bool {
 	return false
 }
 
-// lhsAliasesField reports whether the LHS expression writes through a
-// field alias — `x.f[i] =`, `x.f.g =` where f is bound to the var.
-func lhsAliasesField(info *types.Info, lhs ast.Expr, fields map[types.Object]bool) bool {
-	found := false
-	ast.Inspect(lhs, func(n ast.Node) bool {
-		if found {
-			return false
-		}
-		sel, ok := n.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		if sl, ok := info.Selections[sel]; ok && fields[sl.Obj()] {
-			found = true
-		}
-		return !found
-	})
-	return found
-}
-
-// isBareAlias reports whether e is a bare reference to an alias var.
-func isBareAlias(info *types.Info, e ast.Expr, aliases map[types.Object]bool) bool {
-	switch v := e.(type) {
-	case *ast.Ident:
-		return aliases[info.ObjectOf(v)]
-	case *ast.ParenExpr:
-		return isBareAlias(info, v.X, aliases)
-	}
-	return false
-}
-
 // scanCalleeParamWrites merges the writes an in-module callee performs
 // through parameter ai — the callee body may assign `p[k] =`/`p.f =`,
 // reaching the caller's shared var. Returns false when the callee body
@@ -2239,11 +2208,6 @@ func (s *ingressScan) scanCalleeParamWrites(pkg *packages.Package, fn *types.Fun
 	return false
 }
 
-// modScope returns loaded packages of the analyzed module.
-func (s *ingressScan) modScope() []*packages.Package {
-	return s.modPkgs
-}
-
 // funText renders a call target for diagnostics.
 func funText(e ast.Expr) string {
 	switch v := e.(type) {
@@ -2259,20 +2223,6 @@ func funText(e ast.Expr) string {
 		return "*" + funText(v.X)
 	}
 	return fmt.Sprintf("%T", e)
-}
-
-// isBareVar reports whether e is exactly a reference to obj — `v` or
-// `(v)` — not a field, element or call result built from it. Only a
-// bare binding shares the var's storage; `v[k]`/`v.f` pass a copy of
-// an element/field.
-func isBareVar(info *types.Info, e ast.Expr, obj types.Object) bool {
-	switch v := e.(type) {
-	case *ast.Ident:
-		return sameObject(info.ObjectOf(v), obj)
-	case *ast.ParenExpr:
-		return isBareVar(info, v.X, obj)
-	}
-	return false
 }
 
 func isLenCap(info *types.Info, call *ast.CallExpr) bool {
@@ -2336,14 +2286,14 @@ func (s *ingressScan) importedByProduct() map[string]bool {
 func (s *ingressScan) annotateReaches() {
 	for i := range s.items {
 		it := &s.items[i]
-		if len(it.Reaches) > 0 || it.CallSite.Function == "" || it.CallSite.Package == "" {
+		if len(it.Reaches) > 0 || it.Function == "" || it.Package == "" {
 			continue
 		}
-		owner := it.CallSite.Package + "."
-		if it.CallSite.Receiver != "" {
-			owner += it.CallSite.Receiver + "."
+		owner := it.Package + "."
+		if it.Receiver != "" {
+			owner += it.Receiver + "."
 		}
-		owner += it.CallSite.Function
+		owner += it.Function
 		var r []string
 		for subj := range s.subjects {
 			if owner == subj || bfsChain(s.edges, owner, subj) != nil || bfsChain(s.edges, subj, owner) != nil {

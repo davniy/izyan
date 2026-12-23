@@ -148,7 +148,7 @@ func (a *DistributionAcquirer) Acquire(ctx context.Context, rawURL string) (stri
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		tried = append(tried, DistributionAttempt{Location: location, Result: "access_denied"})
-		return "", tried, fmt.Errorf("%w: create dir: %v", ErrDistributionUnavailable, err)
+		return "", tried, fmt.Errorf("%w: create dir: %w", ErrDistributionUnavailable, err)
 	}
 	return a.download(ctx, u, rawURL, location, dir, dest, allowed, &tried)
 }
@@ -279,7 +279,7 @@ func (a *DistributionAcquirer) storeDownload(
 	resp *http.Response,
 	tried *[]DistributionAttempt,
 ) (string, error) {
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	switch resp.StatusCode {
 	case http.StatusOK:
@@ -416,7 +416,7 @@ func validateDistributionZIP(filePath string) bool {
 	if err != nil {
 		return false
 	}
-	defer zr.Close()
+	defer func() { _ = zr.Close() }()
 	return len(zr.File) <= artifactMaxMembers
 }
 

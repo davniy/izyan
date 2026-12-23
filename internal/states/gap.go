@@ -484,7 +484,7 @@ func (h GapAnalysis) actBuildTest(ctx context.Context, c *domain.AnalysisCase) {
 					"build evidence skipped: cannot create output dir: " + mkErr.Error())
 				continue
 			}
-			defer os.RemoveAll(buildOut)
+			defer func() { _ = os.RemoveAll(buildOut) }()
 			args = []string{"build", "-o", buildOut, "./..."}
 		}
 		c.IncToolCalls()

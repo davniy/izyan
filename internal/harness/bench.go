@@ -122,7 +122,7 @@ func LoadBenchCases(tasksPath, reposDir string) ([]BenchCase, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open bench tasks: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<10), 16<<20)
@@ -252,7 +252,6 @@ func RunBench(ctx context.Context, cfg BenchConfig) (BenchSummary, error) {
 		case jobs <- i:
 		case <-ctx.Done():
 			notStarted = len(cases) - i
-			break
 		}
 		if notStarted > 0 {
 			break
@@ -554,7 +553,7 @@ func isHex40(s string) bool {
 	}
 	for i := range len(s) {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 			return false
 		}
 	}

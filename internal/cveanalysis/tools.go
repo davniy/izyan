@@ -72,7 +72,7 @@ func (r *DefaultToolRunner) Call(ctx context.Context, caseData *domain.AnalysisC
 		if err != nil {
 			return llm.ToolResult{OK: false, Error: fmt.Sprintf("failed to open file: %v", err)}
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 
 		var lines []string
 		scanner := bufio.NewScanner(f)

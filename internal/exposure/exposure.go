@@ -76,7 +76,7 @@ func scanFile(path string) ([]Item, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	var out []Item
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
@@ -150,7 +150,7 @@ func scanFilePred(path, want string) ([]Item, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	want = strings.ToLower(want)
 	var out []Item
 	sc := bufio.NewScanner(f)

@@ -165,7 +165,7 @@ func (r ExecRunner) RunGovulncheck(ctx context.Context, dir string, build domain
 		}
 		stdout, stderr, err := toolaudit.RunWithMemoryCap(runCtx, "govulncheck", "", dir, bin, env, rssCap, runArgs...)
 		if err != nil && runCtx.Err() != nil && !errors.Is(err, toolaudit.ErrMemoryCapExceeded) {
-			return stdout, stderr, fmt.Errorf("%w (%v)", runCtx.Err(), err)
+			return stdout, stderr, fmt.Errorf("%w (%w)", runCtx.Err(), err)
 		}
 		return stdout, stderr, err
 	}

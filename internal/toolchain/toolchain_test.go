@@ -25,11 +25,11 @@ func TestResolveLocal(t *testing.T) {
 	if err != nil {
 		t.Skipf("no go in PATH: %v", err)
 	}
-	tc, lims := Resolve(ctx, "")
+	tc, _ := Resolve(ctx, "")
 	if tc.Mode != ModeLocal || tc.Version != cur {
 		t.Fatalf("empty want: %+v", tc)
 	}
-	tc, lims = Resolve(ctx, "go"+cur)
+	tc, lims := Resolve(ctx, "go"+cur)
 	if tc.Mode != ModeLocal {
 		t.Fatalf("matching want should stay local, got %s", tc.Mode)
 	}

@@ -154,7 +154,7 @@ func scanArchive(archivePath string) ([]domain.ExposureFact, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	if err := extractArchive(archivePath, tmpDir); err != nil {
 		return nil, err

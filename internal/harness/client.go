@@ -203,7 +203,7 @@ func NewClient(cfg ClientConfig) *Client {
 		Proxy: http.ProxyFromEnvironment,
 	}
 	if cfg.InsecureTLS {
-		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec -- explicit opt-in for internal endpoints
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // explicit opt-in for internal endpoints
 	}
 	return &Client{
 		cfg:  cfg,
@@ -317,7 +317,7 @@ func (c *Client) doOnce(ctx context.Context, body []byte) (ChatResponse, bool, e
 	if err != nil {
 		return ChatResponse{}, true, fmt.Errorf("harness: http post: %w", err)
 	}
-	defer httpResp.Body.Close()
+	defer func() { _ = httpResp.Body.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(httpResp.Body, maxResponseBytes))
 	if err != nil {

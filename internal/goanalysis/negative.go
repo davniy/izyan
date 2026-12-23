@@ -140,7 +140,7 @@ func (v Verifier) VerifyFalse(ctx context.Context, c *domain.AnalysisCase, claim
 					subj.Package+"."+subj.Symbol, m.Kind, m.File, m.Line)
 				return setNeg(claim, nv)
 			case "linkname":
-				// go:linkname contradicts only when it targets this symbol —
+				// A linkname pragma contradicts only when it targets this symbol —
 				// an unrelated pragma cannot invoke it.
 				if strings.Contains(m.Detail, subj.Package) || linknameNames(m.Detail, subj) {
 					nv.Status = domain.NegativeContradicted

@@ -560,14 +560,6 @@ func findModule(mods []Module, path string) (Module, bool) {
 	return Module{}, false
 }
 
-func affectedPackagePaths(pkgs []domain.AffectedPackage) []string {
-	out := make([]string, 0, len(pkgs))
-	for _, p := range pkgs {
-		out = append(out, p.Path)
-	}
-	return out
-}
-
 func packageImported(pkgs []Package, path string) bool {
 	for _, p := range pkgs {
 		if p.ImportPath == path {

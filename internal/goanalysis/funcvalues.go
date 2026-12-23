@@ -1,6 +1,7 @@
 package goanalysis
 
 import (
+	"context"
 	"go/ast"
 	"go/types"
 	"strings"
@@ -592,7 +593,7 @@ func (ix *Index) pkgOfPath(vr *types.Var) *packages.Package {
 	if ix.fvBuildDepth > 0 {
 		return nil
 	}
-	if extra, err := ix.loadExtra(ix.ctxOr(nil), vr.Pkg().Path()); err == nil {
+	if extra, err := ix.loadExtra(ix.ctxOr(context.TODO()), vr.Pkg().Path()); err == nil {
 		for _, p := range extra {
 			if p.PkgPath == vr.Pkg().Path() {
 				return p

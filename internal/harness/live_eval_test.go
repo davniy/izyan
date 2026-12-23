@@ -3,7 +3,6 @@ package harness
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -214,5 +213,5 @@ func firstDepEntry(m map[string]string) (string, string) {
 	for k, v := range m {
 		return k, v
 	}
-	return fmt.Sprintf(""), ""
+	return "", ""
 }

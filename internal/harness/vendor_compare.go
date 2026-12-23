@@ -422,7 +422,7 @@ func downloadPublishedModule(ctx context.Context, cacheDir, modPath, version str
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(tmp)
+	defer func() { _ = os.RemoveAll(tmp) }()
 	gomodRoot, err := filepath.Abs(filepath.Join(cacheDir, "gomod"))
 	if err != nil {
 		return "", err
@@ -452,7 +452,7 @@ func downloadPublishedModule(ctx context.Context, cacheDir, modPath, version str
 			detail = strings.TrimSpace(stdout.String())
 		}
 		if detail != "" {
-			return "", fmt.Errorf("%v: %s", err, RedactURLCredentials(detail))
+			return "", fmt.Errorf("%w: %s", err, RedactURLCredentials(detail))
 		}
 		return "", err
 	}

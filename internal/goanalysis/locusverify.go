@@ -199,7 +199,7 @@ func packageImportSet(c *domain.AnalysisCase) (map[string]bool, domain.EvidenceI
 //     package directly (Go compiler restriction guarantees no direct external references).
 //  3. If source index is available, product entry points and call sites do not invoke
 //     the subject, and dynamic markers (reflection, interface dispatch, func values,
-//     go:linkname) do not escape to the subject.
+//     linkname pragmas) do not escape to the subject.
 func (v Verifier) verifyLocusFunctionUnreached(ctx context.Context, c *domain.AnalysisCase, claim domain.Claim,
 	cond domain.Condition) domain.Claim {
 

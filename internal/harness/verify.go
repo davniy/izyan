@@ -428,7 +428,7 @@ func containsQualifiedToken(haystack, needle string) bool {
 			return true
 		}
 		prev := haystack[pos-1]
-		if !((prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || prev == '_') {
+		if (prev < 'a' || prev > 'z') && (prev < '0' || prev > '9') && prev != '_' {
 			return true
 		}
 		offset = pos + len(needle)

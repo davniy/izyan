@@ -338,11 +338,12 @@ func (ix *Index) evalSelectorGuard(ctx context.Context, pkg *packages.Package, e
 			allFalse := true
 			anyStatic := false
 			for _, a := range assigns {
-				if a.Value == "true" {
+				switch a.Value {
+				case "true":
 					allFalse = false
-				} else if a.Value == "false" {
+				case "false":
 					anyStatic = true
-				} else {
+				default:
 					allFalse = false
 				}
 			}

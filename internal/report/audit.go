@@ -1371,7 +1371,7 @@ func claimVerification(cl domain.Claim, isRU bool) string {
 	}
 	var s string
 	if cl.Falsifier != "" {
-		f := string(cl.Falsifier)
+		f := cl.Falsifier
 		if isRU {
 			switch cl.Falsifier {
 			case "locus-package-absent":

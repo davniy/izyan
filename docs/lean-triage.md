@@ -1,6 +1,8 @@
-# Lean triage
+# Lean triage (исторический справочник)
 
-A standalone vulnerability-triage engine for Go products, implemented in
+> **Статус:** исторический документ. Пакет `internal/triage` удалён после миграции `izyan triage` и `izyan triage bench` на единый 5-шаговый конвейер `internal/harness` (B55). Актуальная документация: [`how-it-works.md`](how-it-works.md), [`architecture.md`](architecture.md#10-единый-5-шаговый-конвейер-триажа-internalharness), [`cli.md#triage`](cli.md#triage) и [`dev/decisions/architecture-decisions.md`](dev/decisions/architecture-decisions.md).
+
+A standalone vulnerability-triage engine for Go products, originally implemented in
 `internal/triage`. A primary model session proposes a classification from the
 advisory and the snapshot. Configured fallback investigators can propose a
 classification after a primary abstention.

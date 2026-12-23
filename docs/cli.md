@@ -1,6 +1,6 @@
 # CLI-справочник
 
-Бинарь собирается как `izyan` (`go build -o izyan ./cmd/izyan`). Сабкоманды: `analyze`, `triage` (с подкомандой `triage bench`), `scan`, `eval`, `remediate`, `knowledge`.
+Бинарь собирается как `izyan` (`go build -o izyan ./cmd/izyan`). Сабкоманды: `analyze`, `triage` (с подкомандой `triage bench`), `step`, `scan`, `eval`, `remediate`, `knowledge`.
 
 ## analyze — полный анализ одной advisory
 
@@ -222,138 +222,97 @@ izyan analyze --repo /path/to/project --ticket ./ticket.json --checkout-release
    - Запись о чекауте конкретного коммита релиза заносится в limitations и доказательную базу аудита.
 
 <a id="triage"></a>
-## triage — триаж одной уязвимости
+## triage — триаж одной уязвимости (5-шаговый конвейер `internal/harness`)
 
 ```bash
 izyan triage --cve CVE-2023-48795 --repo /srv/example.com/product --out ./triage
 ```
 
-Решает, эксплуатируема ли advisory в конкретном снапшоте, и пишет `decision.json`,
-`decision.md`, `vex.json` и `transcript.jsonl`. Обязательны `--cve`, `--repo` и
-`--out`; правила форм и инварианты — в [`lean-triage.md`](lean-triage.md).
+Запускает полный 5-шаговый конвейер триажа (`intake → facts → investigate → verify → critic → report`) поверх `internal/harness` и пишет артефакты `input.json`, `facts.json`, `verdict.json`, `decision.md`, `openvex.json` (а при выполнении LLM-шагов также `analysis.json`, `transcript.jsonl`, `critic.json`).
+
+Если детерминистическая стадия `facts` + `verify` доказывает `NOT_AFFECTED` (версия вне диапазона advisory, отсутствие модуля/пакета в графе сборки или `all_go`, бинарный `debug/buildinfo`, фикс в версии/коде, несовпадение `go_version` для stdlib), кейс закрывается на fast-path **без вызова LLM** и без требования LLM-кредов.
+
+Спецификация конвейера: [`dev/specs/2026-12-22-agent-harness-and-step-pipeline-design.md`](dev/specs/2026-12-22-agent-harness-and-step-pipeline-design.md).
 
 | Флаг | По умолчанию | Что делает |
 |---|---|---|
-| `--cve <id[,id…]>` | — (обязателен) | CVE/GHSA/GO-идентификаторы через запятую или пробел (список через пробел нужно цитировать); загружаются по порядку, 404 переводит к следующему |
-| `--repo <path>` | — (обязателен) | каталог снапшота продукта |
-| `--out <dir>` | — (обязателен) | каталог решения (`decision.json`, `decision.md`, `vex.json`, `transcript.jsonl`) |
-| `--commit <sha>` | пусто | ревизия снапшота; только записывается в `decision.json` |
-| `--ticket <file>` | пусто | текстовый контекст тикета; единственный дословно названный релиз Go становится фактом toolchain, если не заданы `--distribution` и `--go-version` |
-| `--go-version <1.N.P>` | пусто | релиз Go, которым собран продукт; выше тикета и `go.mod`, ниже бинаря из `--distribution` |
-| `--distribution <path>` | пусто | бинарь, каталог или ZIP поставки для измерения toolchain; выше любого объявления |
-| `--model <name>` | `LLM_BUILD_MODEL`, затем `LLM_ANALYZE_MODEL` | модель primary-сессии |
-| `--fallback-model <name>` | нет; повторяемый | второй исследователь, запускается при абстенции primary |
+| `--cve <id[,id…]>` / `--vuln <id>` | — | CVE/GHSA/GO-идентификаторы (для `--cve` — через запятую или пробел; 404 переводит к следующему); альтернатива — `--vuln-file` или `--input`/`--intake-cmd` |
+| `--vuln-file <path>` | пусто | локальный OSV JSON вместо OSV API |
+| `--osv-url <url>` | пусто | переопределение базового URL OSV API |
+| `--input <file\|->` | пусто | канонический `triage-input` JSON (или `-` для stdin) |
+| `--intake-cmd <cmd>` | пусто | внешний адаптер, выдающий `triage-input` JSON на stdout |
+| `--artifact-resolver-cmd <cmd>` | пусто | внешний адаптер, разрешающий `binary_path` из `triage-input` JSON на stdin |
+| `--repo <path>` | — | каталог снапшота продукта |
+| `--commit <ref>` | пусто | ревизия снапшота (SHA, тег или ветка) |
+| `--checkout-commit` | `false` | материализовать `--commit` в изолированном `git worktree` без изменения рабочей директории |
+| `--ticket <file>` | пусто | текстовый контекст тикета (передаётся в `--intake-cmd` либо прикрепляется как ограниченный контекст) |
+| `--context-file <path>` | авто `<repo>/.izyan/context.json` | JSON с контекстом продукта и развёртывания |
+| `--component <name>` | пусто | имя компонента продукта |
+| `--case-id <id>` | пусто | идентификатор кейса |
+| `--go-version <1.N.P>` | пусто | релиз Go, которым собран продукт (выше `go.mod`, ниже бинаря из `--binary`/`--distribution`) |
+| `--goos`, `--goarch`, `--build-tags` | пусто | целевая платформа и build tags |
+| `--target-pkg <pattern>` | пусто | ограничение анализа целевыми Go-пакетами (повторяемый или через запятую) |
+| `--binary <path>` | пусто | собранный Go-бинарь для `debug/buildinfo` и `govulncheck -mode binary` |
+| `--distribution <path>` | пусто | Go-бинарь, каталог или ZIP поставки (включая вложенные архивы) |
+| `--distributions-dir <dir>` | пусто | локальный каталог кэша дистрибутивов для `--artifact-url` |
+| `--artifact-url <url>` | пусто | URL дистрибутива/артефакта |
+| `--download-inputs` | `false` | разрешить HTTPS-скачивание отсутствующего ZIP дистрибутива из `--artifact-url` в `--distributions-dir` |
+| `--out <dir>` | — (обязателен) | каталог выходных артефактов |
+| `--model <name>` | `LLM_ANALYZE_MODEL` / `LLM_BUILD_MODEL` | переопределение модели LLM |
 | `--llm-env <file>` | пусто (только окружение) | dotenv-файл с `LLM_*` |
-| `--reasoning-effort <value>` | пусто | gateway-specific reasoning effort; выигрывает у `LLM_REASONING_EFFORT` из файла |
-| `--max-tool-calls <n>` | `24` | бюджет tool-вызовов модели |
-| `--timeout <duration>` | `10m` | дедлайн одного кейса |
-| `--cache-dir <dir>` | `<out>/cache` | кэш advisory, fetch и исходников модулей |
-| `--download-modules` | `false` | докачать отсутствующие исходники модулей через `go mod download` |
-| `--govulncheck-mode off\|lazy\|always` | `lazy` | когда запускать call-graph: никогда, после сессии или до неё |
-| `--govulncheck-bin <path>` | пусто (PATH, затем `$HOME/go/bin`) | исполняемый файл govulncheck |
-| `--govulncheck-db <path\|url>` | пусто | база уязвимостей (`-db`; `file://` для локального зеркала) |
-| `--govulncheck-tags <tags>` | пусто | build tags для скана |
-| `--govulncheck-timeout <duration>` | `5m` | таймаут одного скана |
-| `--govulncheck-mem-limit <size>` | `4GiB` | `GOMEMLIMIT` одного процесса govulncheck |
-| `--govulncheck-max-concurrent <n>` | `0` | одновременных сканов; `0` — из бюджета 16 GiB / лимита, `-1` — без ограничения |
+| `--go-env <file>` | пусто (только окружение) | dotenv-файл с переменными Go-сборки (`GOPROXY`, `GOSUMDB`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) |
+| `--reasoning-effort <value>` | пусто | gateway-specific reasoning effort (приоритет выше `LLM_REASONING_EFFORT`) |
+| `--skill <path>` | встроенный | путь к пользовательскому `SKILL.md` системному промпту |
+| `--max-steps <n>` | `12` | максимум шагов агентского исследования (Step 3) |
+| `--max-repairs <n>` | `2` | максимум repair-итераций proof gate (Step 4) |
+| `--critic` | `true` | запускать стерильного критика (Step 5) на `EXPLOITABLE` / `NEEDS_ENV_CONFIRMATION` и adversarial-аудит демотированного `not_exploitable` |
+| `--timeout <duration>` | `20m` | общий дедлайн кейса |
+| `--llm-timeout <duration>` | `10m` | отдельный таймаут агентского исследования (Step 3) |
+| `--cache-dir <dir>` | `<out>/cache` | кэш advisory, govulncheck и модулей |
+| `--download-modules` | `false` | разрешить `go mod download` в `<cache-dir>/gomod` для vendored `fixcheck`/`releasecheck` |
+| `--mem-limit <size>` | `4GiB` | лимит памяти процесса с watchdog (`0` отключает) |
+| `--skip-govulncheck` | `false` | пропустить запуск `govulncheck` |
+| `--govulncheck-timeout <duration>` | `5m` | таймаут одного скана `govulncheck` |
+| `--govulncheck-mem-limit <size>` | `4GiB` | жёсткий RSS-лимит процесса `govulncheck` (или `off`) |
+| `--govulncheck-max-concurrent <n>` | `0` | одновременных сканов (`0`: `16GiB / mem-limit`, `-1`: без ограничения) |
 
-### Источники версии Go
+### Источники версии Go и дистрибутива
 
-Версия выбирается из самого узкого источника: привязанный бинарь из
-`--distribution` (`go_version_source: binary`) > `--go-version`
-(`metadata`) > версия, дословно названная в `--ticket` (`ticket`) > директивы
-`go`/`toolchain` в `go.mod` (`go.mod`). Расхождение объявления с бинарём
-фиксируется в `case.go_version_conflict`; `toolchain`-директива остаётся
-подсказкой и сама по себе не закрывает advisory стандартной библиотеки.
+Версия Go выбирается по приоритету: привязанный бинарь (`--binary` / `--distribution`) > `--go-version` > директивы `go`/`toolchain` в `go.mod`. При передаче `--distribution` или `--distributions-dir` (+ `--download-inputs` + `--artifact-url`) дистрибутив ищется локально, опционально скачивается по HTTPS и проверяется через `debug/buildinfo`; при отсутствии дистрибутива анализ честно продолжается по исходникам.
 
-### Что принимает `--distribution`
+### Выходные артефакты `triage` и `step`
 
-Путь, никогда не URL: Go-бинарь, каталог или ZIP, включая вложенные ZIP.
-Обход лексический и ограниченный (глубина 6, 50 000 членов, 8 GiB суммарно,
-1 GiB на лист); каждый ELF/PE/Mach-O проверяется через `debug/buildinfo`, а в
-факт идёт только бинарь, привязанный к снапшоту по модулю или ревизии.
-`case.binaries` фиксирует каждый бинарь с binding, digest и причиной
-исключения. Java-архивы учитываются, но не вскрываются; несуществующий путь —
-ошибка.
+* `input.json` — нормализованный `TriageInput`;
+* `facts.json` — детерминистические факты снапшота (`advisory`, `build_info`, `module_graph`, `govulncheck`, `all_go`, `precondition`, `typed_index`);
+* `analysis.json` и `transcript.jsonl` — структурированное предложение и журнал инструментов Step 3 (создаются, если кейс не закрылся на детерминистическом fast-path);
+* `verdict.json` — итоговый вердикт (`NOT_AFFECTED`, `NO_EXPLOIT_PATH_FOUND`, `EXPLOITABLE`, `UNKNOWN`, `NEEDS_ENV_CONFIRMATION`), статус доказательств, демоции proof gate и результат критика (`critic.json`);
+* `decision.md` — карточка решения для человека;
+* `openvex.json` — канонический документ **OpenVEX v0.2.0** (`not_affected` публикуется строго при детерминистическом доказательстве; LLM и критик сами по себе никогда не выдают `not_affected`).
 
-### LLM-окружение
-
-`--llm-env` загружает dotenv-файл; уже выставленные переменные окружения он не
-переопределяет. Модель: `--model`, затем `LLM_BUILD_MODEL`, затем
-`LLM_ANALYZE_MODEL`. `LLM_BASE_URL` задаёт OpenAI-compatible endpoint, запрос
-идёт на `<base>/chat/completions`; также читаются `LLM_API_KEY`,
-`LLM_TIMEOUT_SEC` (по умолчанию 300), `LLM_MAX_TOKENS` (8000),
-`LLM_INSECURE_TLS` и `LLM_REASONING_EFFORT`. `--reasoning-effort`
-экспортируется в `LLM_REASONING_EFFORT` до загрузки файла, поэтому выигрывает у
-файла; файл выигрывает у незаданной переменной. `LLM_ENABLED` для `triage` не
-используется: модель обязательна.
-
-### Что создаётся на выходе
-
-`decision.json` (схема `lean-triage/v1`):
-
-* `verdict` (`EXPLOITABLE`, `NOT_AFFECTED`, `UNKNOWN`), `category` и `summary`;
-* `claims[]` — `check`, `subject`, `scope`, `status` (`VERIFIED`, `REFUTED`,
-  `UNVERIFIED`), `reason` и цитации наблюдений;
-* `policy` — `accepted`, `reasons`, `basis` (проверенные формы, которые
-  вынесли решение), `routes` (маршруты достижимости и их привязка к entry),
-  `obligations` (неизмеренные пути и символы отклонённого негатива),
-  `unmeasured` (govulncheck-claims, которые не решил инструментальный предел),
-  `closures` (не сработавшие runtime-замыкания и их первое невыполненное
-  условие), `synthesized` (измеренные completion-проходом факты с флагом
-  `used`), `closed` (`absent_modules`, `fixed_code` или `completed`),
-  `model_category` (категория модели, заменённая замыканием) и `superseded`;
-* `case` — `cve`/`identifiers`, `repo_path`, `commit`, `main_module`,
-  `vendored`, `go_version`, `go_version_source`, `go_version_conflict`,
-  `binaries`, `shipped_roots`/`outside_shipped` (измеренное замыкание
-  main-пакетов и исключённые first-party каталоги), `shipped_complete`,
-  `shipped_unknown_reasons` и `product_shape`;
-* `model`, `usage`, `timing`, `advisory`, `fallbacks`, `error`/`warning`,
-  `runtime_observations` (полные `rt-*` наблюдения, на которые ссылаются
-  claims).
-
-`decision.md` — одна карточка для человека: вердикт и категория в заголовке,
-summary, action, basis, таблица evidence, открытые вопросы и измерение.
-`vex.json` — OpenVEX-утверждение (`affected`, `not_affected` с обоснованием
-или `under_investigation`). `transcript.jsonl` — ходы сессии: что модели
-показали и что она ответила.
-
-## triage bench — прогон по задачам VEX-Bench
+## triage bench — параллельный прогон по задачам VEX-Bench
 
 ```bash
 izyan triage bench --tasks /srv/example.com/vex-bench.jsonl \
   --repos-dir /srv/example.com/repos --out ./bench --workers 4
 ```
 
-Каждая задача проходит тот же `Run`, что и одиночный кейс; ground truth в
-модель не попадает. Снапшот ищется как
-`<repos-dir>/<owner>/<repo>/<commit>`, отсутствующий считается `failed`, а не
-safe. Версия Go и дистрибутив берутся из `metadata.go_version` и
-`metadata.distribution` задачи.
+Прогоняет задачи VEX-Bench через `harness.ExecuteCase` в параллельном пуле воркеров (`--workers`, по умолчанию 4); ground truth в модель не попадает. Снапшот ищется как `<repos-dir>/<owner>/<repo>/<commit>` (или `<repos-dir>/<owner>/<repo>` с изолированным checkout коммита). Поддерживает те же флаги модели, окружения, кэша, дистрибутивов (`--distributions-dir`, `--download-inputs`), `--critic`, `--timeout`, `--llm-timeout`, `--mem-limit` (по умолчанию `8GiB`) и фильтр `--case <glob|substring>`.
 
-| Флаг | По умолчанию | Что делает |
-|---|---|---|
-| `--tasks <file>` | — (обязателен) | JSONL задач VEX-Bench |
-| `--repos-dir <dir>` | — (обязателен) | корень снапшотов `<owner>/<repo>/<sha>` |
-| `--out <dir>` | — (обязателен) | каталог решений и метрик |
-| `--case <glob\|substring>` | пусто | фильтр по `task_id` |
-| `--workers <n>` | `4` | параллельных кейсов; в `always`-режиме ужимается до слотов govulncheck |
-| `--model`, `--fallback-model`, `--llm-env`, `--reasoning-effort` | как у `triage` | модель и её окружение |
-| `--timeout <duration>` | `15m` | дедлайн одного кейса |
-| `--cache-dir <dir>` | `<out>/cache` | общий кэш advisory, fetch и модулей |
-| `--download-modules` | `false` | докачивать исходники модулей |
-| `--govulncheck-*` | как у `triage` | `mode` (`lazy`), `bin`, `db`, `tags`, `timeout` (`5m`), `mem-limit` (`4GiB`), `max-concurrent` (`0`) |
+Пишет по кейсам подкаталоги `<out>/<task_id>/`, построчный журнал `cases.jsonl` и агрегированные отчёты `metrics.json` и `metrics.md` (`cases`, `decided`, `correct`, `abstain`, `failed`, `false_safe`, `false_positive`, `det_closed`, `accuracy`, `decided_rate`, `safe_clear`, `exploitability_recall`). При срабатывании `--mem-limit` корректно прерывает прогон и сохраняет частичные метрики с пометкой `interrupted`.
 
-Повторный прогон переиспользует кейс, только если все три артефакта
-(`decision.json`, `decision.md`, `vex.json`) на месте, схема, список
-идентификаторов и commit совпадают, а `error` пуст. Кейс с `error`
-перезапускается.
+## step — пошаговый отладочный конвейер триажа
 
-Сводка печатает строку
-`cases=… correct=… decided=… abstain=… failed=… false_safe=… false_positive=…`,
-затем accuracy, decided_rate, safe_clear, exploitability_recall и
-category_correct; те же метрики лежат в `metrics.json`, `metrics.md` и
-`cases.jsonl`.
+```bash
+izyan step intake      [--input <file|->] [--repo <path>] [--vuln <id>] --out <dir>
+izyan step facts       (--input <file|-> | --repo <path> --vuln <id>) --out <dir>
+izyan step investigate --facts <facts.json> --out <dir> [--llm-env <file>] [--model <id>]
+izyan step verify      --facts <facts.json> [--analysis <analysis.json>] --out <dir>
+izyan step critic      --facts <facts.json> --analysis <analysis.json> --verdict <verdict.json> --out <dir>
+izyan step report      --facts <facts.json> --verdict <verdict.json> [--analysis <analysis.json>] --out <dir>
+izyan step run         (--input <file|-> | --repo <path> --vuln <id>) --out <dir> [--checkout-commit] [--critic]
+```
+
+Позволяет выполнять и переигрывать каждый шаг конвейера `internal/harness` изолированно поверх JSON-артефактов (`input.json` → `facts.json` → `analysis.json` → `verdict.json` → `critic.json` → `decision.md` / `openvex.json`). `izyan step run` делегирует в тот же `harness.ExecuteCase`, что и `izyan triage`.
 
 ## scan — массовый прогон зависимостей
 
@@ -448,7 +407,7 @@ dotenv **не переопределяют** уже выставленные п�
 модели, поэтому провайдеры с safety-фильтрами (Gemini и подобные)
 могут отвечать отказом — в отчёте это видно как `provider refusal
 (content filter)` в limitation/findings. Рекомендуются self-hosted
-модели за OpenAI-compatible gateway (корпоративный aihub, ollama и
+модели за OpenAI-compatible gateway (локальный шлюз, ollama и
 т.п.); отказ не ломает анализ — слой откатывается в детерминистику.
 
 | Переменная | Что задаёт |

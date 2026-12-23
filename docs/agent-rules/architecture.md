@@ -13,6 +13,11 @@
 - Детерминистическое ядро + опциональный LLM-слой: LLM — адаптеры с
   бюджетами и fallback'ами, никогда не источник истины. Всё, что можно
   проверить детерминистически — проверяется детерминистически.
+  Область: `izyan triage` / `izyan triage bench` / `izyan step` работают поверх
+  единого 5-шагового конвейера `internal/harness`
+  ([`../dev/specs/2026-12-22-agent-harness-and-step-pipeline-design.md`](../dev/specs/2026-12-22-agent-harness-and-step-pipeline-design.md)):
+  детерминистические факты и proof gate авторитетны, LLM и критик никогда не
+  выдают `not_affected` самостоятельно.
 - `AnalysisCase` персистится и рестарт-способен: состояние кейса не
   зависит от LLM-чата. Каждый факт — `Evidence` с provenance в
   `EvidenceGraph` (hash, quality-уровни).

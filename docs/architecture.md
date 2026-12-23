@@ -1,8 +1,10 @@
 # Архитектура
 
-Настоящий документ описывает архитектуру анализатора **Izyan (Vuln Analyzer)**: функциональные блоки, сквозную стейт-машину, подсистемы статического анализа, разграничение детерминистического компиляторного ядра и LLM-слоя, а также модель данных и подсистему отчетности.
+Настоящий документ описывает детальную внутреннюю архитектуру детерминистического движка (`izyan analyze`) и обзор 5-шагового конвейера триажа (`izyan triage` / `izyan step`).
 
-Внутренняя механика реализации — [`dev/analysis-internals.md`](dev/analysis-internals.md); нормативная спека — [`dev/specs/governing-spec.md`](dev/specs/governing-spec.md).
+* **Единый сквозной документ для ИБ и архитекторов (флоу, таблица решений, защитные барьеры, аудит):** [`how-it-works.md`](how-it-works.md).
+* **Реестр архитектурных решений (ADR, включая заменённые и отменённые решения):** [`dev/decisions/architecture-decisions.md`](dev/decisions/architecture-decisions.md).
+* **Внутренняя механика реализации:** [`dev/analysis-internals.md`](dev/analysis-internals.md); нормативная спека — [`dev/specs/governing-spec.md`](dev/specs/governing-spec.md).
 
 ---
 
@@ -362,68 +364,19 @@ flowchart TD
 
 ---
 
-## 10. Lean-контур триажа (`internal/triage`)
+## 10. Единый 5-шаговый конвейер триажа (`internal/harness`)
 
-`izyan triage` — отдельный от legacy-анализатора контур: одна advisory, один
-снапшот, один вердикт. Он не строит полную модель эксплойта, а проверяет
-claims модели детерминированными измерениями. Реализация —
-[`internal/triage`](../internal/triage/); полные правила форм, проверок и
-output — в [`lean-triage.md`](lean-triage.md).
+`izyan triage`, `izyan triage bench` и `izyan step` работают поверх единого
+агентского харнеса [`internal/harness`](../internal/harness/) (дизайн —
+[`dev/specs/2026-12-22-agent-harness-and-step-pipeline-design.md`](dev/specs/2026-12-22-agent-harness-and-step-pipeline-design.md));
+исторический lean-контур `internal/triage` удалён после миграции (B55).
 
-Поток данных:
+Пять шагов конвейера:
 
-1. **Предварительные измерения снапшота.** `LoadModuleGraph` читает
-   `vendor/modules.txt` или `go.mod` без вызова Go-toolchain; измеряются
-   shipped-surface (`first_party` — импорт-замыкание `main`-пакетов),
-   toolchain (`measureToolchain`) и дистрибутив (`scanDistribution`).
-   Advisory резолвится через OSV и кэш, исходники затронутых модулей
-   материализуются из `vendor`, module cache или `go mod download`.
-   `PreMeasure` выполняет стартовый набор наблюдений (чтения, поиски,
-   объявления, версии модулей, call-graph в режиме `always`) — модель
-   стартует не с пустого места.
-2. **Сессия модели.** Один system-prompt и один user-prompt с кейсом,
-   фактами продукта, исходниками зависимостей, advisory и справкой
-   инструментов. Модель отвечает одним JSON-объектом: tool call или final
-   answer. Доступны `read`, `search`, `symbols`, `modules`, `fetch`,
-   `fixcheck`, `releasecheck`, `generated`, `govulncheck`; бюджеты — 24
-   tool-вызова, 40 model-вызовов, 10 минут, 2 repair-тура.
-3. **Верификация claims.** Каждый claim объявляет `check`, `subject`,
-   `scope` и цитирует наблюдения. Runtime повторно исполняет наблюдение,
-   сравнивает канонический текст и SHA-256, затем сам вычисляет предикат
-   (`checks.go`). Статус — `VERIFIED`, `REFUTED` или `UNVERIFIED`; роль —
-   decisive или supporting. Refuted/unverified decisive claim делает ответ
-   `UNKNOWN`; failed supporting claim просто не считается.
-4. **Политика категорий.** `policy.go` связывает субъекты с записями
-   advisory, проверяет полноту формы по каждой записи и вычисляет
-   `PolicyResult`: `accepted`, `reasons`, `basis`, `obligations`,
-   `unmeasured`. Формы — `vulnerable`, `code_not_present`,
-   `code_not_reachable`, `requires_*`, `*_protected`, `false_positive` и
-   `uncertain` — описаны в [`lean-triage.md`](lean-triage.md). Ни одна
-   категория не принимается без проверенных claims; негатив без полной
-   формы не принимается.
-5. **Runtime-замыкания и completion-проход.** `absent_modules` закрывает
-   `code_not_present`, когда все модули отсутствуют, а все пути advisory
-   отсутствуют в `all_go`; `fixed_code` — когда установленные пакеты
-   байт-в-байт совпадают с исправленным релизом; `completed` дополняет
-   категорию модели фактами, которые она сама подняла. Замыкания сами
-   синтезируют и верифицируют наблюдения, пишут `policy.closed`,
-   `policy.model_category` и `policy.synthesized` и не добавляют ход
-   модели. После них release-доказательство может заменить категорию на
-   `code_not_present`, если покрыт весь набор.
-6. **Читатели поверхности, toolchain и дистрибутива.** Shipped-surface
-   ограничивает `first_party` измеренным замыканием `main`-пакетов;
-   `measureToolchain` выбирает релиз Go (бинарь > `--go-version` > тикет >
-   `go.mod`); `scanDistribution` обходит бинарь, каталог или ZIP и читает
-   каждый Go-бинарь через `debug/buildinfo`.
-7. **Отчёт.** `decision.json` (схема `lean-triage/v1`), `decision.md`,
-   `vex.json` и `transcript.jsonl`.
+1. **Step 1 (`intake`):** нормализация `TriageInput` (CLI, `--input`, `--intake-cmd`, `--context-file`, `--artifact-resolver-cmd`, опциональный изолированный `--checkout-commit`).
+2. **Step 2 (`facts`):** детерминистическое измерение снапшота — резолв OSV + обогащение из алиасов (`GO-*`/`GHSA-*`/`CVE-*`), `go.mod`/vendor граф, бинарный `debug/buildinfo` и дистрибутив (`--binary`, `--distribution`, `--distributions-dir` + `--download-inputs`), `govulncheck` (с пропуском binary-mode для stripped-бинарей), `all_go`-проверка отсутствия пакета, scoped typed index (`--target-pkg`, с отсечением неинстанцированных конкретных ресиверов) и детекция callable preconditions.
+3. **Step 3 (`investigate`):** если детерминистический fast-path уже закрывает кейс в `NOT_AFFECTED`, этот шаг пропускается (0 вызовов LLM). Иначе LLM-агент исследует код через ограниченный набор read-only инструментов (`read`, `search`, `symbols`, `fixcheck`, `releasecheck`, `dep_source`, `typed_query`) и возвращает структурированное предложение `analysis.json`.
+4. **Step 4 (`verify` / Proof Gate):** детерминистическая перепроверка всех ссылок, символов и утверждений предложения. Любое неподтверждённое `not_exploitable` уходит в repair (до `--max-repairs`) или демотируется в `UNKNOWN` / `NEEDS_ENV_CONFIRMATION`. LLM сама по себе никогда не выдаёт `not_affected`.
+5. **Step 5 (`critic` + `report`):** опциональный (по умолчанию включён в `izyan triage`) стерильный критик проверяет `EXPLOITABLE` / `NEEDS_ENV_CONFIRMATION` (и adversarial-аудит демотированного `not_exploitable`) независимо от диалога исследования, после чего формируются `verdict.json`, `decision.md` и канонический `openvex.json` (OpenVEX v0.2.0).
 
-**Что детерминировано.** Модель авторствует только предложение: категорию,
-claims и open questions. Runtime владеет наблюдениями, их хешами, статусами
-верификации, политикой, замыканиями и вердиктом; модель не может записать
-`status`, `basis` или `policy` и не может усилить негатив.
-
-**Инварианты.** `NOT_AFFECTED` публикуется только с проверенной формой;
-`UNKNOWN` называет недостающий факт; вердикт без проверенных claims
-невозможен; runtime-замыкание решает только на собственных проверенных
-фактах; в движке нет логики конкретной CVE, продукта или класса уязвимости.
+**Инварианты.** `not_affected` в OpenVEX публикуется **только** по детерминистическому доказательству (`false-safe = 0`); `under_investigation` (`UNKNOWN` / `NEEDS_ENV_CONFIRMATION`) — валидный терминальный результат; история демоций proof gate и вердикт критика сохраняются в отчёте.

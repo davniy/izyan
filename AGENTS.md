@@ -7,20 +7,22 @@ Go vulnerability analyzer. Определяет применимость и эк
 ## Главные инварианты
 
 * Отсутствие найденного exploit path не доказывает его отсутствие.
+* Канонический внешний формат вердикта — **OpenVEX v0.2.0** (`not_affected` | `affected` | `under_investigation` + `justification`).
+* `not_affected` допустим **только** при детерминистическом доказательстве (`false-safe = 0`):
+  * `NOT_AFFECTED` (affected-цепочка, `debug/buildinfo`, `all_go` отсутствие пакета) → `component_not_present` / `vulnerable_code_not_present`;
+  * `NO_EXPLOIT_PATH_FOUND` (верифицированный фальсификатор на mandatory-условии: `all_go_ast_unreferenced`, `zero_product_refs`, `all_constant_input`, `api_precondition_not_used`) → `vulnerable_code_not_in_execute_path` / `vulnerable_code_cannot_be_controlled_by_adversary`.
 * `FALSE` допустим только при наличии `Falsifier` и успешной negative verification.
-* `NO_EXPLOIT_PATH_FOUND` допустим только для VERIFIED falsifier на mandatory-условии.
-* `NOT_AFFECTED` определяется только детерминистической affected-цепочкой.
-* `UNKNOWN` — валидный терминальный результат; не дожимай claim ради определённого verdict.
-* Детерминистические проверки авторитетнее LLM. LLM создаёт только structured proposals.
+* `under_investigation` (`UNKNOWN` / `NEEDS_ENV_CONFIRMATION`) — валидный терминальный результат; не дожимай claim ради определённого вердикта.
+* Детерминистические проверки авторитетнее LLM. LLM создаёт только structured proposals и сама по себе никогда не выдаёт `not_affected`.
 * `VERIFIED` означает, что конкретный falsifier проверен с учётом dynamic markers и coverage, а не что «проверено всё».
-* VERIFIED-FALSE может быть демотирован в `UNKNOWN`; история проверки должна сохраняться в отчёте.
+* VERIFIED-FALSE и LLM-предложения могут быть демотированы в `UNKNOWN` / `NEEDS_ENV_CONFIRMATION`; история проверки и демоции должна сохраняться в отчёте.
 
 ## Репозиторий
 
 * Go-код: `internal/`.
 * CLI: `cmd/izyan`.
 * Модуль: `github.com/davniy/izyan`.
-* `internal/triage` — lean-контур триажа, справочник [`docs/lean-triage.md`](docs/lean-triage.md).
+* `internal/harness`, `cmd/izyan/step.go`, `cmd/izyan/triage.go` — единый 5-шаговый конвейер триажа (`izyan triage`, `izyan triage bench`, `izyan step`), дизайн [`docs/dev/specs/2026-12-22-agent-harness-and-step-pipeline-design.md`](docs/dev/specs/2026-12-22-agent-harness-and-step-pipeline-design.md).
 * Тестовые mini-repo: `testdata/`.
 * Канонический backlog: `docs/dev/gap-analysis.md`.
 * Бенчмарки и корпуса: автономный `eval/corpus-real.json` (38 кейсов) и live-корпус `eval/live-corpus.json` (`eval/README.md`).
@@ -77,7 +79,7 @@ go test ./...
 | правка `internal/goanalysis/knowledge.json`, `--knowledge` | `knowledge-base.md`                 |
 | `internal/goanalysis`                | `provenance-and-bounds.md`, `dynamic-markers.md` |
 | `internal/evaluator`, `cmd/izyan` | `evaluators.md`                                  |
-| `internal/triage`, `cmd/izyan triage` | `docs/lean-triage.md`                         |
+| `internal/harness`, `cmd/izyan/triage.go`, `cmd/izyan/step.go` | `docs/dev/specs/2026-12-22-agent-harness-and-step-pipeline-design.md` |
 | `internal/llm`, `internal/states`, `internal/cveanalysis` | `llm-layer.md`              |
 | документация и закрытие backlog      | `docs-sync.md`                                   |
 

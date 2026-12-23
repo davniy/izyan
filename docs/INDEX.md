@@ -25,11 +25,11 @@
 | Файл | Статус | Назначение |
 |---|---|---|
 | [`goals-scope.md`](goals-scope.md) | актуальный | Цель, задачи, границы, verdicts, MVP — charter проекта; цель и пределы lean-триажа |
-| [`architecture.md`](architecture.md) | актуальный | Архитектура: входы/выходы, конвейер состояний, средства, модель данных; [lean-контур триажа](architecture.md#10-lean-контур-триажа-internaltriage) |
-| [`cli.md`](cli.md) | актуальный | Справочник команд, флагов, выходных артефактов; [`triage`](cli.md#triage) и `triage bench` |
+| [`architecture.md`](architecture.md) | актуальный | Архитектура: входы/выходы, конвейер состояний, средства, модель данных; [5-шаговый конвейер триажа](architecture.md#10-единый-5-шаговый-конвейер-триажа-internalharness) |
+| [`cli.md`](cli.md) | актуальный | Справочник команд, флагов, выходных артефактов; [`triage`](cli.md#triage), `triage bench` и `step` |
 | [`knowledge-base.md`](knowledge-base.md) | актуальный | База знаний экосистемы: формат файла, расширение `--knowledge`, версии и digest |
-| [`how-it-works.md`](how-it-works.md) | актуальный | Методология и гарантии безопасности (Security Deep Dive): вердикты, предохранители, AI governance; [триаж одного тикета](how-it-works.md#8-как-проходит-триаж-одного-тикета) |
-| [`lean-triage.md`](lean-triage.md) | актуальный | Lean-контур триажа: категории, проверки, формы политики, runtime-замыкания, output и bench |
+| [`how-it-works.md`](how-it-works.md) | актуальный | **Единое руководство для ИБ (AppSec) и архитекторов**: архитектура, 5-шаговый флоу триажа, таблица решений OpenVEX/TriageTier, предохранители, AI Governance и аудит |
+| [`lean-triage.md`](lean-triage.md) | исторический | Архивный справочник прежнего lean-контура (`internal/triage`, заменён на `internal/harness` в B55) |
 | [`../README.md#триаж-уязвимостей-izyan-triage`](../README.md#триаж-уязвимостей-izyan-triage) | актуальный | Быстрый старт `izyan triage`: три решения, два примера, измеренный headline |
 
 ### Для разработчиков (`dev/`)
@@ -43,6 +43,7 @@
 | [`dev/specs/incremental-analysis-value-spec.md`](dev/specs/incremental-analysis-value-spec.md) | reviewed draft | Контракт дополнительной ценности поверх govulncheck; доказательство mandatory input condition |
 | [`dev/specs/llm-cve-analysis-spec.md`](dev/specs/llm-cve-analysis-spec.md) | актуальный | Автономное LLM-исследование механизма CVE, стратегии, валидация доказательств, контекстная критичность; B31–B33 |
 | [`dev/specs/llm-dismissal-research-spec.md`](dev/specs/llm-dismissal-research-spec.md) | исследовательская | LLM-assisted отклонение, экспертное досье, deployment и контекстная критичность; B27 |
+| [`dev/specs/2026-12-22-agent-harness-and-step-pipeline-design.md`](dev/specs/2026-12-22-agent-harness-and-step-pipeline-design.md) | реализовано | Дизайн 5-шагового конвейера `izyan step` и агентского харнеса `internal/harness` |
 
 #### Роадмапы развития (`dev/roadmaps/`)
 
@@ -69,7 +70,7 @@
 
 | Файл | Статус | Назначение |
 |---|---|---|
-| [`dev/decisions/architecture-decisions.md`](dev/decisions/architecture-decisions.md) | актуальный | Ключевые архитектурные решения и запреты (ADR) |
+| [`dev/decisions/architecture-decisions.md`](dev/decisions/architecture-decisions.md) | актуальный | **Реестр ADR (ADR-001..ADR-022)**: принятые, заменённые и отменённые архитектурные решения (почему сделано так, а не иначе) |
 | [`dev/decisions/reference-projects-analysis.md`](dev/decisions/reference-projects-analysis.md) | актуальный | Разбор VEX Toolset / VulnReach / amihit / govulncheck — обоснование решений |
 
 #### История и архив (`dev/history/`)

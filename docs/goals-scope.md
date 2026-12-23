@@ -54,15 +54,15 @@ LLM reasoning
 
 LLM используется для семантических задач: анализ patch/fix, построение exploit conditions, выбор следующей проверки, интерпретация кода и review. LLM не является источником фактов и не устанавливает финальный verdict.
 
-## Lean-контур триажа
+## Единый 5-шаговый конвейер триажа (`izyan triage` / `izyan step`)
 
-`izyan triage` решает тикет: модель предлагает категорию и claims, детерминированные
-проверки измеряют их по снапшоту, политика выносит вердикт. Известные пределы:
-**граница доверия развёртывания** — вход из конфигурации администратора статически не
-отличим от атакуемого, такие кейсы остаются `UNKNOWN` до deployment-факта (E15.8 в
-[`dev/specs/2026-11-30-lean-triage-controls.md`](dev/specs/2026-11-30-lean-triage-controls.md));
-**выход генераторов** не виден govulncheck и лексике; **non-Go advisories** не к чему
-привязать, и движок не выносит по ним вердикт.
+`izyan triage`, `izyan triage bench` и `izyan step` работают поверх `internal/harness` и отвечают на вопрос применимости и эксплуатируемости уязвимости в конкретном снапшоте продукта в каноническом формате **OpenVEX v0.2.0** (`not_affected` | `affected` | `under_investigation`):
+
+* **`not_affected`** (`NOT_AFFECTED` / `NO_EXPLOIT_PATH_FOUND`) — **только** при наличии детерминистического Go-доказательства (`affected`-цепочка, `debug/buildinfo`, `vendor_fix_identical`, `all_go_package_absent`, `all_go_os_excluded`, `all_go_ast_unreferenced`, `zero_product_refs`, `all_constant_input`, `api_precondition_not_used`) и при отсутствии блокирующих предохранителей (`missing_call`, `dynamic_escape`, `code_generator`).
+* **`affected`** (`EXPLOITABLE`) — подтверждённый путь к уязвимому коду с дословными цитатами из `EvidenceLedger`, прошедший Step 4 Proof Gate и независимый аудит стерильного критика (Step 5).
+* **`under_investigation`** (`NEEDS_ENV_CONFIRMATION` / `UNKNOWN`) — честный терминальный результат при зависимости от окружения/деплоя (с одним конкретным да/нет вопросом оператору) либо при отсутствии детерминистического доказательства безопасности. Для операционной приоритизации рядом с OpenVEX публикуется `triage_tier` (`auto_not_affected`, `likely_not_affected`, `needs_env_confirmation`, `needs_review`, `confirmed_affected`).
+
+Детальная архитектура, таблица принятия решений и гарантии ИБ описаны в [`how-it-works.md`](how-it-works.md), а реестр архитектурных решений — в [`dev/decisions/architecture-decisions.md`](dev/decisions/architecture-decisions.md).
 
 ## Границы MVP
 
